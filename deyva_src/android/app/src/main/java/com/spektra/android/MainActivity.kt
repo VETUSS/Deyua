@@ -69,9 +69,21 @@ import kotlinx.coroutines.withContext
 
 // 全局渲染互斥锁：主预览渲染与缩略图渲染共享同一 Vulkan GPU，
 // 必须串行执行，否则并发 setParams/renderToBitmap 会互相抢占导致 10 倍降速
-private val renderGate = Any()
+//
+// [v0.8.93-r3] 用**可替换**的 ReentrantLock，而不是 `synchronized(obj)`。
+// 原因：原生调用一旦卡死（Vulkan 挂起），那个线程会**永久**持有 Java monitor，
+// 之后每一次渲染都排在它后面等，界面就只剩一个转圈 —— 这就是用户说的
+// "必须退出软件重进"。换成可替换的锁之后，超时可以换一把新锁并重建引擎，
+// 卡死的那根线程只会烂在它自己那把旧锁上，不再连累后续渲染。
+@Volatile private var renderGate = java.util.concurrent.locks.ReentrantLock()
 // 主渲染优先标志：主渲染进行/等待时缩略图让位，避免缩略图占锁饿死主渲染(25s超时)
 @Volatile private var mainRenderPending = false
+// 本次渲染被判定为引擎卡死（超时）：下一次渲染之前要先重建会话/引擎，
+// 否则会对着一个永远不返回的 session 干等。
+@Volatile private var renderWedged = false
+// 连续卡死次数：用来决定自愈策略（1 次→重建重试；2 次→关掉边码文字再试；3 次→停止自动重试）。
+// 只要有一次渲染成功就清零。
+@Volatile private var wedgeCount = 0
 
 // Apple 流体规范：可中断弹簧动画；系统开启"减少动态"时自动降级为瞬时（snap）
 fun <T> fluidSpec(reduce: Boolean): AnimationSpec<T> =
@@ -215,6 +227,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     var overscanGate by remember { mutableStateOf("auto") }
     var overscanHoles by remember { mutableStateOf("white") }
     var overscanCarrier by remember { mutableStateOf("none") }
+    // 片边上是否印字（胶片厂商的边码）。留个开关：
+    // ① 有人就喜欢只有边、没有字；② 排查时可一键回到"完全不印字"的行为对照。
+    var overscanEdgeText by remember { mutableStateOf(true) }
     var overscanCameraSeed by remember { mutableIntStateOf(1) }
     var overscanFrameSeed by remember { mutableIntStateOf(1) }
     // 日期后背（RFC-031）：相机在底片上烧的日期/拍摄数据。与片边同属"拍摄层"
@@ -307,7 +322,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             // Ilford、CineStill 几套印法，135 走 Helvetica 或 5×7 点阵，120 走
             // 点阵（Fuji 版式还会把 "FUJI PRO400H" 拆成厂标和型号）。所以这里
             // 唯一要做对的事是**给出该胶片在该片基上真实印的那串字**。
-            append("\"overscan_edge_text\":\"${edgeTextFor(filmVariant, edgeGauge(overscanFormat))}\"")
+            append("\"overscan_edge_text\":\"${if (overscanEdgeText) edgeTextFor(filmVariant, edgeGauge(overscanFormat)) else ""}\"")
             // 开源要求「先裁到片门」(crop the picture to the gate first)：照片画幅必须等于所选门幅
             // 的长/短比，否则引擎拒绝。这里按所选格式自动居中裁到门幅（geometry crop 渲染链先于片边）。
             // geometry_crop 是粘性的：delta 不传会残留上一次的裁切，故每次都显式写全图或门幅裁切。
@@ -390,36 +405,100 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         Diagnostics.log("render", "[$reason] ${filmVariant}/${printVariant}")
         val t0 = System.currentTimeMillis()
         var result: Bitmap? = null
+        // 本次渲染用的那把锁：中途可能被自愈换掉，线程必须持有"自己那一把"，
+        // 否则解锁时会把新闸门错解（IllegalMonitorState）或放掉别人的锁。
+        val gate = renderGate
+        // 分阶段记录当前位置，卡死时能说出卡在哪儿（原生调用不可中断，只能靠这个定位）
+        val stage = java.util.concurrent.atomic.AtomicReference("初始化")
         val t = Thread {
             try {
                 mainRenderPending = true
                 setStep(1, false, true)
+                stage.set("buildDelta")
                 val delta = buildDelta()
+                if (overscanActive) Diagnostics.log("render", "delta=${delta.take(600)}")
                 // 串行化：与缩略图渲染互斥，避免并发抢占 Vulkan GPU
-                synchronized(renderGate) {
-                    eng.setParams(sess, delta)
-                    try { eng.solve(sess, "exposure") } catch (e: Exception) { Diagnostics.log("render", "solve 异常: ${e.message}") }
-                    setStep(1, true, false); setStep(2, false, true)
-                    val b = eng.renderToBitmap(sess, "live")
-                    result = b
-                }
-                Diagnostics.log("render", "renderToBitmap(live) OK ${System.currentTimeMillis() - t0}ms ${result?.width}x${result?.height}")
-                if (overscanActive && sess != 0L) {
+                if (!gate.tryLock(20, java.util.concurrent.TimeUnit.SECONDS)) {
+                    Diagnostics.log("render", "闸门被卡死的旧渲染占用 20s，放弃本次")
+                    stage.set("gate-blocked")
+                } else {
                     try {
-                        val ovs = eng.overscanLayout(sess)
-                        Diagnostics.log("render", "OVSLAYOUT $ovs")
-                    } catch (e: Exception) { /* 诊断失败不影响渲染 */ }
+                        var st = System.currentTimeMillis()
+                        stage.set("setParams")
+                        eng.setParams(sess, delta)
+                        Diagnostics.log("render", "  setParams ${System.currentTimeMillis() - st}ms")
+                        st = System.currentTimeMillis()
+                        stage.set("solve")
+                        try { eng.solve(sess, "exposure") } catch (e: Exception) { Diagnostics.log("render", "solve 异常: ${e.message}") }
+                        Diagnostics.log("render", "  solve ${System.currentTimeMillis() - st}ms")
+                        st = System.currentTimeMillis()
+                        stage.set("renderToBitmap")
+                        setStep(1, true, false); setStep(2, false, true)
+                        val b = eng.renderToBitmap(sess, "live")
+                        result = b
+                        Diagnostics.log("render", "  render ${System.currentTimeMillis() - st}ms")
+                    } finally {
+                        gate.unlock()
+                    }
+                    stage.set("done")
+                    Diagnostics.log("render", "renderToBitmap(live) OK ${System.currentTimeMillis() - t0}ms ${result?.width}x${result?.height}")
+                    if (overscanActive && sess != 0L) {
+                        try {
+                            val ovs = eng.overscanLayout(sess)
+                            Diagnostics.log("render", "OVSLAYOUT $ovs")
+                        } catch (e: Exception) { /* 诊断失败不影响渲染 */ }
+                    }
+                    setStep(2, true, false); setStep(3, true, false)
                 }
-                setStep(2, true, false); setStep(3, true, false)
             } catch (e: Exception) {
                 Diagnostics.log("render", "异常: ${e.message} lastError=${runCatching { eng.lastError() }.getOrNull()}")
             } finally {
                 mainRenderPending = false
             }
         }
-        t.start(); t.join(25000)
-        if (t.isAlive) { Diagnostics.log("render", "[$reason] 渲染超时(25s)"); return null }
+        t.start()
+        // 分片等待：每 5s 报一次当前阶段，卡死也能从日志看出卡在哪一步（原生调用无法中断）
+        var waited = 0L
+        while (waited < 25000L && t.isAlive) {
+            t.join(5000L); waited += 5000L
+            if (t.isAlive) Diagnostics.log("render", "[$reason] 已等 ${waited / 1000}s，卡在 stage=${stage.get()}")
+        }
+        if (t.isAlive) {
+            Diagnostics.log("render", "[$reason] 渲染超时(25s)，卡在 stage=${stage.get()}")
+            // 换闸门：卡死线程仍握着旧锁，新渲染立刻可用（不换的话整机渲染就此报废）
+            renderGate = java.util.concurrent.locks.ReentrantLock()
+            renderWedged = true
+            return null
+        }
+        renderWedged = false
+        wedgeCount = 0
         return result
+    }
+
+    // 自愈：主渲染超时（原生调用卡死，多半是 Vulkan 设备挂起）后，用**新引擎**
+    // （新 Vulkan device）+ 新 session 顶上去。
+    // 旧引擎故意不释放：卡死的 session 锁在它内部永远放不出来，sessionRelease 自己
+    // 会卡住；直接丢句柄，让它烂在那根死线程里，别拖累界面。
+    fun recoverRender(why: String) {
+        val px = photoData
+        if (px == null) { Diagnostics.log("heal", "无源图，跳过自愈"); renderWedged = false; return }
+        renderWedged = false
+        val t0 = System.currentTimeMillis()
+        Diagnostics.log("heal", "开始重建引擎（$why）")
+        try {
+            val ne = SpektraEngine(ctx)
+            if (ne.initError != null) {
+                Diagnostics.log("heal", "新引擎创建失败：${ne.initError}"); engineError = "引擎重建失败：${ne.initError}"; return
+            }
+            val s = ne.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
+            if (s == 0L) { Diagnostics.log("heal", "重新打开图片失败：${ne.lastError()}"); return }
+            engine = ne
+            session = s
+            renderGate = java.util.concurrent.locks.ReentrantLock()
+            Diagnostics.log("heal", "自愈完成 ${System.currentTimeMillis() - t0}ms，会话已换新")
+        } catch (t: Throwable) {
+            Diagnostics.log("heal", "自愈异常：${t.message}")
+        }
     }
 
     // 按需渲染一组型号的缩略图，复用同一 session，缩略图不做曝光求解以提速。
@@ -433,7 +512,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         Diagnostics.log("thumb", "渲染 ${ids.size} 张缩略图 (section=$section film=$filmId print=$printId)")
         val s = eng.open(ts.first, ts.second, ts.third, 3, "{\"preview_long_edge\":800}")
         if (s == 0L) { Diagnostics.log("thumb", "open 失败 ${eng.lastError()}"); return out }
-        synchronized(renderGate) {
+        // 与主渲染共用同一把（可替换的）闸门；抢不到就让位，绝不阻塞主渲染
+        val gate = renderGate
+        val locked = gate.tryLock(8, java.util.concurrent.TimeUnit.SECONDS)
+        if (!locked) { Diagnostics.log("thumb", "闸门被占用，跳过本次缩略图"); eng.sessionRelease(s); return out }
+        try {
             for (v in ids) {
                 // 主渲染优先：用户切胶片/相纸触发主渲染时，缩略图立即让位，避免饿死主渲染(25s超时)
                 if (mainRenderPending) { Diagnostics.log("thumb", "让位主渲染，中断缩略图"); break }
@@ -455,6 +538,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     if (b != null) out["$fs@$ps"] = b
                 } catch (e: Exception) { Diagnostics.log("thumb", "${v.id} 失败: ${e.message}") }
             }
+        } finally {
+            gate.unlock()
         }
         eng.sessionRelease(s)
         Diagnostics.log("thumb", "缩略图完成 ${out.size} 张 ${System.currentTimeMillis() - t0}ms")
@@ -537,8 +622,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     setStep(0, true, false)
                     status = "已导入 ${decoded.second}×${decoded.third}，正在冲洗…"
                     val b = doRender(eng, s, "import")
-                    preview = b
-                    status = if (b != null) "冲洗完成" else "冲洗未完成，点'诊断'"
+                    // 失败时保留上一帧，不要把画面清空成转圈（转圈会让人以为整个 App 挂了）
+                    if (b != null) preview = b
+                    status = if (b != null) "冲洗完成" else if (renderWedged) "引擎卡死，正在重建…" else "冲洗未完成，点'诊断'"
                 } catch (t: Throwable) { status = "导入失败：${t.message}"; Diagnostics.log("import", "异常: ${t.message}") }
                 finally { importBusy = false }
             }
@@ -559,9 +645,29 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         if (session != 0L && eng != null) {
             delay(250)
             withContext(Dispatchers.Default) {
-                val b = doRender(eng, session, "change"); preview = b
+                val b = doRender(eng, session, "change")
+                if (b != null) preview = b
+                // 超时 = 引擎卡死。分三级自愈，并且把"卡死到底跟谁有关"一次测出来：
+                //   第 1 次：换新引擎+新会话重试（多半能救回来）
+                //   第 2 次：若边码文字开着，自动关掉它再试（这一步就是二分：关字还卡 = 不是文字的问题）
+                //   第 3 次：停止自动重试，把结论写到状态栏，免得无脑循环重建
+                if (b == null && renderWedged) {
+                    if (wedgeCount < 99) wedgeCount++
+                    if (wedgeCount == 2 && overscanEdgeText && overscanActive) {
+                        overscanEdgeText = false
+                        Diagnostics.log("heal", "连续卡死，自动关闭边码文字后重试（用于二分定位）")
+                    }
+                    // 无论第几次都换新引擎，保证 App 还活着；但自动重试只做两次，避免无脑循环
+                    recoverRender("change 渲染超时 第${wedgeCount}次")
+                    if (wedgeCount <= 2 && session != 0L) {
+                        val e2 = engine ?: eng
+                        val b2 = doRender(e2, session, "change-retry$wedgeCount")
+                        if (b2 != null) preview = b2
+                    }
+                    if (renderWedged) status = "片边渲染反复卡死（已重试 ${wedgeCount} 次），请点诊断导出日志"
+                }
                 // 主渲染完成后补渲被让位中断的缩略图
-                thumbSrc?.let { ts -> renderMissingThumbs(eng, ts, section, filmVariant, printVariant) }
+                thumbSrc?.let { ts -> renderMissingThumbs(engine ?: eng, ts, section, filmVariant, printVariant) }
             }
         }
     }
@@ -680,6 +786,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             overscanGate = overscanGate, onOverscanGate = { overscanGate = it; renderTick++ },
                             overscanHoles = overscanHoles, onOverscanHoles = { overscanHoles = it; renderTick++ },
                             overscanCarrier = overscanCarrier, onOverscanCarrier = { overscanCarrier = it; renderTick++ },
+                            overscanEdgeText = overscanEdgeText,
+                            onOverscanEdgeText = { overscanEdgeText = it; renderTick++ },
                             onReseed = { overscanCameraSeed = 1 + (Math.random() * 1e6).toInt(); overscanFrameSeed = 1 + (Math.random() * 1e6).toInt(); renderTick++ },
                             dateBack = dateBack, onDateBack = { dateBack = it }, onDateBackCommit = { renderTick++ },
                             reduceMotion = reduceMotion,
@@ -1066,6 +1174,7 @@ fun FormatTab(
     overscanGate: String, onOverscanGate: (String) -> Unit,
     overscanHoles: String, onOverscanHoles: (String) -> Unit,
     overscanCarrier: String, onOverscanCarrier: (String) -> Unit,
+    overscanEdgeText: Boolean, onOverscanEdgeText: (Boolean) -> Unit,
     dateBack: DateBackCfg, onDateBack: (DateBackCfg) -> Unit, onDateBackCommit: () -> Unit,
     onReseed: () -> Unit,
     reduceMotion: Boolean,
@@ -1141,6 +1250,15 @@ fun FormatTab(
                 overscanGate, onOverscanGate)
             OverscanSegRow("齿孔 Holes", listOf("white", "black"), overscanHoles, onOverscanHoles)
             OverscanSegRow("载体 Carrier", listOf("none", "black", "open"), overscanCarrier, onOverscanCarrier)
+            // 边码文字：胶片厂印在片基上的那行字（KODAK GB 200-7 / FUJI S-400 / EASTMAN 5219…）
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column {
+                    Text("边码文字 Edge Print", color = Color.White, fontSize = 13.sp)
+                    Text("厂商印在片基上的型号与帧号", color = Ios.label2, fontSize = 11.sp)
+                }
+                Spacer(Modifier.weight(1f))
+                Switch(checked = overscanEdgeText, onCheckedChange = onOverscanEdgeText)
+            }
             Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("随机种子 Reseed", color = Color.White, fontSize = 13.sp)
                 Spacer(Modifier.weight(1f))
