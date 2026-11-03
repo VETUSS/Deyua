@@ -217,6 +217,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     var overscanCarrier by remember { mutableStateOf("none") }
     var overscanCameraSeed by remember { mutableIntStateOf(1) }
     var overscanFrameSeed by remember { mutableIntStateOf(1) }
+    // 日期后背（RFC-031）：相机在底片上烧的日期/拍摄数据。与片边同属"拍摄层"
+    // （SHOOT，非 live），改一次就要重冲一次负片。
+    var dateBack by remember { mutableStateOf(DateBackCfg()) }
+    // 照片的拍摄日 [年, 月, 日]（EXIF DateTimeOriginal）；没有 EXIF 时用当天，
+    // 与相机日期后背没设时间就跑一样。
+    var photoDate by remember { mutableStateOf<IntArray?>(null) }
+    // 拍摄数据行（RFC-033）：`1/250 F5.6 A +0.3 24mm`，style=data 时印这一行。
+    var photoDataLine by remember { mutableStateOf("") }
     var renderTick by remember { mutableIntStateOf(0) }
     var section by remember { mutableIntStateOf(0) }   // 0=胶片 1=相纸
     var thumbReq by remember { mutableIntStateOf(0) }  // 缩略图渲染请求版本号，用于取消过期的缩略图渲染
@@ -292,7 +300,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             append(",\"overscan_active\":true,\"overscan_format\":\"$overscanFormat\",\"overscan_mode\":\"$overscanMode\",")
             append("\"overscan_camera_seed\":$overscanCameraSeed,\"overscan_frame_seed\":$overscanFrameSeed,")
             append("\"overscan_fog\":$overscanFog,\"overscan_leaks\":$overscanLeaks,")
-            append("\"overscan_gate\":\"$overscanGate\",\"overscan_holes\":\"$overscanHoles\",\"overscan_carrier\":\"$overscanCarrier\"")
+            append("\"overscan_gate\":\"$overscanGate\",\"overscan_holes\":\"$overscanHoles\",\"overscan_carrier\":\"$overscanCarrier\",")
+            // [v0.8.93-r2] 片边上印什么字（RFC-032 的 edge_text）。
+            // 引擎侧只认一行文字，位置/字体/字重/截断全由胶片自带的版式决定：
+            // edge_look_for(stock) 分出 Kodak、Fujifilm 负片、Fujifilm 反转片、
+            // Ilford、CineStill 几套印法，135 走 Helvetica 或 5×7 点阵，120 走
+            // 点阵（Fuji 版式还会把 "FUJI PRO400H" 拆成厂标和型号）。所以这里
+            // 唯一要做对的事是**给出该胶片在该片基上真实印的那串字**。
+            append("\"overscan_edge_text\":\"${edgeTextFor(filmVariant, edgeGauge(overscanFormat))}\"")
             // 开源要求「先裁到片门」(crop the picture to the gate first)：照片画幅必须等于所选门幅
             // 的长/短比，否则引擎拒绝。这里按所选格式自动居中裁到门幅（geometry crop 渲染链先于片边）。
             // geometry_crop 是粘性的：delta 不传会残留上一次的裁切，故每次都显式写全图或门幅裁切。
@@ -342,6 +357,31 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             append(",\"overscan_active\":false,")
             // 非片边：显式复位裁切，避免上次片边留下的 gate crop 残留（geometry_crop 是粘性的）
             append("\"geometry_crop_x\":0,\"geometry_crop_y\":0,\"geometry_crop_w\":1,\"geometry_crop_h\":1")
+        }
+        // ---- 日期后背（RFC-031）----
+        // 与片边一样是粘性字段：active 必须**每帧**显式下发，否则关不掉
+        // （apply_delta 只写 delta 里出现过的键）。它是 SHOOT 层，改动会重冲负片。
+        append(",\"date_imprint_active\":${dateBack.active}")
+        if (dateBack.active) {
+            // 日期文本由宿主排好再交给引擎（引擎只画字形，不认日历）。
+            // 开源默认日式：`'26 11 4` —— 两位年份带撇号、月日无前导零。
+            val cal = java.util.Calendar.getInstance()
+            val d0 = photoDate
+            val yy = (d0?.get(0) ?: cal.get(java.util.Calendar.YEAR)) % 100
+            val mm = d0?.get(1) ?: (cal.get(java.util.Calendar.MONTH) + 1)
+            val dd = d0?.get(2) ?: cal.get(java.util.Calendar.DAY_OF_MONTH)
+            val dateTxt = "'%02d %d %d".format(yy, mm, dd)
+            // data 面印拍摄数据，lcd/dots 面印日期（RFC-031/033）
+            val txt = if (dateBack.style == "data") photoDataLine else dateTxt
+            append(",\"date_imprint_style\":\"${dateBack.style}\",")
+            append("\"date_imprint_text\":\"${jsonEsc(txt)}\",")
+            // placement：frame=画面内四角，rebate=齿孔间（135）/片边（120）。
+            // 引擎在 120 的无片边情况下会直接 return：那行本来就没地方印。
+            append("\"date_imprint_placement\":\"${dateBack.placement}\",")
+            append("\"date_imprint_corner\":\"${dateBack.corner}\",")
+            append("\"date_imprint_size\":${dateBack.size},\"date_imprint_ev\":${dateBack.ev},")
+            // 数据行：仅当日期面额外带数据时空着（保持与开源同为一次曝光）
+            append("\"date_imprint_data_text\":\"${jsonEsc(photoDataLine)}\"")
         }
         append("}")
     }
@@ -481,6 +521,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         ?: throw IllegalArgumentException("无法解码所选图片")
                     photoData = decoded; sourceW = decoded.second; sourceH = decoded.third
                     Diagnostics.log("import", "解码 OK ${decoded.second}x${decoded.third}")
+                    // 日期后背要的拍摄日与数据行：从 EXIF 取。读不到就让日期后背退回当天、
+                    // 并且不印数据行 —— 和一台没设时间的相机一样，不编造数值。
+                    runCatching { readExifShooting(ctx, pending) }.getOrNull()?.let { (d, line) ->
+                        photoDate = d; photoDataLine = line
+                        Diagnostics.log("import", "EXIF 拍摄日=${d?.joinToString("-") ?: "无"} 数据=\"$line\"")
+                    }
                     // 生成缩略图专用小源（长边~600）：缩略图渲染用它，避免每次拿全尺寸 float open，显著降低内存与耗时
                     thumbSrc = downsampleFloat(decoded.first, decoded.second, decoded.third, 600)
                     if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
@@ -635,6 +681,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             overscanHoles = overscanHoles, onOverscanHoles = { overscanHoles = it; renderTick++ },
                             overscanCarrier = overscanCarrier, onOverscanCarrier = { overscanCarrier = it; renderTick++ },
                             onReseed = { overscanCameraSeed = 1 + (Math.random() * 1e6).toInt(); overscanFrameSeed = 1 + (Math.random() * 1e6).toInt(); renderTick++ },
+                            dateBack = dateBack, onDateBack = { dateBack = it }, onDateBackCommit = { renderTick++ },
                             reduceMotion = reduceMotion,
                         )
                     }
@@ -1019,6 +1066,7 @@ fun FormatTab(
     overscanGate: String, onOverscanGate: (String) -> Unit,
     overscanHoles: String, onOverscanHoles: (String) -> Unit,
     overscanCarrier: String, onOverscanCarrier: (String) -> Unit,
+    dateBack: DateBackCfg, onDateBack: (DateBackCfg) -> Unit, onDateBackCommit: () -> Unit,
     onReseed: () -> Unit,
     reduceMotion: Boolean,
 ) {
@@ -1101,6 +1149,45 @@ fun FormatTab(
                     .clickable { onReseed() }.padding(horizontal = 14.dp, vertical = 7.dp))
             }
         }
+
+        // ---- 日期后背（RFC-031）----
+        // 独立于片边的开关：画面内角落(placement=frame)在裸照片上也能印，
+        // 齿孔间(rebate)才需要片边。开源的三种字面这里都给。
+        // 分段/开关改完立刻提交渲染；滑块拖动时只改值，松手才渲染（同其它滑块的规矩）。
+        val applyDate: (DateBackCfg) -> Unit = { c -> onDateBack(c); onDateBackCommit() }
+        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("日期后背 Date Back", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.weight(1f))
+            Switch(checked = dateBack.active, onCheckedChange = { applyDate(dateBack.copy(active = it)) })
+        }
+        if (dateBack.active) {
+            // 字面：LCD 七段 / 点阵 / 拍摄数据（RFC-033）
+            OverscanSegRow("字面 Face", listOf("lcd", "dots", "data"), dateBack.style,
+                { applyDate(dateBack.copy(style = it)) }) { it.uppercase() }
+            // 位置：画面内四角 / 齿孔间（135）· 片边（120）
+            OverscanSegRow("位置 Place", listOf("frame", "rebate"), dateBack.placement,
+                { applyDate(dateBack.copy(placement = it)) }) { if (it == "frame") "画面内" else "齿孔间" }
+            // 角落（仅画面内有效；齿孔间的位置由引擎按版面排）
+            OverscanSegRow("角落 Corner", listOf("br", "bl", "tr", "tl"), dateBack.corner,
+                { applyDate(dateBack.copy(corner = it)) }) {
+                when (it) { "br" -> "右下"; "bl" -> "左下"; "tr" -> "右上"; else -> "左上" }
+            }
+            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("字号 Size", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f)); Text("%.2f×".format(dateBack.size), color = Color.White, fontSize = 13.sp)
+            }
+            TickerSlider(value = dateBack.size, onValueChange = { onDateBack(dateBack.copy(size = it)) },
+                onValueChangeFinished = onDateBackCommit, valueRange = 0.4f..3f, snapStep = 0.1f, majorStep = 1f,
+                reduceMotion = reduceMotion, modifier = Modifier.padding(horizontal = 12.dp))
+            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("浓度 EV", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f)); Text("%+.1f".format(dateBack.ev), color = Color.White, fontSize = 13.sp)
+            }
+            TickerSlider(value = dateBack.ev, onValueChange = { onDateBack(dateBack.copy(ev = it)) },
+                onValueChangeFinished = onDateBackCommit, valueRange = -2f..8f, snapStep = 0.5f, majorStep = 2f,
+                reduceMotion = reduceMotion, modifier = Modifier.padding(horizontal = 12.dp))
+        }
     }
 }
 
@@ -1140,16 +1227,120 @@ private fun osBestFormat(w: Int, h: Int): String {
     ).minBy { kotlin.math.abs(it.second - r) }.first
 }
 
+// ---------------------------------------------------------------------------
+// 日期后背（RFC-031）的界面状态。
+// 与片边一样属于"拍摄层"（SHOOT，非 live）：改一个值就要重冲一次负片。
+// ---------------------------------------------------------------------------
+data class DateBackCfg(
+    val active: Boolean = false,
+    val style: String = "lcd",        // lcd 七段液晶 | dots 点阵 | data 拍摄数据
+    val placement: String = "frame",  // frame 画面内四角 | rebate 齿孔间(135)/片边(120)
+    val corner: String = "br",        // br 右下 | bl 左下 | tr 右上 | tl 左上
+    val size: Float = 1f,             // 0.4…3，相对基准字号
+    val ev: Float = 3.5f,             // −2…8，印字的曝光量（浓淡）
+)
+
+// 片幅 -> 胶片规格。同一卷胶片在 135 与 120 上印的字并不一样，边码表按规格分两列。
+private fun edgeGauge(format: String): String =
+    if (format == "135" || format == "135_half" || format == "135_xpan") "135" else "120"
+
+// 片边的印刷名，逐条照搬开源 Session+FilmEdge.swift::edgeText(for:gauge:) 的实测表
+// （owner 的 reference_film/ 片条，2026-10-03）：值为 (135 印的字, 120 印的字)。
+// 这些是胶片厂商自己印在片基上的字，不是产品目录名 —— Gold 200 印 "GB 200-7"，
+// Ektachrome 印 "E100"，Provia 印 "FUJI RDPIII"，Vision3 印 Eastman 编号。
+private val EDGE_PRINT: Map<String, Pair<String, String>> = mapOf(
+    "kodak_gold_200" to ("KODAK GB 200-7" to "KODAK 200"),
+    "kodak_portra_800" to ("KODAK PORTRA 800-3" to "KODAK PORTRA 800"),
+    "kodak_portra_800_push1" to ("KODAK PORTRA 800-3" to "KODAK PORTRA 800"),
+    "kodak_portra_800_push2" to ("KODAK PORTRA 800-3" to "KODAK PORTRA 800"),
+    "kodak_ultramax_400" to ("KODAK GC 400" to "KODAK GC 400"),
+    "kodak_ektachrome_100" to ("KODAK E100" to "KODAK E100"),
+    "fujifilm_c200" to ("FUJI 200" to "FUJI 200"),
+    "fujifilm_xtra_400" to ("S-400" to "FUJI S-400"),
+    "fujifilm_pro_400h" to ("PRO400H" to "FUJI PRO400H"),
+    "fujifilm_provia_100f" to ("FUJI RDPIII" to "FUJI RDPIII"),
+    "fujifilm_velvia_100" to ("RVP100" to "FUJI RVP100"),
+    "kodak_vision3_50d" to ("EASTMAN 5203" to "EASTMAN 5203"),
+    "kodak_vision3_250d" to ("EASTMAN 5207" to "EASTMAN 5207"),
+    "kodak_vision3_200t" to ("EASTMAN 5213" to "EASTMAN 5213"),
+    "kodak_vision3_500t" to ("EASTMAN 5219" to "EASTMAN 5219"),
+    "cinestill_800t" to ("CINESTILL 800T" to "CINESTILL 800T"),
+    "kodak_tri_x_400" to ("KODAK 400TX" to "KODAK 400TX"),
+    "kodak_tmax_100" to ("KODAK 100TMX" to "KODAK 100TMX"),
+    "fujifilm_neopan_acros_100_ii" to ("FUJI 100 ACROS II" to "FUJI 100 ACROS II"),
+    "ilford_hp5_plus_400" to ("ILFORD HP5 PLUS" to "ILFORD HP5 PLUS"),
+)
+
+// 表外的胶片退回型号名本身（大写）。与开源的 `stock.name.uppercased()` 同义：
+// 引擎会按该胶片的版式再截断到能放下的长度，所以这里不必手工缩短。
+private fun edgeTextFor(filmId: String, gauge: String): String {
+    EDGE_PRINT[filmId]?.let { return if (gauge == "120") it.second else it.first }
+    val label = ALL_VARIANTS.firstOrNull { it.id == filmId }?.label ?: filmId
+    return label.substringBefore(" · ").trim().uppercase()
+}
+
+// JSON 字符串转义（片边名与日期都在 JSON 里，引号/反斜杠必须转义）
+private fun jsonEsc(s: String): String =
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+
+// 一位小数、去掉末尾的 .0：1.8 / 2 / 11（与开源 trimmed() 一致）
+private fun trimNum(v: Double): String {
+    val s = "%.1f".format(v)
+    return if (s.endsWith(".0")) s.dropLast(2) else s
+}
+
+// 读照片的拍摄日与拍摄数据（RFC-031/033）。RAW 与栅格都由 ExifInterface 覆盖；
+// 读不到就返回 null/空，界面会退回当天日期、并且不印数据行。
+private fun readExifShooting(ctx: Context, uri: Uri): Pair<IntArray?, String> {
+    var day: IntArray? = null
+    var line = ""
+    runCatching {
+        ctx.contentResolver.openInputStream(uri)?.use { ins ->
+            val ex = ExifInterface(ins)
+            val dt = ex.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: ex.getAttribute(ExifInterface.TAG_DATETIME)
+            dt?.let { s ->
+                Regex("""(\d{4})[:\-](\d{1,2})[:\-](\d{1,2})""").find(s)?.let { m ->
+                    day = intArrayOf(
+                        m.groupValues[1].toIntOrNull() ?: 0,
+                        m.groupValues[2].toIntOrNull() ?: 0,
+                        m.groupValues[3].toIntOrNull() ?: 0
+                    )
+                }
+            }
+            // 数据行：快门、光圈、模式、补偿、等效焦距；上限 22 字符（RFC-033 §5），
+            // 放不下就从右往左丢字段 —— 与开源 ShootingData.dataText 同一规则。
+            val f = mutableListOf<String>()
+            ex.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.toDoubleOrNull()?.let { t ->
+                if (t > 0) f += if (t >= 1.0) "${trimNum(t)}s" else "1/${(1.0 / t).toInt()}"
+            }
+            ex.getAttribute(ExifInterface.TAG_F_NUMBER)?.toDoubleOrNull()?.let { f += "F${trimNum(it)}" }
+            ex.getAttribute(ExifInterface.TAG_EXPOSURE_PROGRAM)?.toIntOrNull()?.let { p ->
+                when (p) { 1 -> f += "M"; 2 -> f += "P"; 3 -> f += "A"; 4 -> f += "S" }
+            }
+            ex.getAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE)?.toDoubleOrNull()?.let { b ->
+                val r = kotlin.math.round(b * 10) / 10.0
+                if (r != 0.0) f += "%+.1f".format(r)
+            }
+            ex.getAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM)?.toIntOrNull()?.let { f += "${it}mm" }
+            while (f.isNotEmpty() && f.joinToString(" ").length > 22) f.removeAt(f.lastIndex)
+            line = f.joinToString(" ")
+        }
+    }
+    return day to line
+}
+
 // 一个带左标签的分段胶囊行（片边枚举选择）
 @Composable
-fun OverscanSegRow(title: String, options: List<String>, current: String, onSelect: (String) -> Unit) {
+fun OverscanSegRow(title: String, options: List<String>, current: String, onSelect: (String) -> Unit,
+                   display: (String) -> String = { o: String -> if (o == "auto") "Auto" else o.replaceFirstChar { it.uppercase() } }) {
     Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, color = Color.White, fontSize = 13.sp)
         Spacer(Modifier.weight(1f))
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             options.forEach { o ->
                 val active = current == o
-                Text(if (o == "auto") "Auto" else o.replaceFirstChar { it.uppercase() },
+                Text(display(o),
                     color = if (active) Orange else Color.White, fontSize = 12.sp,
                     modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(9.dp))
                         .background(if (active) Ios.panelRaised else Color.Transparent)

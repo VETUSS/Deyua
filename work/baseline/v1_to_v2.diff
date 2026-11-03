@@ -1,0 +1,21 @@
+--- b55759ede0364923@v1	2026-11-03 22:33:10.151302600 +0800
++++ b55759ede0364923@v2	2026-11-03 22:34:53.310145000 +0800
+@@ -331,8 +331,17 @@
+                 "origin=${"%.4f".format(cx)},${"%.4f".format(cy)}")
+             append(",\"geometry_crop_x\":$cx,\"geometry_crop_y\":$cy,\"geometry_crop_w\":$cw,\"geometry_crop_h\":$ch")
+         } else {
++            // [FIX 0.8.93-r1] 片边开不回去的**唯一**原因在这里。
++            // 引擎的 apply_delta() 只写 delta 里**出现过**的字段（params.cpp 里
++            // `for (const auto& kv : delta.fields())`），没出现的字段保持原值。
++            // 所以关闭片边时若只复位 geometry_crop 而不下发 overscan_active，
++            // 引擎侧的 overscan.active 仍是上一次的 true，片边就一直印在画面上
++            // —— 这正是"开关拨回去没反应、必须杀进程才恢复"的成因。
++            // overscan_active 是非 live 的 SHOOT 字段，传 false 会让引擎重建管线
++            // （canvas 回落到源图尺寸）并丢弃负片缓存重渲，正是关掉片边该做的事。
++            append(",\"overscan_active\":false,")
+             // 非片边：显式复位裁切，避免上次片边留下的 gate crop 残留（geometry_crop 是粘性的）
+-            append(",\"geometry_crop_x\":0,\"geometry_crop_y\":0,\"geometry_crop_w\":1,\"geometry_crop_h\":1")
++            append("\"geometry_crop_x\":0,\"geometry_crop_y\":0,\"geometry_crop_w\":1,\"geometry_crop_h\":1")
+         }
+         append("}")
+     }
