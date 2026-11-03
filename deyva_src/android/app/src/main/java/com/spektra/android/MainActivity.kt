@@ -81,9 +81,11 @@ import kotlinx.coroutines.withContext
 // 本次渲染被判定为引擎卡死（超时）：下一次渲染之前要先重建会话/引擎，
 // 否则会对着一个永远不返回的 session 干等。
 @Volatile private var renderWedged = false
-// 连续卡死次数：用来决定自愈策略（1 次→重建重试；2 次→关掉边码文字再试；3 次→停止自动重试）。
-// 只要有一次渲染成功就清零。
-@Volatile private var wedgeCount = 0
+// 分级自救用的"临时关掉"开关。用 volatile 而不是 Compose 状态，是因为它由渲染线程
+// 在重试前改写、又被 buildDelta 在渲染线程立刻读回；走快照有可能读到旧值，
+// 那二分结论就错了。用户重新打开对应开关时清掉。
+@Volatile private var forceNoEdgeText = false
+@Volatile private var forceNoOverscan = false
 
 // Apple 流体规范：可中断弹簧动画；系统开启"减少动态"时自动降级为瞬时（snap）
 fun <T> fluidSpec(reduce: Boolean): AnimationSpec<T> =
@@ -311,7 +313,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         val grainOn = grainAmount > 0f
         append("\"grain_active\":$grainOn,\"grain_amount\":$grainAmount,\"grain_sublayers_active\":$grainOn")
         // 片边（引擎真实 overscan）：开启时把格式/模式/seed/雾/漏光/片门/齿孔/载体交给引擎
-        if (overscanActive) {
+        // forceNoOverscan 只由分级自救写入：卡死重试时临时按"无片边"下发，不改用户的开关状态。
+        if (overscanActive && !forceNoOverscan) {
             append(",\"overscan_active\":true,\"overscan_format\":\"$overscanFormat\",\"overscan_mode\":\"$overscanMode\",")
             append("\"overscan_camera_seed\":$overscanCameraSeed,\"overscan_frame_seed\":$overscanFrameSeed,")
             append("\"overscan_fog\":$overscanFog,\"overscan_leaks\":$overscanLeaks,")
@@ -322,7 +325,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             // Ilford、CineStill 几套印法，135 走 Helvetica 或 5×7 点阵，120 走
             // 点阵（Fuji 版式还会把 "FUJI PRO400H" 拆成厂标和型号）。所以这里
             // 唯一要做对的事是**给出该胶片在该片基上真实印的那串字**。
-            append("\"overscan_edge_text\":\"${if (overscanEdgeText) edgeTextFor(filmVariant, edgeGauge(overscanFormat)) else ""}\"")
+            append("\"overscan_edge_text\":\"${if (overscanEdgeText && !forceNoEdgeText) edgeTextFor(filmVariant, edgeGauge(overscanFormat)) else ""}\"")
             // 开源要求「先裁到片门」(crop the picture to the gate first)：照片画幅必须等于所选门幅
             // 的长/短比，否则引擎拒绝。这里按所选格式自动居中裁到门幅（geometry crop 渲染链先于片边）。
             // geometry_crop 是粘性的：delta 不传会残留上一次的裁切，故每次都显式写全图或门幅裁切。
@@ -401,7 +404,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         append("}")
     }
 
-    fun doRender(eng: SpektraEngine, sess: Long, reason: String): Bitmap? {
+    fun doRender(eng: SpektraEngine, sess: Long, reason: String, timeoutMs: Long = 25000L): Bitmap? {
         Diagnostics.log("render", "[$reason] ${filmVariant}/${printVariant}")
         val t0 = System.currentTimeMillis()
         var result: Bitmap? = null
@@ -431,6 +434,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         stage.set("solve")
                         try { eng.solve(sess, "exposure") } catch (e: Exception) { Diagnostics.log("render", "solve 异常: ${e.message}") }
                         Diagnostics.log("render", "  solve ${System.currentTimeMillis() - st}ms")
+                        // 渲染前先问一次布局：卡死时也能在日志里看到这一帧到底按哪种版式画、
+                        // 画布多大。0.8.93 里是把这句放在渲染之后，一卡就什么都看不到。
+                        if (overscanActive && sess != 0L) {
+                            try {
+                                val pre = eng.overscanLayout(sess)
+                                Diagnostics.log("render", "PREOVS ${pre.take(300)}")
+                            } catch (e: Exception) { Diagnostics.log("render", "PREOVS 失败: ${e.message}") }
+                        }
                         st = System.currentTimeMillis()
                         stage.set("renderToBitmap")
                         setStep(1, true, false); setStep(2, false, true)
@@ -459,19 +470,18 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         t.start()
         // 分片等待：每 5s 报一次当前阶段，卡死也能从日志看出卡在哪一步（原生调用无法中断）
         var waited = 0L
-        while (waited < 25000L && t.isAlive) {
+        while (waited < timeoutMs && t.isAlive) {
             t.join(5000L); waited += 5000L
             if (t.isAlive) Diagnostics.log("render", "[$reason] 已等 ${waited / 1000}s，卡在 stage=${stage.get()}")
         }
         if (t.isAlive) {
-            Diagnostics.log("render", "[$reason] 渲染超时(25s)，卡在 stage=${stage.get()}")
+            Diagnostics.log("render", "[$reason] 渲染超时(${timeoutMs / 1000}s)，卡在 stage=${stage.get()}")
             // 换闸门：卡死线程仍握着旧锁，新渲染立刻可用（不换的话整机渲染就此报废）
             renderGate = java.util.concurrent.locks.ReentrantLock()
             renderWedged = true
             return null
         }
         renderWedged = false
-        wedgeCount = 0
         return result
     }
 
@@ -499,6 +509,57 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         } catch (t: Throwable) {
             Diagnostics.log("heal", "自愈异常：${t.message}")
         }
+    }
+
+    // 换引擎后重试一次
+    fun retryAfterHeal(why: String): Bitmap? {
+        recoverRender(why)
+        if (session == 0L) { Diagnostics.log("heal", "$why：会话没换成，跳过该级"); return null }
+        val e2 = engine ?: return null
+        return doRender(e2, session, why, 12000L)
+    }
+
+    // 渲染 + 分级自救。卡死时逐级重试，最后一级回到 r1 基线（关掉片边），
+    // 保证界面永远能出图，不再需要杀进程。
+    // 每一级的结论都写进日志 —— 这本身就是二分：哪一级开始能出图，祸首就是上一级剥掉的那个参数。
+    fun renderWithHeal(eng0: SpektraEngine, sess0: Long, reason: String): Bitmap? {
+        val b0 = doRender(eng0, sess0, reason, 12000L)
+        if (b0 != null) return b0
+        if (!renderWedged) return null
+        Diagnostics.log("heal", "=== $reason 卡死，开始分级自救 ===")
+        // 第 1 级：同参数，换新引擎 + 新会话
+        retryAfterHeal("$reason-r1换引擎")?.let {
+            Diagnostics.log("heal", "结论：换引擎即恢复 —— 与参数无关，偏向设备/会话状态")
+            return it
+        }
+        // 第 2 级：关掉边码文字
+        if (overscanActive && overscanEdgeText) {
+            forceNoEdgeText = true
+            Diagnostics.log("heal", "第2级：关闭边码文字后重试")
+            val b2 = retryAfterHeal("$reason-r2无边码")
+            if (b2 != null) {
+                overscanEdgeText = false   // 界面同步关掉，别让开关显示得和画面不一致
+                Diagnostics.log("heal", "结论：卡死由【边码文字】引起 —— 关字即出图")
+                return b2
+            }
+            forceNoEdgeText = false        // 不是文字的问题，把开关还给用户
+        }
+        // 第 3 级：关片边，回到 r1 基线
+        if (overscanActive) {
+            Diagnostics.log("heal", "第3级：临时关闭片边后重试")
+            forceNoOverscan = true
+            val b3 = retryAfterHeal("$reason-r3无片边")
+            if (b3 != null) {
+                overscanActive = false     // 界面同步关掉
+                Diagnostics.log("heal", "结论：卡死由【片边 $overscanFormat】本身引起；已关片边出图")
+                status = "该构图下片边会卡死引擎，已临时关闭片边（可用「诊断」导出日志）"
+                return b3
+            }
+            forceNoOverscan = false
+        }
+        Diagnostics.log("heal", "三级重试都没出图（连片边都关了），问题在更底层")
+        status = "渲染卡死（三级重试均失败），请用「诊断」导出日志"
+        return null
     }
 
     // 按需渲染一组型号的缩略图，复用同一 session，缩略图不做曝光求解以提速。
@@ -621,7 +682,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     photoBmp = makeThumb(decoded.first, decoded.second, decoded.third, 1600)
                     setStep(0, true, false)
                     status = "已导入 ${decoded.second}×${decoded.third}，正在冲洗…"
-                    val b = doRender(eng, s, "import")
+                    val b = renderWithHeal(eng, s, "import")
                     // 失败时保留上一帧，不要把画面清空成转圈（转圈会让人以为整个 App 挂了）
                     if (b != null) preview = b
                     status = if (b != null) "冲洗完成" else if (renderWedged) "引擎卡死，正在重建…" else "冲洗未完成，点'诊断'"
@@ -645,27 +706,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         if (session != 0L && eng != null) {
             delay(250)
             withContext(Dispatchers.Default) {
-                val b = doRender(eng, session, "change")
+                // 卡死不再"打到死"：分级自救会逐级剥参数重试，直到能出图，
+                // 并且把"哪一级开始能出图"写进日志（这就是二分定位）。
+                val b = renderWithHeal(eng, session, "change")
                 if (b != null) preview = b
-                // 超时 = 引擎卡死。分三级自愈，并且把"卡死到底跟谁有关"一次测出来：
-                //   第 1 次：换新引擎+新会话重试（多半能救回来）
-                //   第 2 次：若边码文字开着，自动关掉它再试（这一步就是二分：关字还卡 = 不是文字的问题）
-                //   第 3 次：停止自动重试，把结论写到状态栏，免得无脑循环重建
-                if (b == null && renderWedged) {
-                    if (wedgeCount < 99) wedgeCount++
-                    if (wedgeCount == 2 && overscanEdgeText && overscanActive) {
-                        overscanEdgeText = false
-                        Diagnostics.log("heal", "连续卡死，自动关闭边码文字后重试（用于二分定位）")
-                    }
-                    // 无论第几次都换新引擎，保证 App 还活着；但自动重试只做两次，避免无脑循环
-                    recoverRender("change 渲染超时 第${wedgeCount}次")
-                    if (wedgeCount <= 2 && session != 0L) {
-                        val e2 = engine ?: eng
-                        val b2 = doRender(e2, session, "change-retry$wedgeCount")
-                        if (b2 != null) preview = b2
-                    }
-                    if (renderWedged) status = "片边渲染反复卡死（已重试 ${wedgeCount} 次），请点诊断导出日志"
-                }
                 // 主渲染完成后补渲被让位中断的缩略图
                 thumbSrc?.let { ts -> renderMissingThumbs(engine ?: eng, ts, section, filmVariant, printVariant) }
             }
@@ -777,7 +821,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             grain = grainAmount, onGrainChange = { grainAmount = it }, onGrainCommit = { renderTick++ },
                             overscanActive = overscanActive, onOverscanActive = { on ->
                                 // 开启片边时按当前照片比例自动匹配最接近的 gate 格式，避免照片被大量裁切破坏画面
-                                if (on) overscanFormat = osBestFormat(sourceW, sourceH)
+                                if (on) { overscanFormat = osBestFormat(sourceW, sourceH); forceNoOverscan = false }
                                 overscanActive = on; renderTick++
                             },
                             overscanFormat = overscanFormat, onOverscanFormat = { overscanFormat = it; renderTick++ },
@@ -787,7 +831,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             overscanHoles = overscanHoles, onOverscanHoles = { overscanHoles = it; renderTick++ },
                             overscanCarrier = overscanCarrier, onOverscanCarrier = { overscanCarrier = it; renderTick++ },
                             overscanEdgeText = overscanEdgeText,
-                            onOverscanEdgeText = { overscanEdgeText = it; renderTick++ },
+                            onOverscanEdgeText = { if (it) forceNoEdgeText = false; overscanEdgeText = it; renderTick++ },
                             onReseed = { overscanCameraSeed = 1 + (Math.random() * 1e6).toInt(); overscanFrameSeed = 1 + (Math.random() * 1e6).toInt(); renderTick++ },
                             dateBack = dateBack, onDateBack = { dateBack = it }, onDateBackCommit = { renderTick++ },
                             reduceMotion = reduceMotion,

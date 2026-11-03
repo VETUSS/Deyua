@@ -89,7 +89,11 @@ class SpektraEngine(private val context: Context) {
     /** 渲染结果转 Bitmap（RGBA8）。 */
     fun renderToBitmap(session: Long, tier: String): Bitmap? {
         val wh = IntArray(2)
+        // 三段计时：native 不返回 / ShortArray 回传 / 转 Bitmap，卡死时能一眼分清
+        val t0 = System.currentTimeMillis()
         val rgba16 = render(session, tier, wh) ?: return null
+        val t1 = System.currentTimeMillis()
+        Diagnostics.log("render", "    native ${t1 - t0}ms ${wh[0]}x${wh[1]}")
         val w = wh[0]; val h = wh[1]
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val px = IntArray(w * h)
@@ -101,6 +105,7 @@ class SpektraEngine(private val context: Context) {
             px[i] = (0xFF shl 24) or ((r shr 8) shl 16) or ((g shr 8) shl 8) or (b shr 8)
         }
         bmp.setPixels(px, 0, w, 0, 0, w, h)
+        Diagnostics.log("render", "    bitmap ${System.currentTimeMillis() - t1}ms")
         return bmp
     }
 
