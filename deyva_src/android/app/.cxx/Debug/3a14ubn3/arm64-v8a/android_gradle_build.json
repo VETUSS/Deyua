@@ -1,0 +1,40 @@
+{
+  "buildFiles": [
+    "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/src/main/cpp/CMakeLists.txt"
+  ],
+  "cleanCommandsComponents": [
+    [
+      "/usr/bin/ninja",
+      "-C",
+      "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/3a14ubn3/arm64-v8a",
+      "clean"
+    ]
+  ],
+  "buildTargetsCommandComponents": [
+    "/usr/bin/ninja",
+    "-C",
+    "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/3a14ubn3/arm64-v8a",
+    "{LIST_OF_TARGETS_TO_BUILD}"
+  ],
+  "libraries": {
+    "jni_bridge::@6890427a1f51a3e7e1df": {
+      "toolchain": "toolchain",
+      "abi": "arm64-v8a",
+      "artifactName": "jni_bridge",
+      "output": "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/build/intermediates/cxx/Debug/3a14ubn3/obj/arm64-v8a/libjni_bridge.so",
+      "runtimeFiles": [
+        "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/src/main/jniLibs/arm64-v8a/spektrafilm_engine.so"
+      ]
+    }
+  },
+  "toolchains": {
+    "toolchain": {
+      "cCompilerExecutable": "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android-sdk/ndk/25.1.8937393/toolchains/llvm/prebuilt/linux-x86_64/bin/clang.lld",
+      "cppCompilerExecutable": "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android-sdk/ndk/25.1.8937393/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++.lld"
+    }
+  },
+  "cFileExtensions": [],
+  "cppFileExtensions": [
+    "cpp"
+  ]
+}

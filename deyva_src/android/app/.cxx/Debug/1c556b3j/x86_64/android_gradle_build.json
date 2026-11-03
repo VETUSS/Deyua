@@ -1,0 +1,53 @@
+{
+  "buildFiles": [
+    "D:\\xm\\deyva_src\\android\\app\\src\\main\\cpp\\CMakeLists.txt"
+  ],
+  "cleanCommandsComponents": [
+    [
+      "D:\\xm\\toolchain\\sdk\\cmake\\3.22.1\\bin\\ninja.exe",
+      "-C",
+      "D:\\xm\\deyva_src\\android\\app\\.cxx\\Debug\\1c556b3j\\x86_64",
+      "clean"
+    ]
+  ],
+  "buildTargetsCommandComponents": [
+    "D:\\xm\\toolchain\\sdk\\cmake\\3.22.1\\bin\\ninja.exe",
+    "-C",
+    "D:\\xm\\deyva_src\\android\\app\\.cxx\\Debug\\1c556b3j\\x86_64",
+    "{LIST_OF_TARGETS_TO_BUILD}"
+  ],
+  "libraries": {
+    "jni_bridge::@6890427a1f51a3e7e1df": {
+      "toolchain": "toolchain",
+      "abi": "x86_64",
+      "artifactName": "jni_bridge",
+      "output": "D:\\xm\\deyva_src\\android\\app\\build\\intermediates\\cxx\\Debug\\1c556b3j\\obj\\x86_64\\libjni_bridge.so",
+      "runtimeFiles": [
+        "D:\\xm\\deyva_src\\android\\app\\src\\main\\jniLibs\\x86_64\\spektrafilm_engine.so"
+      ]
+    },
+    "jni_raw::@6890427a1f51a3e7e1df": {
+      "toolchain": "toolchain",
+      "abi": "x86_64",
+      "artifactName": "jni_raw",
+      "output": "D:\\xm\\deyva_src\\android\\app\\build\\intermediates\\cxx\\Debug\\1c556b3j\\obj\\x86_64\\libjni_raw.so",
+      "runtimeFiles": []
+    },
+    "spk_libraw::@6890427a1f51a3e7e1df": {
+      "toolchain": "toolchain",
+      "abi": "x86_64",
+      "artifactName": "spk_libraw",
+      "output": "D:\\xm\\deyva_src\\android\\app\\.cxx\\Debug\\1c556b3j\\x86_64\\libspk_libraw.a"
+    }
+  },
+  "toolchains": {
+    "toolchain": {
+      "cCompilerExecutable": "D:\\xm\\toolchain\\sdk\\ndk\\27.2.12479018\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang.exe",
+      "cppCompilerExecutable": "D:\\xm\\toolchain\\sdk\\ndk\\27.2.12479018\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe"
+    }
+  },
+  "cFileExtensions": [],
+  "cppFileExtensions": [
+    "cpp"
+  ]
+}

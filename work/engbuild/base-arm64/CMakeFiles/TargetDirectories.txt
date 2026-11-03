@@ -1,0 +1,10 @@
+D:/xm/work/engbuild/base-arm64/CMakeFiles/edit_cache.dir
+D:/xm/work/engbuild/base-arm64/CMakeFiles/rebuild_cache.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/spektralab_core.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/spektralab_pipeline.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/spk_volk.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/spektralab_vulkan_resources.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/spektralab_engine.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/spektralab_engine_shared.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/edit_cache.dir
+D:/xm/work/engbuild/base-arm64/engine/CMakeFiles/rebuild_cache.dir

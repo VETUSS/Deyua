@@ -1,0 +1,7 @@
+[
+{
+  "directory": "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/3a14ubn3/arm64-v8a",
+  "command": "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android-sdk/ndk/25.1.8937393/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++ --target=aarch64-none-linux-android24 --sysroot=/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android-sdk/ndk/25.1.8937393/toolchains/llvm/prebuilt/linux-x86_64/sysroot -Djni_bridge_EXPORTS -I/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/src/main/cpp/../../../../../upstream/engine/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security  -std=c++20 -fno-limit-debug-info  -fPIC -o CMakeFiles/jni_bridge.dir/jni_bridge.cpp.o -c /home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/src/main/cpp/jni_bridge.cpp",
+  "file": "/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/src/main/cpp/jni_bridge.cpp"
+}
+]

@@ -495,7 +495,21 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         var waited = 0L
         while (waited < timeoutMs && t.isAlive) {
             t.join(5000L); waited += 5000L
-            if (t.isAlive) Diagnostics.log("render", "[$reason] 已等 ${waited / 1000}s，卡在 stage=${stage.get()}")
+            if (t.isAlive) {
+                // 引擎自己报的"正在跑的节点"（spk_progress 不拿 session 锁，
+                // 所以镜头卡死时这一句仍能读到）。这是区分"卡在片边光栅化"
+                // 与"卡在 Vulkan 提交/等待"的唯一现场证据，比宿主阶段名准。
+                val node = java.util.concurrent.atomic.AtomicReference("?")
+                val probe = Thread {
+                    runCatching {
+                        val js = eng.progressStage(sess)
+                        node.set(js.substringAfter("\"stage\":", "?").substringBefore(",").trim('"').take(60))
+                    }
+                }
+                probe.isDaemon = true
+                probe.start(); probe.join(500L)
+                Diagnostics.log("render", "[$reason] 已等 ${waited / 1000}s，卡在 stage=${stage.get()}，引擎节点=${node.get()}")
+            }
         }
         if (t.isAlive) {
             Diagnostics.log("render", "[$reason] 渲染超时(${timeoutMs / 1000}s)，卡在 stage=${stage.get()}")
@@ -1453,6 +1467,12 @@ private fun edgeGauge(format: String): String =
 // 这些是胶片厂商自己印在片基上的字，不是产品目录名 —— Gold 200 印 "GB 200-7"，
 // Ektachrome 印 "E100"，Provia 印 "FUJI RDPIII"，Vision3 印 Eastman 编号。
 private val EDGE_PRINT: Map<String, Pair<String, String>> = mapOf(
+    // 表内字符串与原版引擎 `Session+FilmEdge.swift::edgeText(for:gauge:)` 逐字一致：
+    // 胶片自己印在边上的字（不是 App 里显示的名字）。表外的胶片沿用原版的规则——
+    // 整条型号名大写（含厂商），两边同一种印法。
+    "kodak_portra_400" to ("KODAK PORTRA 400" to "KODAK PORTRA 400"),
+    "kodak_portra_160" to ("KODAK PORTRA 160" to "KODAK PORTRA 160"),
+    "kodak_ektar_100" to ("KODAK EKTAR 100" to "KODAK EKTAR 100"),
     "kodak_gold_200" to ("KODAK GB 200-7" to "KODAK 200"),
     "kodak_portra_800" to ("KODAK PORTRA 800-3" to "KODAK PORTRA 800"),
     "kodak_portra_800_push1" to ("KODAK PORTRA 800-3" to "KODAK PORTRA 800"),
@@ -1473,6 +1493,9 @@ private val EDGE_PRINT: Map<String, Pair<String, String>> = mapOf(
     "kodak_tmax_100" to ("KODAK 100TMX" to "KODAK 100TMX"),
     "fujifilm_neopan_acros_100_ii" to ("FUJI 100 ACROS II" to "FUJI 100 ACROS II"),
     "ilford_hp5_plus_400" to ("ILFORD HP5 PLUS" to "ILFORD HP5 PLUS"),
+    "cinestill_50d" to ("CINESTILL 50D" to "CINESTILL 50D"),
+    "kodak_verita_200d" to ("KODAK VERITA 200D" to "KODAK VERITA 200D"),
+    "kodak_kodachrome_64" to ("KODAK KODACHROME 64" to "KODAK KODACHROME 64"),
 )
 
 // 表外的胶片退回型号名本身（大写）。与开源的 `stock.name.uppercased()` 同义：

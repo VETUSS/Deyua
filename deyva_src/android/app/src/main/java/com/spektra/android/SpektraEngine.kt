@@ -114,6 +114,9 @@ class SpektraEngine(private val context: Context) {
     fun memoryReport(): String = nativeMemoryReport(enginePtr)
     fun lastError(): String = nativeLastError(enginePtr)
 
+    /** 渲染进度：引擎正在跑哪一个节点（卡死时看这个就知道卡在哪一步）。 */
+    fun progressStage(session: Long): String = nativeProgress(session)
+
     private external fun nativeCreate(resourcesDir: String): Long
     private external fun nativeDestroy(enginePtr: Long)
     private external fun nativeCapabilities(enginePtr: Long): String
@@ -126,6 +129,7 @@ class SpektraEngine(private val context: Context) {
     private external fun nativeGetParams(sessionPtr: Long): String
     private external fun nativeSolve(sessionPtr: Long, target: String?): String
     private external fun nativeOverscanLayout(sessionPtr: Long): String
+    private external fun nativeProgress(sessionPtr: Long): String
     private external fun nativeRender(sessionPtr: Long, tier: String?, outWH: IntArray): ShortArray
     private external fun nativeWarmUp(enginePtr: Long, filmStock: String?, printStock: String?): String
     private external fun nativeMemoryReport(enginePtr: Long): String

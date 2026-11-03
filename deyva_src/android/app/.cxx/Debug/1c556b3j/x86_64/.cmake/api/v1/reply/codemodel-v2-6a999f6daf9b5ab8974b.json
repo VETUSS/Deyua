@@ -1,0 +1,78 @@
+{
+	"configurations" : 
+	[
+		{
+			"directories" : 
+			[
+				{
+					"build" : ".",
+					"jsonFile" : "directory-.-Debug-d0094a50bb2071803777.json",
+					"minimumCMakeVersion" : 
+					{
+						"string" : "3.6.0"
+					},
+					"projectIndex" : 0,
+					"source" : ".",
+					"targetIndexes" : 
+					[
+						0,
+						1,
+						2
+					]
+				}
+			],
+			"name" : "Debug",
+			"projects" : 
+			[
+				{
+					"directoryIndexes" : 
+					[
+						0
+					],
+					"name" : "spektra_jni_bridge",
+					"targetIndexes" : 
+					[
+						0,
+						1,
+						2
+					]
+				}
+			],
+			"targets" : 
+			[
+				{
+					"directoryIndex" : 0,
+					"id" : "jni_bridge::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-jni_bridge-Debug-f68e81989682a342c5e1.json",
+					"name" : "jni_bridge",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "jni_raw::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-jni_raw-Debug-578dcf315054c5be1251.json",
+					"name" : "jni_raw",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "spk_libraw::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-spk_libraw-Debug-c839f49dae4463d6ef08.json",
+					"name" : "spk_libraw",
+					"projectIndex" : 0
+				}
+			]
+		}
+	],
+	"kind" : "codemodel",
+	"paths" : 
+	{
+		"build" : "D:/xm/deyva_src/android/app/.cxx/Debug/1c556b3j/x86_64",
+		"source" : "D:/xm/deyva_src/android/app/src/main/cpp"
+	},
+	"version" : 
+	{
+		"major" : 2,
+		"minor" : 3
+	}
+}

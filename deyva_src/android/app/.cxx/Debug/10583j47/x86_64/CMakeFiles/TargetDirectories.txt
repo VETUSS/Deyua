@@ -1,0 +1,5 @@
+/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/10583j47/x86_64/CMakeFiles/jni_bridge.dir
+/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/10583j47/x86_64/CMakeFiles/spk_libraw.dir
+/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/10583j47/x86_64/CMakeFiles/jni_raw.dir
+/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/10583j47/x86_64/CMakeFiles/edit_cache.dir
+/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/10583j47/x86_64/CMakeFiles/rebuild_cache.dir

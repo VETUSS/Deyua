@@ -143,6 +143,20 @@ Java_com_spektra_android_SpektraEngine_nativeOverscanLayout(JNIEnv* env, jobject
     return js;
 }
 
+// 渲染进度：引擎正在跑哪个节点。spk_progress 故意不拿 session 锁（和
+// spk_cancel 一样），所以渲染卡死时另一个线程也能读到 stage —— 这正是判断
+// "卡在片边光栅化" 还是 "卡在 Vulkan 提交" 的唯一现场证据。
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_spektra_android_SpektraEngine_nativeProgress(JNIEnv* env, jobject, jlong sessionPtr) {
+    CHECK_NULL_SESSION(env, sessionPtr, nullptr)
+    char* out = nullptr;
+    spk_status st = spk_progress(sess(sessionPtr), nullptr, &out);
+    if (st != SPK_OK) { free(out); return to_jstring(env, spk_last_error(nullptr)); }
+    jstring js = to_jstring(env, out ? out : "{}");
+    free(out);
+    return js;
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_spektra_android_SpektraEngine_nativeSolve(JNIEnv* env, jobject, jlong sessionPtr,
                                                    jstring target) {
