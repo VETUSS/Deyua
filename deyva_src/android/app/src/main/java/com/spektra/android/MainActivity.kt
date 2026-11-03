@@ -87,6 +87,23 @@ import kotlinx.coroutines.withContext
 @Volatile private var forceNoEdgeText = false
 @Volatile private var forceNoOverscan = false
 
+// [v0.8.93-r5] 引擎里**每一个**碰 Vulkan 设备的调用都要串行，不只是 setParams/render：
+// `spk_open` 会向引擎共享的缓冲池要内存并建纹理，`spk_session_release` 把内存还回去。
+// 缩略图那条路原来是「先 open、再抢锁」，导入是「release 旧会话 + open 新会话」也在锁外，
+// 导出更是在裸线程里直接拿主会话渲染 —— 任何一条与渲染线程撞上，就是在同一个池上
+// 一边分配一边提交命令。症状恰好是日志里那个样子：**同一组参数这次出图、下次卡死 25 秒**，
+// 重建引擎后又能出图（新 device 新池）。所以这里把所有引擎调用都收进闸门。
+private fun <T> withEngineGate(timeoutMs: Long, what: String, block: () -> T): T? {
+    val gate = renderGate
+    val ok = try {
+        gate.tryLock(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt(); false
+    }
+    if (!ok) { Diagnostics.log("render", "闸门占用超过 ${timeoutMs}ms，跳过 $what"); return null }
+    return try { block() } finally { gate.unlock() }
+}
+
 // Apple 流体规范：可中断弹簧动画；系统开启"减少动态"时自动降级为瞬时（snap）
 fun <T> fluidSpec(reduce: Boolean): AnimationSpec<T> =
     if (reduce) snap()
@@ -325,7 +342,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             // Ilford、CineStill 几套印法，135 走 Helvetica 或 5×7 点阵，120 走
             // 点阵（Fuji 版式还会把 "FUJI PRO400H" 拆成厂标和型号）。所以这里
             // 唯一要做对的事是**给出该胶片在该片基上真实印的那串字**。
-            append("\"overscan_edge_text\":\"${if (overscanEdgeText && !forceNoEdgeText) edgeTextFor(filmVariant, edgeGauge(overscanFormat)) else ""}\"")
+            // 诊断：delta 那一行太长，日志按 600 字符截断，边码文字正好被切掉。
+            // 单独打一条短记录，免得"到底发没发文字"永远只能靠猜。
+            val edgeTxt = if (overscanEdgeText && !forceNoEdgeText) edgeTextFor(filmVariant, edgeGauge(overscanFormat)) else ""
+            Diagnostics.log("render", "EDGE fmt=$overscanFormat gauge=${edgeGauge(overscanFormat)} " +
+                "text=\"$edgeTxt\" len=${edgeTxt.length} date=${dateBack.active}/${dateBack.style}/${dateBack.placement} " +
+                "src=${sourceW}x$sourceH forceNoText=$forceNoEdgeText")
+            append("\"overscan_edge_text\":\"$edgeTxt\"")
             // 开源要求「先裁到片门」(crop the picture to the gate first)：照片画幅必须等于所选门幅
             // 的长/短比，否则引擎拒绝。这里按所选格式自动居中裁到门幅（geometry crop 渲染链先于片边）。
             // geometry_crop 是粘性的：delta 不传会残留上一次的裁切，故每次都显式写全图或门幅裁切。
@@ -538,8 +561,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             Diagnostics.log("heal", "第2级：关闭边码文字后重试")
             val b2 = retryAfterHeal("$reason-r2无边码")
             if (b2 != null) {
-                overscanEdgeText = false   // 界面同步关掉，别让开关显示得和画面不一致
-                Diagnostics.log("heal", "结论：卡死由【边码文字】引起 —— 关字即出图")
+                // [r5] 不再把用户的开关悄悄拨到关：那正是"有时有字有时没字"的来源 ——
+                // 一次卡死之后整场都印不出字，而开关看着还是开的/或者被悄悄关了用户没发现。
+                // 现在只临时省略文字，并明确写在状态栏；换片幅或重开文字开关就再试一次。
+                Diagnostics.log("heal", "结论：卡死由【边码文字】引起 —— 关字即出图；开关保持开启，换片幅后重试")
+                status = "该片幅下边码文字会让引擎卡住，本次先省略；换片幅或重开「边码文字」会再试"
                 return b2
             }
             forceNoEdgeText = false        // 不是文字的问题，把开关还给用户
@@ -571,13 +597,17 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         val out = mutableMapOf<String, Bitmap>()
         val t0 = System.currentTimeMillis()
         Diagnostics.log("thumb", "渲染 ${ids.size} 张缩略图 (section=$section film=$filmId print=$printId)")
-        val s = eng.open(ts.first, ts.second, ts.third, 3, "{\"preview_long_edge\":800}")
-        if (s == 0L) { Diagnostics.log("thumb", "open 失败 ${eng.lastError()}"); return out }
-        // 与主渲染共用同一把（可替换的）闸门；抢不到就让位，绝不阻塞主渲染
+        // 与主渲染共用同一把（可替换的）闸门；抢不到就让位，绝不阻塞主渲染。
+        // open/release 也必须在闸门里（r5）：它们和渲染共用引擎的 Vulkan 缓冲池。
         val gate = renderGate
-        val locked = gate.tryLock(8, java.util.concurrent.TimeUnit.SECONDS)
-        if (!locked) { Diagnostics.log("thumb", "闸门被占用，跳过本次缩略图"); eng.sessionRelease(s); return out }
+        val locked = try {
+            gate.tryLock(8, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: InterruptedException) { Thread.currentThread().interrupt(); false }
+        if (!locked) { Diagnostics.log("thumb", "闸门被占用，跳过本次缩略图"); return out }
+        var s = 0L
         try {
+            s = eng.open(ts.first, ts.second, ts.third, 3, "{\"preview_long_edge\":800}")
+            if (s == 0L) { Diagnostics.log("thumb", "open 失败 ${eng.lastError()}"); return out }
             for (v in ids) {
                 // 主渲染优先：用户切胶片/相纸触发主渲染时，缩略图立即让位，避免饿死主渲染(25s超时)
                 if (mainRenderPending) { Diagnostics.log("thumb", "让位主渲染，中断缩略图"); break }
@@ -600,9 +630,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 } catch (e: Exception) { Diagnostics.log("thumb", "${v.id} 失败: ${e.message}") }
             }
         } finally {
+            // 释放也在闸门里：它把缓冲池的引用还给引擎，与渲染同一份内存账本
+            if (s != 0L) runCatching { eng.sessionRelease(s) }
             gate.unlock()
         }
-        eng.sessionRelease(s)
         Diagnostics.log("thumb", "缩略图完成 ${out.size} 张 ${System.currentTimeMillis() - t0}ms")
         return out
     }
@@ -675,8 +706,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     }
                     // 生成缩略图专用小源（长边~600）：缩略图渲染用它，避免每次拿全尺寸 float open，显著降低内存与耗时
                     thumbSrc = downsampleFloat(decoded.first, decoded.second, decoded.third, 600)
-                    if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
-                    val s = eng.open(decoded.first, decoded.second, decoded.third, 3, "{\"preview_long_edge\":1280}")
+                    // release + open 都要在闸门里（r5）：与正在跑的渲染串行，避免同池并发
+                    val s = withEngineGate(30000L, "import open") {
+                        if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
+                        eng.open(decoded.first, decoded.second, decoded.third, 3, "{\"preview_long_edge\":1280}")
+                    } ?: 0L
                     if (s == 0L) throw IllegalStateException("打开图片失败：${eng.lastError()}")
                     session = s
                     photoBmp = makeThumb(decoded.first, decoded.second, decoded.third, 1600)
@@ -824,7 +858,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 if (on) { overscanFormat = osBestFormat(sourceW, sourceH); forceNoOverscan = false }
                                 overscanActive = on; renderTick++
                             },
-                            overscanFormat = overscanFormat, onOverscanFormat = { overscanFormat = it; renderTick++ },
+                            overscanFormat = overscanFormat, onOverscanFormat = {
+                                // [r5] 换片幅就把"临时省略边码文字"撤销：上一片幅卡住不代表这一片幅也卡
+                                forceNoEdgeText = false
+                                overscanFormat = it; renderTick++
+                            },
                             overscanFog = overscanFog, onOverscanFog = { overscanFog = it }, onOverscanFogCommit = { renderTick++ },
                             overscanLeaks = overscanLeaks, onOverscanLeaks = { overscanLeaks = it }, onOverscanLeaksCommit = { renderTick++ },
                             overscanGate = overscanGate, onOverscanGate = { overscanGate = it; renderTick++ },
@@ -965,9 +1003,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 Thread {
                                     try {
                                         Diagnostics.log("export", "开始导出 fmt=${fmt.label} color=$color size=$sizeL q=$q dest=$saveDest")
-                                        eng.setParams(sess, "{\"output_color_space\":\"$color\",\"output_cctf_encoding\":true}")
-                                        setStep(1, true, false); setStep(2, false, true)
-                                        val full = eng.renderToBitmap(sess, "full")
+                                        // [r5] 导出原来在裸线程里直接用主会话渲染，与预览渲染并发跑在
+                                        // 同一个 VkDevice 上（GPU 挂起的一个来源）。收进闸门串行执行。
+                                        val full = withEngineGate(60000L, "export full") {
+                                            eng.setParams(sess, "{\"output_color_space\":\"$color\",\"output_cctf_encoding\":true}")
+                                            setStep(1, true, false); setStep(2, false, true)
+                                            eng.renderToBitmap(sess, "full")
+                                        }
                                         if (full == null) { Diagnostics.log("export", "full 渲染失败 ${eng.lastError()}"); exportOk = false; status = "导出失败：全尺寸渲染失败"; onDone(); return@Thread }
                                         setStep(2, true, false); setStep(3, false, true)
                                         Diagnostics.log("export", "full 渲染 ${full.width}x${full.height}")

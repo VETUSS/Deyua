@@ -95,3 +95,39 @@ apksigner.bat verify -v out/Deyva-v0.8.xx.apk             # Verifies + v2/v3 tru
 2. **AGP 会自己想去下 NDK 25.1**（默认值），会再吃掉 1G。`app/build.gradle.kts` 里已经写死
    `ndkVersion = "27.2.12479018"`，而这个目录是 `toolchain/ndk/android-ndk-r27c` 的 Junction，
    别删；换 NDK 版本时记得同步改这里和 Junction。
+
+## 改 C++ 引擎（overscan / 渲染管线）时的出包路径
+
+引擎 `.so` 是**预编译**的，`app/src/main/cpp/CMakeLists.txt` 只是 `IMPORTED` 它（只编
+`jni_bridge` 和 `jni_raw`）。要改引擎代码，必须重编 `spektrafilm_engine.so`：
+
+```bash
+# 项目里已有配好的构建目录（android-24 / Release / SPEKTRALAB_BUILD_TEST_DLL=ON），
+# 增量重编只要几秒~一分钟：
+/d/xm/toolchain/sdk/cmake/3.22.1/bin/cmake.exe \
+  --build /d/xm/deyva_src/build/android-arm64-v8a --target spektralab_engine_shared -j 8
+/d/xm/toolchain/sdk/cmake/3.22.1/bin/cmake.exe \
+  --build /d/xm/deyva_src/build/android-x86_64     --target spektralab_engine_shared -j 8
+
+cp /d/xm/deyva_src/build/android-arm64-v8a/engine/spektrafilm_engine.so \
+   /d/xm/deyva_src/android/app/src/main/jniLibs/arm64-v8a/
+cp /d/xm/deyva_src/build/android-x86_64/engine/spektrafilm_engine.so \
+   /d/xm/deyva_src/android/app/src/main/jniLibs/x86_64/
+# 然后照上面的 Gradle 路径重打包（AGP 会自动 strip 出包）
+```
+
+要点：
+
+- **着色器不在 `.so` 里**。SPIR-V 在 `app/src/main/assets/engine/`，由引擎按 `resourcesDir`
+  运行时加载；只改 C++ 不用动它，改 `.comp` 才要重跑 glslang 并同步 assets。
+- 产物名是 `spektrafilm_engine.so`（`PREFIX ""`），不是 `lib*.so`。
+- 从零配置时（新机器）：
+  `-DCMAKE_TOOLCHAIN_FILE=toolchain/ndk/android-ndk-r27c/build/cmake/android.toolchain.cmake
+   -DANDROID_PLATFORM=android-24 -DSPEKTRALAB_BUILD_TEST_DLL=ON
+   -DSPEKTRALAB_VULKAN_HEADERS=deyva_src/upstream/build/deps/Vulkan-Headers/include
+   -DSPEKTRALAB_GLSLANG=toolchain/glslang/bin/glslang.exe`，源目录是 `deyva_src/upstream`
+   （顶层那个 `CMakeLists.txt`，引擎目录自己没有 `project()`，单独 configure 会报错）。
+- 验证「包里的引擎就是新编的」：比 `.text` 的 SHA-256（AGP 会 strip 掉调试信息，整包 hash 不可比）：
+  `llvm-readelf -SW lib/arm64-v8a/spektrafilm_engine.so` 取 `.text` 的 offset/size 再切出来 hash。
+- 同一份源码在两台机器/两个目录编出来，`.text` 长度相同但 hash 不同是正常的 ——
+  assert 里的绝对路径字符串长度不同，`.rodata` 挪了位置，ADRP 页偏移跟着变。
