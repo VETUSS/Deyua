@@ -1,0 +1,20 @@
+# 构建产物与工具链不进版本库（体积大、可重建）
+toolchain/
+out/
+deyva_src/build/
+deyva_src/upstream/build/
+deyva_src/android/app/build/
+deyva_src/android/build/
+deyva_src/android/.gradle/
+deyva_src/android/.kotlin/
+deyva_src/android/local.properties
+deyva_src/out/
+work/logs/
+work/so_check/
+work/winrepro/
+work/ovsrepro/
+work/base/
+*.apk
+*.idsig
+*.so
+*.log
