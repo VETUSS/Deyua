@@ -157,9 +157,13 @@ fun UnderlineTabs(
     // 这两行都压到 34~38dp，字号跟着降 1sp —— 仍是整行可点（页签很宽，不靠高度兜触控）。
     height: Dp = 46.dp,
     fontSize: Float = 14f,
+    // [r22] 固定每格宽度（不撑满）。控制台里「胶片 / 相纸」是二级切换，铺满整行会和
+    // 上面的一级分段一样宽、看起来像同一层；收成两小格左对齐，层级立刻就分明了。
+    itemWidth: Dp? = null,
 ) {
     val pos by animateFloatAsState(index.toFloat(), livelySpec(reduceMotion), label = "tabUnderline")
-    Row(modifier.fillMaxWidth().height(height)
+    Row(modifier.then(if (itemWidth != null) Modifier else Modifier.fillMaxWidth())
+        .height(height)
         .drawBehind {
             if (labels.isEmpty()) return@drawBehind
             val itemW = size.width / labels.size
@@ -174,7 +178,8 @@ fun UnderlineTabs(
         }) {
         labels.forEachIndexed { i, label ->
             val sel = i == index
-            Box(Modifier.weight(1f).height(height)
+            Box(Modifier.then(if (itemWidth != null) Modifier.width(itemWidth) else Modifier.weight(1f))
+                .height(height)
                 .iosTap(pressDim = 0.5f, haptic = true) { onSelect(i) },
                 contentAlignment = Alignment.Center) {
                 Text(label, color = if (sel) Dv.paper else Dv.label3,
@@ -200,20 +205,26 @@ fun UnderlineTabs(
 fun MiniSeg(
     labels: List<String>, index: Int, onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    // [r22] 尺寸可调：控制台顶部那一行「胶片 / 调校」要大到能当一级导航（30dp / 11.5sp），
+    // 而「校色 / 原色」是注脚（26dp / 9.5sp）。同一个组件两个尺码，语汇统一、分量不同。
+    height: Dp = 26.dp,
+    fontSize: Float = 9.5f,
+    hPad: Dp = 8.dp,
 ) {
+    val inner = height - 3.dp
     Row(
-        modifier.height(26.dp).clip(RoundedCornerShape(8.dp))
+        modifier.height(height).clip(RoundedCornerShape(8.dp))
             .background(Dv.panelRaised).padding(1.5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         labels.forEachIndexed { i, l ->
             val sel = i == index
-            Box(Modifier.height(23.dp).clip(RoundedCornerShape(6.dp))
+            Box(Modifier.height(inner).clip(RoundedCornerShape(6.dp))
                 .background(if (sel) Dv.accentSoft else Color.Transparent)
                 .iosTap(pressScale = 0.95f, pressDim = 0.82f, haptic = true) { onSelect(i) }
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = hPad),
                 contentAlignment = Alignment.Center) {
-                Text(l, color = if (sel) Dv.accent else Dv.label3, fontSize = 9.5f.sp,
+                Text(l, color = if (sel) Dv.accent else Dv.label3, fontSize = fontSize.sp,
                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                     letterSpacing = 0.2.sp, maxLines = 1)
             }

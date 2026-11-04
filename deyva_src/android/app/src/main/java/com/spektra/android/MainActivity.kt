@@ -1530,14 +1530,43 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
 
                 // 收起状态只留片名/工具/导出：内容不参与布局，也不会在窄高度里溢出
                 if (!collapsed) {
-                // 一级切换：胶片 / 调校
-                UnderlineTabs(
-                    labels = listOf("胶片", "调校"), index = tab,
-                    onSelect = { tab = it }, reduceMotion = reduceMotion,
-                    // [r21] 46 → 36dp：控制台里上下两行页签原本各 46dp，光页签就吃掉 92dp。
-                    height = 36.dp, fontSize = 13.5f,
-                    modifier = Modifier.padding(horizontal = 10.dp),
-                )
+                // 一级切换：胶片 / 调校（r22）
+                //
+                // 旧版这里是**整行铺满的文字页签 + 琥珀下划线**，紧接着胶片页里还有一模一样的
+                // 第二行「胶片 / 相纸」—— 四条页签叠在一起，"胶片"两个字各出现一次、样式还
+                // 完全相同，用户看到的就是"很不协调"（反馈原话）。
+                //
+                // 现在两级用两种语汇：
+                //   · 一级（换整块面板）＝ 左侧一枚 30dp 的**实心分段**，像模式开关；
+                //   · 二级（换胶片/相纸）＝ 下面一行**左对齐的小字页签**，像子目录。
+                // 一行里还顺手接住了「校色 / 原色」—— 它原来挤在品牌 chip 那一行的右端，
+                // 把最后一个 chip 压掉一半（截图里"Kodak 电影卷 Vision3"就是被切掉的那个）。
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 2.dp)
+                        .height(30.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MiniSeg(
+                        // "选片"而不是"胶片"：下面二级页签里已经有一个"胶片"了，
+                        // 屏幕上同时出现两个"胶片"（一个实心、一个带下划线）是这一块
+                        // 最刺眼的地方。改叫"选片"（挑胶片／挑相纸）就没有歧义了。
+                        labels = listOf("选片", "调校"),
+                        index = tab, onSelect = { tab = it },
+                        height = 30.dp, fontSize = 11.5f, hPad = 16.dp,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    // 色彩只属于胶片页（调校页没有"看哪支片"这回事），所以跟着 tab 出现/收起；
+                    // 左侧的分段位置固定，所以右边这块进进出出不会让分段左右跳动。
+                    if (tab == 0) {
+                        Text("色彩", color = Dv.label3, fontSize = 9.5f.sp, letterSpacing = 0.3.sp)
+                        Spacer(Modifier.width(7.dp))
+                        MiniSeg(
+                            labels = listOf("校色", "原色"),
+                            index = if (filmTrueColor) 1 else 0,
+                            onSelect = { i -> if ((i == 1) != filmTrueColor) filmTrueColor = i == 1 },
+                        )
+                    }
+                }
 
                 // 内容区（clipToBounds：面板被拖到很矮时宁可裁掉，也不让它盖住上面的片名）
                 Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
@@ -1551,7 +1580,6 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             onPrintVariant = { printVariant = it; if (scanFilm) scanFilm = false; renderTick++ },
                             scanFilm = scanFilm, onScanFilm = { scanFilm = it; renderTick++ },
                             exposureEv = exposureEv, onEvChange = { exposureEv = it }, onEvCommit = { renderTick++ },
-                            filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
                             reduceMotion = reduceMotion,
                         )
                         1 -> FormatTab(

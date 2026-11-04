@@ -22,9 +22,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.ByteArrayInputStream
@@ -108,6 +112,20 @@ fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** 横向滚动区右端渐隐（r22）：划到边缘的内容柔和淡出，而不是被切成半截。 */
+private fun Modifier.edgeFade(width: Dp = 22.dp): Modifier = drawWithContent {
+    drawContent()
+    val fade = width.toPx().coerceAtMost(size.width * 0.4f)
+    if (fade <= 0f) return@drawWithContent
+    drawRect(
+        brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+            colors = listOf(Color.Transparent, Dv.panelRaised),
+            startX = size.width - fade, endX = size.width),
+        topLeft = Offset(size.width - fade, 0f),
+        size = Size(fade, size.height),
+    )
+}
+
 // ===== 导出面板（r21 重排）=====
 // 上一版把 5 个格式塞进一条**横向滚动**的胶囊：JPEG / PNG / TIFF / HDR JPEG / HEIF。
 // 窄屏上第 5 个正好被右边缘切掉 —— 用户反馈"导出界面里没看到 HEIF"。藏在滚动条外的
@@ -140,11 +158,84 @@ private fun ExportRow(label: String, content: @Composable androidx.compose.found
     }
 }
 
-/** 分段轨：选中项在轨里填琥珀（尺寸 / 色彩 / 存储到共用）。 */
+/** 分段轨：选中项在轨里填琥珀（尺寸 / 色彩 / 存储到 / 格式共用）。 */
 @Composable
-private fun SegTrack(content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
-    Row(Modifier.clip(RoundedCornerShape(Dv.rBtn)).background(Dv.panel).padding(2.dp),
+private fun SegTrack(
+    modifier: Modifier = Modifier,
+    content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
+) {
+    Row(modifier.clip(RoundedCornerShape(Dv.rBtn)).background(Dv.panel).padding(2.dp),
         verticalAlignment = Alignment.CenterVertically, content = content)
+}
+
+/**
+ * 分段格（r22）：比 [SegChip] 多一行 8sp 的副标，用来在格式那一排里说明"怎么编"。
+ *
+ * 为什么把 5 个格式压成一排：上一版是 3 列瓦片 × 2 行，5 档只能填满 5 格、右下角
+ * 空一个洞；而且 81dp 宽的瓦片要放下「增益图 · 高动态」这种 7 字副标，必被裁掉一半
+ * （截图里"只显示一部分"就是这个）。现在每格 46dp 宽，只放 2~3 个字的副标，
+ * 说明统一收到下面一行 —— 既不再有空洞，也不会截字。
+ */
+@Composable
+private fun SegCell(
+    label: String, sub: String, sel: Boolean, enabled: Boolean,
+    modifier: Modifier = Modifier, onClick: () -> Unit,
+) {
+    Column(
+        modifier.clip(RoundedCornerShape(9.dp))
+            .background(if (sel) Orange else Color.Transparent)
+            .iosTap(enabled = enabled, pressScale = 0.95f, pressDim = 0.85f, haptic = true, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            label, maxLines = 1,
+            color = when {
+                sel -> Color.White
+                !enabled -> Dv.label4
+                else -> Dv.label2
+            },
+            fontSize = 10.5f.sp,
+            fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
+                         else androidx.compose.ui.text.font.FontWeight.Medium,
+        )
+        Spacer(Modifier.height(1.dp))
+        Text(
+            sub, maxLines = 1,
+            color = when {
+                sel -> Color.White.copy(alpha = 0.72f)
+                !enabled -> Dv.label4
+                else -> Dv.label4
+            },
+            fontSize = 8.sp,
+        )
+    }
+}
+
+/** 格式的短名：分段轨里一格只有 46dp，写不下 "HDR JPEG"。 */
+private fun formatShort(f: ExportFormat): String = when (f) {
+    ExportFormat.UHDR_JPEG -> "HDR"
+    else -> f.label
+}
+
+/** 格式的二字副标（写"怎么编"，不写形容词）。 */
+private fun formatSub(f: ExportFormat, heifOk: Boolean): String = when (f) {
+    ExportFormat.JPEG -> "通用"
+    ExportFormat.PNG -> "无损"
+    ExportFormat.TIFF -> "16 位"
+    ExportFormat.UHDR_JPEG -> "增益图"
+    ExportFormat.HEIF -> if (heifOk) "半体积" else "不支持"
+}
+
+/** 选中格式的一句说明 —— 原来那两段条件提示合并成这一行，位置固定、不再跳。 */
+private fun formatNote(f: ExportFormat, heifOk: Boolean): String = when (f) {
+    ExportFormat.JPEG -> "有损压缩，任何设备都能打开；日常分享用这个。"
+    ExportFormat.PNG -> "无损、支持透明，文件较大；需要再修图时用。"
+    ExportFormat.TIFF -> "16 位无损，给后期留足余量；单张动辄几十 MB。"
+    ExportFormat.UHDR_JPEG -> "主图 + 增益图：HDR 屏看得到高光，普通屏自动回退 SDR。"
+    ExportFormat.HEIF -> if (heifOk)
+        "HEVC 编码，体积约为 JPEG 的一半；容器不带 ICC，色彩固定 sRGB。"
+    else "本机没有 HEVC 编码器，这一档不可选。"
 }
 
 /** 位深：格式区右上角那句读数（不像"有损/无损"那样和瓦片上的说明重复）。 */
@@ -152,63 +243,6 @@ private fun formatDepth(f: ExportFormat): String = when (f) {
     ExportFormat.TIFF -> "16 位"
     ExportFormat.UHDR_JPEG -> "8 位 + 增益图"
     else -> "8 位"
-}
-
-/** 每个格式一句话：说的是它**怎么编**，不是形容词。 */
-private fun formatCaption(f: ExportFormat): String = when (f) {
-    ExportFormat.JPEG -> "有损 · 通用"
-    ExportFormat.PNG -> "无损 · 可透明"
-    ExportFormat.TIFF -> "16 位无损"
-    ExportFormat.UHDR_JPEG -> "增益图 · 高动态"
-    ExportFormat.HEIF -> "HEVC · 约半体积"
-}
-
-/**
- * 格式瓦片。
- *
- * 不可用时（HEIF 但本机没有 HEVC 编码器）**照样画出来，只是变暗且点不动**，并在
- * 下面写清原因 —— 上一版把它整项藏掉，用户只会以为"说好加的 HEIF 呢"。
- */
-@Composable
-private fun FormatTile(
-    f: ExportFormat, sel: Boolean, note: String, modifier: Modifier, onClick: () -> Unit,
-) {
-    val enabled = f != ExportFormat.HEIF || HeifExport.available
-    val bg by androidx.compose.animation.animateColorAsState(
-        if (sel) Dv.accent.copy(alpha = 0.10f) else Dv.panel,
-        androidx.compose.animation.core.tween(160), label = "tileBg")
-    val bd by androidx.compose.animation.animateColorAsState(
-        if (sel) Dv.accent.copy(alpha = 0.72f) else Dv.separator,
-        androidx.compose.animation.core.tween(160), label = "tileBd")
-    Column(
-        modifier.height(50.dp).clip(RoundedCornerShape(11.dp)).background(bg)
-            .border(1.dp, bd, RoundedCornerShape(11.dp))
-            .iosTap(enabled = enabled, pressScale = 0.97f, pressDim = 0.85f, haptic = true, onClick = onClick)
-            .padding(horizontal = 8.dp),
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            f.label,
-            color = when {
-                !enabled -> Dv.label3
-                sel -> Dv.accent
-                else -> Dv.label1
-            },
-            fontSize = 12.5f.sp, maxLines = 1,
-            fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
-                         else androidx.compose.ui.text.font.FontWeight.Medium,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            note,
-            color = when {
-                !enabled -> Dv.label4
-                sel -> Dv.accent.copy(alpha = 0.8f)
-                else -> Dv.label3
-            },
-            fontSize = 9.sp, maxLines = 1,
-        )
-    }
 }
 
 @Composable
@@ -251,9 +285,11 @@ fun ExportPanel(
     val targetH = (sourceH.toLong() * targetW / maxOf(1, sourceW)).toInt()
     val effSize = if (format == ExportFormat.UHDR_JPEG) "全尺寸" else EXPORT_SIZES[size]
 
-    Column(Modifier.fillMaxWidth().heightIn(max = 620.dp)
-        .verticalScroll(rememberScrollState())
-        .background(Dv.panelRaised)) {
+    // 结构（r22）：外层定高，**内容滚动、底部按钮钉住**。
+    // 上一版把摘要和「导出」一起放进滚动区 —— 面板在矮屏上要滚到底才看得见主按钮，
+    // 没滚到就只剩半截，看起来像"没显示完全"。主操作永远不该需要滚动才能找到。
+    Column(Modifier.fillMaxWidth().heightIn(max = 620.dp).background(Dv.panelRaised)) {
+    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
 
         // ---------- 顶栏 ----------
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp).height(50.dp),
@@ -273,11 +309,13 @@ fun ExportPanel(
         Hairline(alpha = 0.07f)
 
         // ---------- 配方（一行横滑）----------
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 9.dp),
+        // 五个配方在 289dp 宽里放不下，横滑是必然的 —— 但右端必须**淡出**而不是切一刀，
+        // 否则最后一个 chip 看着像"显示不全"（上一版就是这样）。
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 9.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("配方", color = Dv.label3, fontSize = 10.sp, letterSpacing = 1.2.sp)
             Spacer(Modifier.width(10.dp))
-            Row(Modifier.horizontalScroll(rememberScrollState()),
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).edgeFade(20.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 recipes.forEach { r ->
                     val sel = format == r.format && color == r.color
@@ -298,39 +336,30 @@ fun ExportPanel(
             }
         }
 
-        // ---------- 格式：3 列瓦片 ----------
+        // ---------- 格式：一条 5 档分段轨 ----------
         ExportSection("格式", formatDepth(format))
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            ExportFormat.values().toList().chunked(3).forEachIndexed { ri, row ->
-                if (ri > 0) Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    row.forEach { f ->
-                        FormatTile(
-                            f = f, sel = f == format, modifier = Modifier.weight(1f),
-                            note = if (f == ExportFormat.HEIF && !heifOk) "本机不支持"
-                                   else formatCaption(f),
-                        ) {
-                            format = f
-                            // HEIF 只按 sRGB 编码，切过去时把色彩一起归位，
-                            // 面板上不留一个"看着选了 P3、其实没生效"的状态
-                            if (f == ExportFormat.HEIF) color = "sRGB"
-                        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            SegTrack(Modifier.fillMaxWidth()) {
+                ExportFormat.values().forEach { f ->
+                    SegCell(
+                        label = formatShort(f), sub = formatSub(f, heifOk),
+                        sel = f == format,
+                        enabled = f != ExportFormat.HEIF || heifOk,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        format = f
+                        // HEIF 只按 sRGB 编码，切过去时把色彩一起归位，
+                        // 面板上不留一个"看着选了 P3、其实没生效"的状态
+                        if (f == ExportFormat.HEIF) color = "sRGB"
                     }
-                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
-        if (format == ExportFormat.UHDR_JPEG) {
-            Text("主图 + 增益图：HDR 屏看得到高光，普通屏自动回退 SDR",
-                color = Dv.label3, fontSize = 9.5f.sp, lineHeight = 13.sp,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp))
-        }
-        if (format == ExportFormat.HEIF) {
-            Text("容器不带 ICC，色彩固定 sRGB；质量由系统 HEVC 编码器决定",
-                color = Dv.label3, fontSize = 9.5f.sp, lineHeight = 13.sp,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp))
-        }
-        Spacer(Modifier.height(8.dp))
+        // 选中格式的一句说明（固定两行高，切格式时下面不会上下跳）
+        Text(formatNote(format, heifOk), color = Dv.label3, fontSize = 9.5f.sp, lineHeight = 13.sp,
+            minLines = 2, maxLines = 2,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
+        Spacer(Modifier.height(6.dp))
         Hairline(alpha = 0.06f)
 
         // ---------- 尺寸（HDR JPEG 固定全尺寸，隐藏）----------
@@ -372,7 +401,9 @@ fun ExportPanel(
                     thumbColor = Dv.accent, activeTrackColor = Dv.accent,
                     inactiveTrackColor = Dv.panel,
                     activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent),
-                modifier = Modifier.padding(start = 54.dp, end = 22.dp),
+                // 起点和 ExportRow 的标签列（16 + 44）对齐，收尾回到 16 ——
+                // 上一版是 54/22，滑杆比上面所有控件都短一截、还偏左，看着像没对齐
+                modifier = Modifier.padding(start = 60.dp, end = 16.dp),
             )
         }
 
@@ -418,23 +449,26 @@ fun ExportPanel(
             }
         }
 
-        // ---------- 摘要 + 导出 ----------
-        // 这一行是"我现在要出什么"的实况；按钮改整宽 —— 一只手就能按到，不用瞄。
-        Spacer(Modifier.height(12.dp))
+        }
+        // ↑ 滚动区到此为止
+        // ---------- 摘要 + 导出（钉在底部，不随内容滚走）----------
+        // 一行实况 + 一整条主按钮：一根手指按得到，不用瞄、也不用先滚到底。
         Hairline(alpha = 0.07f)
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Text("${format.label} · $color · $effSize", color = Dv.label2, fontSize = 11.sp,
-                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            // 第二行写"去哪"，不再重复上面的文件名（上行刚显示过）
-            Text(
-                when (saveDest) {
-                    0 -> "存入「照片」相册"
-                    1 -> "存入「文件」"
-                    else -> "导出后打开分享面板"
-                },
-                color = Dv.label3, fontSize = 9.5f.sp, maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Spacer(Modifier.height(10.dp))
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 9.dp, bottom = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("${format.label} · $color · $effSize",
+                    color = Dv.label2, fontSize = 10.5f.sp, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    when (saveDest) {
+                        0 -> "存入「照片」"
+                        1 -> "存入「文件」"
+                        else -> "打开分享面板"
+                    },
+                    color = Dv.label3, fontSize = 9.5f.sp, maxLines = 1)
+            }
+            Spacer(Modifier.height(9.dp))
             Box(Modifier.fillMaxWidth().height(46.dp)
                 .iosTap(pressScale = 0.985f, pressDim = 0.9f, haptic = true) {
                     if (showing) return@iosTap

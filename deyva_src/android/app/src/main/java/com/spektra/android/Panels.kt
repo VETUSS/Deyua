@@ -24,6 +24,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -58,7 +61,6 @@ fun FilmPaperTab(
     printVariant: String, onPrintVariant: (String) -> Unit,
     scanFilm: Boolean, onScanFilm: (Boolean) -> Unit,
     exposureEv: Float, onEvChange: (Float) -> Unit, onEvCommit: () -> Unit,
-    filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     reduceMotion: Boolean,
 ) {
     // section = 0 胶片, 1 相纸；series 为当前选中的品牌系列（"全部"显示该 tab 下所有型号）
@@ -69,44 +71,52 @@ fun FilmPaperTab(
                    else groups.firstOrNull { it.name == series }?.variants ?: emptyList()
 
     Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 12.dp)) {
-        UnderlineTabs(
-            labels = listOf("胶片", "相纸"), index = section,
-            onSelect = { onSection(it); series = "全部" },
-            reduceMotion = reduceMotion,
-            // [r21] 46 → 34dp。这一行和上面的「胶片 / 调校」原本都是 46dp，两行页签
-            // 就吃掉 92dp；压到 34 之后整块头部让出 20dp 给网格。
-            height = 34.dp, fontSize = 13f,
-        )
-        // 品牌系列（第二层）+ 右端的「校色 / 原色」：两件都是"筛选用哪一格"的开关，
-        // 排在同一行比再单开一行省 30dp —— 这就是第二行缩略图的位置来源。
-        Row(
-            Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 1.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // 二级切换：胶片 / 相纸（r22）
+        //
+        // 只占两小格、左对齐、字号小一档。它不是"页"，是这一页里的两个子目录 ——
+        // 一级的「胶片 / 调校」已经由上面那枚实心分段承担了，两行都用铺满的下划线
+        // 会让人以为屏幕上有两个并列的导航（这正是上一版显得不协调的地方）。
+        Row(Modifier.fillMaxWidth().padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            UnderlineTabs(
+                labels = listOf("胶片", "相纸"), index = section,
+                onSelect = { onSection(it); series = "全部" },
+                reduceMotion = reduceMotion,
+                height = 34.dp, fontSize = 12.5f, itemWidth = 56.dp,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+            Spacer(Modifier.weight(1f))
+            // 右端一枚计数：这一行左边只有两个小词，右边留白太空；
+            // 顺手告诉用户"这一档有多少款"（换系列时数字跟着变）。
+            Text("${variants.size} 款", color = Dv.label4, fontSize = 9.5f.sp,
+                fontFamily = Dv.mono, modifier = Modifier.padding(end = 4.dp))
+        }
+        // 品牌系列（第二层）：横向 chip。r22 起这一行**归 chip 专用**——
+        // 原来右端还钉着「色彩 校色|原色」，把最后一个品牌 chip 压掉半截
+        // （截图里"Kodak 电影卷 Vision3"就是这么被切掉的）。
+        LazyRow(
+            Modifier.fillMaxWidth()
+                // 右端 24dp 渐隐：chip 划到边缘是柔和淡出，不是一刀切。
+                // 不滑的时候它就是一条阴影，看着像"后面还有"，比硬边干净。
+                .drawWithContent {
+                    drawContent()
+                    val fade = 30.dp.toPx()
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Dv.panel),
+                            startX = size.width - fade, endX = size.width),
+                        topLeft = Offset(size.width - fade, 0f),
+                        size = Size(fade, size.height),
+                    )
+                }
+                .padding(top = 1.dp, bottom = 1.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            LazyRow(
-                Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                item {
-                    DvChip("全部", series == "全部", { series = "全部" }, size = 11, dense = true)
-                }
-                items(groups, key = { it.name }) { g ->
-                    DvChip(g.name, series == g.name, { series = g.name }, size = 11, dense = true)
-                }
+            item {
+                DvChip("全部", series == "全部", { series = "全部" }, size = 11, dense = true)
             }
-            if (section == 0) {
-                // 一条竖发丝线把"选系列"和"选色彩"分开：两块挨着但不相干。
-                Box(Modifier.width(1.dp).height(14.dp).background(Dv.separator))
-                Spacer(Modifier.width(7.dp))
-                Text("色彩", color = Dv.label3, fontSize = 9.5f.sp, letterSpacing = 0.3.sp)
-                Spacer(Modifier.width(6.dp))
-                MiniSeg(
-                    labels = listOf("校色", "原色"),
-                    index = if (filmTrueColor) 1 else 0,
-                    onSelect = { i -> if ((i == 1) != filmTrueColor) onFilmTrueColor(i == 1) },
-                )
-                Spacer(Modifier.width(2.dp))
+            items(groups, key = { it.name }) { g ->
+                DvChip(g.name, series == g.name, { series = g.name }, size = 11, dense = true)
             }
         }
         Spacer(Modifier.height(4.dp))
@@ -186,7 +196,9 @@ fun FilmPaperTab(
         }
 
         // 曝光补偿：等宽读数 + 刻度滑杆（滑杆自带回位钮）
-        Column(Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
+        // [r22] 底部留 6dp：滑杆刻度和屏幕底边/手势条之间要有一口气，
+        // 上一版贴着底切边，最下面一排刻度看着像被裁掉的。
+        Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
             ParamRow("胶片曝光", "%+.2f EV".format(exposureEv), note = "—3…+3")
             TickerSlider(
                 value = exposureEv, onValueChange = onEvChange, onValueChangeFinished = onEvCommit,
