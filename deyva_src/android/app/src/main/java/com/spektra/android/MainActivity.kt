@@ -239,6 +239,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     // 开：所有胶片共用**一套**滤片（该相纸全部胶片补偿量的平均值），于是每支胶片
     //     自身的色偏重新显现 —— 这也是"同一台放大机、同一套滤片"的真实做法。
     var filmTrueColor by remember { mutableStateOf(false) }
+    // 由「恢复默认参数」改写色彩模式时，不要再弹那句"原色/校色是什么"的提示 ——
+    // 已经有一句"已恢复默认参数"了，两条提示会互相覆盖。
+    val colorHintMute = remember { booleanArrayOf(false) }
     var formatIdx by remember { mutableIntStateOf(2) }
     var exposureEv by remember { mutableFloatStateOf(0f) }
     var halationAmount by remember { mutableFloatStateOf(1f) }
@@ -525,8 +528,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             val dd = d0?.get(2) ?: cal.get(java.util.Calendar.DAY_OF_MONTH)
             val dateTxt = "'%02d %d %d".format(yy, mm, dd)
             // data 面印拍摄数据，lcd/dots 面印日期（RFC-031/033）
-            val txt = if (dateBack.style == "data") photoDataLine else dateTxt
-            append(",\"date_imprint_style\":\"${dateBack.style}\",")
+            // [r19] 没有 EXIF 的照片选 DATA 面，引擎会收到一个空串 —— 画面上什么都不出来，
+            // 看起来就是"这个选项坏了"。这种时候退回日期字：印得出东西，也不会误导。
+            val useData = dateBack.style == "data" && photoDataLine.isNotBlank()
+            val styleOut = if (useData) "data" else if (dateBack.style == "data") "lcd" else dateBack.style
+            val txt = if (useData) photoDataLine else dateTxt
+            append(",\"date_imprint_style\":\"$styleOut\",")
             append("\"date_imprint_text\":\"${jsonEsc(txt)}\",")
             // placement：frame=画面内四角，rebate=齿孔间（135）/片边（120）。
             // 引擎在 120 的无片边情况下会直接 return：那行本来就没地方印。
@@ -618,6 +625,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         o.put("dateInsetX", dateInsetX.toDouble()); o.put("dateInsetY", dateInsetY.toDouble())
         // 输出模式
         o.put("scanFilm", scanFilm)
+        // [r19] 色彩模式也要进配方：否则存的时候是「原色」，应用回来变成「校色」，
+        // 同一份配方两次出片颜色不一样（这就是"配方不完整"的那类隐蔽 bug）。
+        o.put("trueColor", filmTrueColor)
         return o.toString()
     }
 
@@ -675,12 +685,40 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         dateInsetX = o.optDouble("dateInsetX", dateInsetX.toDouble()).toFloat()
         dateInsetY = o.optDouble("dateInsetY", dateInsetY.toDouble()).toFloat()
         scanFilm = o.optBoolean("scanFilm", scanFilm)
+        filmTrueColor = o.optBoolean("trueColor", filmTrueColor)
 
         // 新配方不继承"分级自救"留下的临时省略状态
         forceNoOverscan = false; forceNoEdgeText = false
         renderTick++
         thumbReq++
         return true
+    }
+
+    // ===== [r19] 重置：把"调整"一次清干净 =====
+    //
+    // 旧版这个 ↺ 只复位曝光/颗粒/光晕/防光晕/画幅 5 项，裁剪、拉直、翻转、片边、日期、
+    // 暗房、相机、色彩模式全都留在原地 —— 按了"重置"画面还是歪的、还带片边，
+    // 就是个半残的按钮（用户这次点名要清掉这类"摆设"）。
+    //
+    // 现在复位所有可调项，只保留「选的是哪支胶片、哪张相纸」：那是"看哪一卷"，
+    // 不是"怎么调"。因为一下清掉的东西比原来多得多，改成先确认再执行（见右下角动作表）。
+    fun resetAllAdjustments() {
+        exposureEv = 0f; halationAmount = 1f; grainAmount = 1f; antihalationRemoved = false
+        formatIdx = 2
+        rotationDeg = 0f; quarterTurns = 0; flipH = false; flipV = false; cropRatioIdx = 0
+        printExposure = 1f; yFilterShift = 0f; mFilterShift = 0f; preflashExposure = 0f
+        glareAmount = 1f; dirCouplersAmount = 1f; halationScatter = 1f
+        cameraFilter = ""; autoExposureMethod = "center_weighted"; lensBlurUm = 0f
+        overscanActive = false; overscanFog = 1f; overscanLeaks = 0f
+        overscanGate = "auto"; overscanHoles = "white"; overscanCarrier = "none"
+        overscanEdgeText = true; overscanFNumber = 0f; overscanFrameNumber = 0
+        dateBack = DateBackCfg(); dateInsetX = 3f; dateInsetY = 2.4f
+        scanFilm = false; filmTrueColor = false
+        colorHintMute[0] = true
+        forceNoOverscan = false; forceNoEdgeText = false
+        animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
+        renderTick++
+        thumbReq++
     }
 
     // 冷启动读一次配方列表（文件不存在就是空表）
@@ -1161,6 +1199,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         if (trueColorFirst[0]) { trueColorFirst[0] = false; return@LaunchedEffect }
         thumbCache = emptyMap()
         thumbReq++
+        // [r19] 换挡时给一句人话：这个开关只写成「校色 / 原色」两个词，不说清它改了什么，
+        // 用户只会看到颜色变暖变冷却不知道为什么。提示 4.5 秒后自动退场。
+        if (colorHintMute[0]) colorHintMute[0] = false
+        else status = if (filmTrueColor) "原色：所有胶片共用一套滤片，各片自身的色偏显现"
+                      else "校色：各片按自己的中性滤片配平（彩扩机做法，互相接近）"
     }
 
     LaunchedEffect(section, thumbSrc, thumbPhotoKey, importBusy, filmVariant, printVariant, filmTrueColor) {
@@ -1202,6 +1245,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     //   · 导出从最右的角落移到控制台右上（拇指自然落点），重置/更多收成图标。
     // 所有状态与回调一字未改，只换了摆放方式。
     var showMore by remember { mutableStateOf(false) }
+    var showResetConfirm by remember { mutableStateOf(false) }
     val sheetFrac = remember { Animatable(0.58f) }
     // 第一次进来把手是琥珀色的（"这里可以拖"），动过一次就变回普通白
     var sheetHint by remember { mutableStateOf(true) }
@@ -1464,12 +1508,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         }
                     }
                     DvIconButton(Glyph.Undo, "重置参数", box = 40.dp, glyphSize = 19.dp,
-                        tint = Dv.label2, onClick = {
-                        exposureEv = 0f; halationAmount = 1f; grainAmount = 1f
-                        antihalationRemoved = false; formatIdx = 2
-                        renderTick++
-                        animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
-                    })
+                        tint = Dv.label2, onClick = { showResetConfirm = true })
                     DvIconButton(Glyph.More, "更多", box = 40.dp, glyphSize = 20.dp,
                         tint = Dv.label2, onClick = { showMore = true })
                     Spacer(Modifier.width(6.dp))
@@ -1554,9 +1593,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 dirCouplersAmount = d.dirCouplers; halationScatter = d.halationScatter
                             },
                             onDarkroomCommit = { renderTick++ },
-                            // [r18] 「校色 / 原色」搬到了胶片页顶部（常驻两档）——
-                            // 放在暗房组里时，切换入口和"为什么看着一样"的解释分在两处，
-                            // 用户点了之后找不到怎么关回去。
+                            // [r18] 「校色 / 原色」的入口在胶片页（现在是导航行右端的微型两档）；
+                            // 暗房组里另有一份带解释的开关，两处共用一个状态。
                             camera = CameraCfg(
                                 filter = cameraFilter, aeMethod = autoExposureMethod, lensBlur = lensBlurUm,
                             ),
@@ -1564,6 +1602,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 cameraFilter = c.filter; autoExposureMethod = c.aeMethod; lensBlurUm = c.lensBlur
                             },
                             onCameraCommit = { renderTick++ },
+                            // [r19] 色彩模式的第二个入口（暗房组里），与胶片页右上那枚
+                            // 微型两档共享同一个状态。
+                            filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
+                            trueColorCastM = if (filmTrueColor) (filmCastCc(filmVariant)?.get(0) ?: 0f) else 0f,
+                            trueColorCastY = if (filmTrueColor) (filmCastCc(filmVariant)?.get(1) ?: 0f) else 0f,
+                            // 日期后背的「DATA」面需要这张照片自己的 EXIF 数据
+                            hasShootingData = photoDataLine.isNotBlank(),
                             reduceMotion = reduceMotion,
                         )
                     }
@@ -1596,7 +1641,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             showMore = false
                             val bmp = preview
                             if (bmp != null) {
-                                val r = Exporter.encodeAndSave(ctx, bmp, ExportFormat.PNG, "sRGB", 100, true, "copy", "Deyva 复制")
+                                // [r19] 原来固定叫 "copy.png"：连复制两张就成了同一个名字，
+                                // 相册里分不出先后。改成 片名_胶片_时间戳。
+                                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                                    .format(java.util.Date())
+                                val nm = "Deyva_${labelOf(filmVariant).replace(" ", "")}_$stamp"
+                                val meta = "胶片: ${labelOf(filmVariant)} · 相纸: ${labelOf(printVariant)}\n" +
+                                    "曝光: ${"%.1f".format(exposureEv)} EV\n复制自 Deyva 预览"
+                                val r = Exporter.encodeAndSave(ctx, bmp, ExportFormat.PNG, "sRGB", 100, true, nm, meta)
                                 status = if (r.first) "已复制一份到相册" else "复制失败"
                             } else status = "暂无成片可复制"
                         }
@@ -1653,6 +1705,44 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         Spacer(Modifier.height(2.dp))
                     }
                 }
+            }
+        }
+    }
+
+    // ===== 重置确认（r19）=====
+    // 这个 ↺ 现在会清掉全部可调项，误触一次代价太高，所以先亮清楚"会清什么"再动手。
+    // 形态与「更多」同一套底部动作表：贴在拇指落点上，不挡画面中间。
+    if (showResetConfirm) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))
+            .iosTap(pressDim = 1f) { showResetConfirm = false }) {
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = Dv.rSheet, topEnd = Dv.rSheet))
+                    .background(Dv.panel).padding(bottom = 10.dp)
+            ) {
+                Box(Modifier.fillMaxWidth().height(26.dp), contentAlignment = Alignment.Center) {
+                    SheetGrabber(active = false)
+                }
+                Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 16.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("恢复默认参数", color = Dv.label1, fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("${labelOf(filmVariant)} · ${labelOf(printVariant)}",
+                        color = Dv.label3, fontSize = 10.5f.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+                Text("会清空：曝光与影调 · 裁剪/拉直/转向/翻转 · 片边与日期后背 · 暗房滤片与预闪 · 相机 · 色彩模式。\n胶片与相纸的选择保留。",
+                    color = Dv.label2, fontSize = 11.sp, lineHeight = 16.sp,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp))
+                Spacer(Modifier.height(10.dp))
+                ActionRow("恢复默认参数", danger = true) {
+                    showResetConfirm = false
+                    resetAllAdjustments()
+                    status = "已恢复默认参数（胶片与相纸保持不变）"
+                }
+                ActionRow("取消") { showResetConfirm = false }
+                Spacer(Modifier.height(2.dp))
             }
         }
     }
@@ -1786,7 +1876,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 } else {
                     Column {
                         ExportPanel(
-                            imgName = "IMG_${System.currentTimeMillis() / 1000 % 100000}", sourceW = sourceW, sourceH = sourceH,
+                            // [r19] 这里原来显示 "IMG_72031 · 1张" —— 那个 IMG_ 号是当场随机
+                            // 生成的，既不是文件名（文件名在下面按命名 token 拼）也不是时间，
+                            // 还永远写着"1张"。换成源片的真实像素尺寸：唯一有信息量的一项。
+                            imgName = if (sourceW > 0 && sourceH > 0) "$sourceW×$sourceH" else "—",
+                            sourceW = sourceW, sourceH = sourceH,
                             // [r11 第 4 批] 命名 token 的三份取值。直扫底片时相纸位写 film-scan：
                             // 那份文件确实没有经过相纸，名字里不该出现纸名。
                             srcName = srcName, filmName = labelOf(filmVariant),

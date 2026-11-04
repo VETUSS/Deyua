@@ -1,0 +1,154 @@
+==== 引擎能力 ====
+{"backend":{"concurrent":true,"gpu":"Adreno (TM) 830","gpu_available":true,"host":"native","math_mode":"Vulkan probe passed on a GPU device with unfused fma (Adreno/Android adapted; double-float kernels use an exact Dekker product; full shader parity pending)","render_core":"native-vulkan","session_cache":{"enabled":false,"entries":1,"hits":30,"max_entries":0,"misses":28,"setup_cam16":2,"setup_tc_luts":4},"spectral":"native","unsupported_features":["digital_intermediate","scene_latitude_mapping","contrast_mask"],"working_precision":"float32"},"engine":"spektrafilm.native","max_mp":151.301008,"max_pixels":151301008,"max_texture_dimension_2d":16384,"schema_version":1,"tiers":{"full":null,"live":1600,"preview":3400},"transport_version":1,"version":"spektrafilm-native 0.1.0-deyva.908 (Nov  4 2026 03:16:23, math=probed)"}
+
+==== 参数 Schema ====
+{"fields":[{"default":"kodak_portra_400","layer":"shoot","live":false,"name":"film_stock","path":"film.info.stock","type":"str"},{"default":"kodak_portra_endura","layer":"print","live":false,"name":"print_stock","path":"print.info.stock","type":"str"},{"default":0,"layer":"shoot","live":false,"name":"exposure_compensation_ev","path":"camera.exposure_compensation_ev","range":[-8,8],"type":"float"},{"default":true,"layer":"shoot","live":false,"name":"auto_exposure","path":"camera.auto_exposure","type":"bool"},{"default":"center_weighted","layer":"shoot","live":false,"name":"auto_exposure_method","path":"camera.auto_exposure_method","type":"str"},{"default":35,"layer":"shoot","live":false,"name":"film_format_mm","path":"camera.film_format_mm","range":[4,200],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"lens_blur_um","path":"camera.lens_blur_um","range":[0,200],"type":"float"},{"default":true,"layer":"shoot","live":false,"name":"halation_active","path":"film_render.halation.active","type":"bool"},{"default":1,"layer":"shoot","live":false,"name":"halation_amount","path":"film_render.halation.halation_amount","range":[0,4],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"halation_boost_ev","path":"film_render.halation.boost_ev","range":[0,8],"type":"float"},{"default":true,"layer":"shoot","live":false,"name":"grain_active","path":"film_render.grain.active","type":"bool"},{"default":true,"layer":"shoot","live":false,"name":"grain_sublayers_active","path":"film_render.grain.sublayers_active","type":"bool"},{"default":true,"layer":"shoot","live":false,"name":"dir_couplers_active","path":"film_render.dir_couplers.active","type":"bool"},{"default":1,"layer":"shoot","live":false,"name":"dir_couplers_amount","path":"film_render.dir_couplers.amount","range":[0,4],"type":"float"},{"default":1,"layer":"shoot","live":false,"name":"density_curve_gamma","path":"film_render.density_curve_gamma","range":[0.20000000000000001,4],"type":"float"},{"default":"ProPhoto RGB","layer":"shoot","live":false,"name":"input_color_space","path":"io.input_color_space","type":"str"},{"default":false,"layer":"shoot","live":false,"name":"input_cctf_decoding","path":"io.input_cctf_decoding","type":"bool"},{"default":0,"layer":"shoot","live":false,"name":"geometry_crop_x","path":"io.geometry.crop_x","range":[0,1],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"geometry_crop_y","path":"io.geometry.crop_y","range":[0,1],"type":"float"},{"default":1,"layer":"shoot","live":false,"name":"geometry_crop_w","path":"io.geometry.crop_w","range":[0.0001,1],"type":"float"},{"default":1,"layer":"shoot","live":false,"name":"geometry_crop_h","path":"io.geometry.crop_h","range":[0.0001,1],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"geometry_rotation_deg","path":"io.geometry.rotation_deg","range":[-45,45],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"geometry_quarter_turns","path":"io.geometry.quarter_turns","range":[0,3],"type":"int"},{"default":false,"layer":"shoot","live":false,"name":"geometry_flip_h","path":"io.geometry.flip_h","type":"bool"},{"default":false,"layer":"shoot","live":false,"name":"geometry_flip_v","path":"io.geometry.flip_v","type":"bool"},{"default":1,"layer":"print","live":true,"name":"print_exposure","path":"enlarger.print_exposure","range":[0.050000000000000003,20],"type":"float"},{"default":0,"layer":"print","live":true,"name":"m_filter_shift","path":"enlarger.m_filter_shift","range":[-1,1],"type":"float"},{"default":0,"layer":"print","live":true,"name":"y_filter_shift","path":"enlarger.y_filter_shift","range":[-1,1],"type":"float"},{"default":0,"layer":"print","live":false,"name":"c_filter_neutral","path":"enlarger.c_filter_neutral","range":[0,200],"type":"float"},{"default":65,"layer":"print","live":false,"name":"m_filter_neutral","path":"enlarger.m_filter_neutral","range":[0,200],"type":"float"},{"default":55,"layer":"print","live":false,"name":"y_filter_neutral","path":"enlarger.y_filter_neutral","range":[0,200],"type":"float"},{"default":0,"layer":"print","live":true,"name":"preflash_exposure","path":"enlarger.preflash_exposure","range":[0,1],"type":"float"},{"default":"TH-KG3","layer":"print","live":false,"name":"enlarger_illuminant","path":"enlarger.illuminant","type":"str"},{"default":true,"layer":"print","live":false,"name":"glare_active","path":"print_render.glare.active","type":"bool"},{"default":false,"layer":"print","live":false,"name":"scanner_white_correction","path":"scanner.white_correction","type":"bool"},{"default":false,"layer":"print","live":false,"name":"scanner_black_correction","path":"scanner.black_correction","type":"bool"},{"default":0,"layer":"print","live":false,"name":"scanner_lens_blur","path":"scanner.lens_blur","range":[0,20],"type":"float"},{"default":"ProPhoto RGB","layer":"print","live":false,"name":"output_color_space","path":"io.output_color_space","type":"str"},{"default":true,"layer":"print","live":false,"name":"output_cctf_encoding","path":"io.output_cctf_encoding","type":"bool"},{"default":false,"layer":"print","live":false,"name":"scan_film","path":"io.scan_film","type":"bool"},{"default":false,"layer":"print","live":false,"name":"extended_dynamic_range","path":"print_render.edr_enabled","type":"bool"},{"default":false,"layer":"print","live":true,"name":"striped","path":"settings.striped","type":"bool"},{"default":0,"layer":"print","live":true,"name":"strip_rows","path":"settings.strip_rows","range":[0,16384],"type":"int"},{"default":0,"layer":"print","live":true,"name":"strip_budget_bytes","path":"settings.strip_budget_bytes","range":[0,8000000000],"type":"int"},{"default":false,"layer":"print","live":false,"name":"contrast_mask_active","path":"print_render.contrast_mask.active","type":"bool"},{"default":0,"layer":"print","live":false,"name":"contrast_mask_highlights","path":"print_render.contrast_mask.highlights","range":[0,3],"type":"float"},{"default":0,"layer":"print","live":false,"name":"contrast_mask_shadows","path":"print_render.contrast_mask.shadows","range":[0,3],"type":"float"},{"default":1,"layer":"print","live":false,"name":"contrast_mask_core","path":"print_render.contrast_mask.core","range":[0,3],"type":"float"},{"default":0.029999999999999999,"layer":"print","live":false,"name":"contrast_mask_scale","path":"print_render.contrast_mask.scale","range":[0.002,0.12],"type":"float"},{"default":"gaussian","layer":"print","live":false,"name":"contrast_mask_scheme","path":"print_render.contrast_mask.scheme","type":"str"},{"default":false,"layer":"shoot","live":false,"name":"scene_latitude_active","path":"camera.scene_latitude.active","type":"bool"},{"default":"power","layer":"shoot","live":false,"name":"scene_latitude_norm","path":"camera.scene_latitude.norm","type":"str"},{"default":2,"layer":"shoot","live":false,"name":"scene_latitude_highlight_knee","path":"camera.scene_latitude.highlight_knee","range":[-24,24],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"scene_latitude_highlight_room","path":"camera.scene_latitude.highlight_room","range":[0,24],"type":"float"},{"default":-2,"layer":"shoot","live":false,"name":"scene_latitude_shadow_knee","path":"camera.scene_latitude.shadow_knee","range":[-24,24],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"scene_latitude_shadow_room","path":"camera.scene_latitude.shadow_room","range":[0,24],"type":"float"},{"default":2,"layer":"shoot","live":false,"name":"scene_latitude_rolloff","path":"camera.scene_latitude.rolloff","range":[1,4],"type":"float"},{"default":4,"layer":"shoot","live":false,"name":"scene_latitude_max_lift","path":"camera.scene_latitude.max_lift","range":[0.25,12],"type":"float"},{"default":1,"layer":"shoot","live":false,"name":"halation_scatter_amount","path":"film_render.halation.scatter_amount","range":[0,1],"type":"float"},{"default":1,"layer":"shoot","live":false,"name":"grain_amount","path":"film_render.grain.amount","range":[0,2],"type":"float"},{"default":1,"layer":"print","live":false,"name":"glare_amount","path":"print_render.glare.amount","range":[0,30],"type":"float"},{"default":false,"layer":"print","live":false,"name":"digital_intermediate","path":"io.digital_intermediate","type":"bool"},{"default":false,"layer":"print","live":false,"name":"digital_intermediate_blue_compensation","path":"io.digital_intermediate_blue_compensation","type":"bool"},{"default":false,"layer":"shoot","live":false,"name":"overscan_active","path":"film_render.overscan.active","type":"bool"},{"default":"135","layer":"shoot","live":false,"name":"overscan_format","path":"film_render.overscan.format","type":"str"},{"default":"strip","layer":"shoot","live":false,"name":"overscan_mode","path":"film_render.overscan.mode","type":"str"},{"default":1,"layer":"shoot","live":false,"name":"overscan_camera_seed","path":"film_render.overscan.camera_seed","range":[0,2147483647],"type":"int"},{"default":1,"layer":"shoot","live":false,"name":"overscan_frame_seed","path":"film_render.overscan.frame_seed","range":[0,2147483647],"type":"int"},{"default":1,"layer":"shoot","live":false,"name":"overscan_fog","path":"film_render.overscan.fog","range":[0,4],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"overscan_leaks","path":"film_render.overscan.leaks","range":[0,4],"type":"float"},{"default":"","layer":"shoot","live":false,"name":"overscan_edge_text","path":"film_render.overscan.edge_text","type":"str"},{"default":0,"layer":"shoot","live":false,"name":"overscan_f_number","path":"film_render.overscan.f_number","range":[0,64],"type":"float"},{"default":"auto","layer":"shoot","live":false,"name":"overscan_gate","path":"film_render.overscan.gate","type":"str"},{"default":"white","layer":"shoot","live":false,"name":"overscan_holes","path":"film_render.overscan.holes","type":"str"},{"default":false,"layer":"shoot","live":false,"name":"date_imprint_active","path":"film_render.date_imprint.active","type":"bool"},{"default":"","layer":"shoot","live":false,"name":"date_imprint_text","path":"film_render.date_imprint.text","type":"str"},{"default":"frame","layer":"shoot","live":false,"name":"date_imprint_placement","path":"film_render.date_imprint.placement","type":"str"},{"default":3.5,"layer":"shoot","live":false,"name":"date_imprint_ev","path":"film_render.date_imprint.exposure_ev","range":[-2,8],"type":"float"},{"default":"lcd","layer":"shoot","live":false,"name":"date_imprint_style","path":"film_render.date_imprint.style","type":"str"},{"default":1,"layer":"shoot","live":false,"name":"date_imprint_size","path":"film_render.date_imprint.size","range":[0.40000000000000002,3],"type":"float"},{"default":"br","layer":"shoot","live":false,"name":"date_imprint_corner","path":"film_render.date_imprint.corner","type":"str"},{"default":3,"layer":"shoot","live":false,"name":"date_imprint_inset_x","path":"film_render.date_imprint.inset_x","range":[0,30],"type":"float"},{"default":2.3999999999999999,"layer":"shoot","live":false,"name":"date_imprint_inset_y","path":"film_render.date_imprint.inset_y","range":[0,30],"type":"float"},{"default":false,"layer":"shoot","live":false,"name":"antihalation_removed","path":"film_render.halation.antihalation_removed","type":"bool"},{"default":0,"layer":"shoot","live":false,"name":"overscan_frame_number","path":"film_render.overscan.frame_number","range":[0,99],"type":"int"},{"default":"none","layer":"shoot","live":false,"name":"overscan_carrier","path":"film_render.overscan.carrier","type":"str"},{"default":false,"layer":"shoot","live":false,"name":"overscan_pair","path":"film_render.overscan.pair","type":"bool"},{"default":"","layer":"shoot","live":false,"name":"date_imprint_text_b","path":"film_render.date_imprint.text_b","type":"str"},{"default":"","layer":"shoot","live":false,"name":"date_imprint_data_text","path":"film_render.date_imprint.data_text","type":"str"},{"default":0,"layer":"shoot","live":false,"name":"scene_latitude_split","path":"camera.scene_latitude.split","range":[0,1],"type":"float"},{"default":false,"layer":"shoot","live":false,"name":"scene_latitude_b_active","path":"camera.scene_latitude.b_active","type":"bool"},{"default":2,"layer":"shoot","live":false,"name":"scene_latitude_b_highlight_knee","path":"camera.scene_latitude.b_highlight_knee","range":[-24,24],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"scene_latitude_b_highlight_room","path":"camera.scene_latitude.b_highlight_room","range":[0,24],"type":"float"},{"default":-2,"layer":"shoot","live":false,"name":"scene_latitude_b_shadow_knee","path":"camera.scene_latitude.b_shadow_knee","range":[-24,24],"type":"float"},{"default":0,"layer":"shoot","live":false,"name":"scene_latitude_b_shadow_room","path":"camera.scene_latitude.b_shadow_room","range":[0,24],"type":"float"},{"default":1,"layer":"print","live":true,"name":"filter_shift_scale","path":"enlarger.filter_shift_scale","range":[1,60],"type":"float"},{"default":"","layer":"shoot","live":false,"name":"camera_filter","path":"camera.filter","type":"str"},{"default":4,"layer":"shoot","live":false,"name":"halation_headroom_ev","path":"film_render.halation.headroom_ev","range":[0,8],"type":"float"},{"default":1600,"layer":"print","live":false,"name":"preview_long_edge","path":"io.preview_long_edge","range":[800,8192],"type":"int"}],"schema_version":1}
+
+==== 运行日志 ====
+==== Deyva 诊断日志 ====
+设备: Xiaomi 25019PNF3C
+Android: API 37
+ABI: arm64-v8a
+----
+【上次会话 · 崩溃/上次运行前已落盘】
+[244ms] init: 创建引擎
+[323ms] init: create OK
+[690ms] render: [init] kodak_portra_400/kodak_portra_endura
+[841ms] render:   setParams 150ms
+[898ms] render:   solve 57ms
+[1185ms] render:     native 286ms 960x720
+[1212ms] render:     bitmap 27ms
+[1212ms] render:   render 314ms
+[1212ms] render: renderToBitmap(live) OK 522ms 960x720
+[1373ms] thumb: 磁盘命中 26 张（section=0）
+[3671ms] import: 收到 Uri=content://media/picker/0/com.android.providers.media.photopicker/media/1000024002
+[4031ms] import: 解码 OK 2250x3000
+[4033ms] import: EXIF 拍摄日=2026-11-4 数据="1/335 F1.8 P 70mm"
+[4040ms] import: 缩略图源 288x384 key=288x384-dd0514c0e0dea6cb
+[4209ms] render: [import] kodak_portra_400/kodak_portra_endura
+[4227ms] render:   setParams 18ms
+[4385ms] render:   solve 158ms
+[4579ms] render:     native 194ms 960x1280
+[4587ms] render:     bitmap 8ms
+[4587ms] render:   render 202ms
+[4587ms] render: renderToBitmap(live) OK 378ms 960x1280
+[4644ms] thumb: 渲染 26 张缩略图 (section=0 film=kodak_portra_400 print=kodak_portra_endura edge=800)
+[7010ms] thumb: 缩略图完成 26/26 张 2366ms 色=[7f7e7f,7f7e7d,808081,818184,807f80,807f7e,7f7f80,807e7e,7c7c7c,7f7f7d,7e7d7b,7e7d7c,7d7d7c,996252,a36350,817e7d,838184,838082,8b6253,866352,7f7f7d,7d7d7c,be6f53,bb6f54,bb6c51,bd6e52] distinct=24
+[17384ms] render: [change] kodak_portra_800/kodak_portra_endura
+[17424ms] render:   setParams 40ms
+[17424ms] render:   solve 0ms
+[17580ms] render:     native 156ms 960x1280
+[17585ms] render:     bitmap 5ms
+[17585ms] render:   render 161ms
+[17586ms] render: renderToBitmap(live) OK 201ms 960x1280
+[19172ms] render: [change] kodak_portra_800_push2/kodak_portra_endura
+[19215ms] render:   setParams 42ms
+[19215ms] render:   solve 0ms
+[19363ms] render:     native 148ms 960x1280
+[19371ms] render:     bitmap 8ms
+[19371ms] render:   render 156ms
+[19371ms] render: renderToBitmap(live) OK 199ms 960x1280
+[22648ms] render: [change] kodak_portra_800_push1/kodak_portra_endura
+[22695ms] render:   setParams 46ms
+[22696ms] render:   solve 1ms
+[22841ms] render:     native 145ms 960x1280
+[22850ms] render:     bitmap 9ms
+[22850ms] render:   render 154ms
+[22850ms] render: renderToBitmap(live) OK 202ms 960x1280
+[23645ms] render: [change] kodak_portra_400/kodak_portra_endura
+[23689ms] render:   setParams 43ms
+[23689ms] render:   solve 0ms
+[23841ms] render:     native 152ms 960x1280
+[23849ms] render:     bitmap 8ms
+[23849ms] render:   render 160ms
+[23849ms] render: renderToBitmap(live) OK 203ms 960x1280
+[25746ms] render: [change] cinestill_800t/kodak_portra_endura
+[25802ms] render:   setParams 55ms
+[25802ms] render:   solve 0ms
+[25984ms] render:     native 182ms 960x1280
+[25993ms] render:     bitmap 9ms
+[25993ms] render:   render 191ms
+[25993ms] render: renderToBitmap(live) OK 246ms 960x1280
+[32622ms] render: [change] fujifilm_neopan_acros_100_ii/kodak_portra_endura
+[32666ms] render:   setParams 44ms
+[32666ms] render:   solve 0ms
+[32817ms] render:     native 151ms 960x1280
+[32826ms] render:     bitmap 9ms
+[32826ms] render:   render 160ms
+[32826ms] render: renderToBitmap(live) OK 204ms 960x1280
+[33749ms] render: [change] ilford_hp5_plus_400/kodak_portra_endura
+[33802ms] render:   setParams 52ms
+[33803ms] render:   solve 0ms
+[33959ms] render:     native 156ms 960x1280
+[33969ms] render:     bitmap 10ms
+[33969ms] render:   render 166ms
+[33969ms] render: renderToBitmap(live) OK 219ms 960x1280
+[34956ms] render: [change] kodak_tri_x_400/kodak_portra_endura
+[35005ms] render:   setParams 48ms
+[35006ms] render:   solve 0ms
+[35172ms] render:     native 166ms 960x1280
+[35180ms] render:     bitmap 8ms
+[35180ms] render:   render 174ms
+[35180ms] render: renderToBitmap(live) OK 224ms 960x1280
+[36178ms] render: [change] kodak_tmax_100/kodak_portra_endura
+[36225ms] render:   setParams 46ms
+[36225ms] render:   solve 0ms
+[36386ms] render:     native 161ms 960x1280
+[36396ms] render:     bitmap 10ms
+[36396ms] render:   render 171ms
+[36396ms] render: renderToBitmap(live) OK 218ms 960x1280
+[41312ms] thumb: 渲染 8 张缩略图 (section=1 film=kodak_tmax_100 print=kodak_portra_endura edge=800)
+[41854ms] thumb: 缩略图完成 8/8 张 542ms 色=[b17b50,9e664e,b6734a,b37b51,ba7148,b4763f,b46e32,999999] distinct=8
+[43756ms] render: [change] kodak_tmax_100/ilford_multigrade_iv_rc
+[43778ms] render:   setParams 21ms
+[43778ms] render:   solve 0ms
+[43937ms] render:     native 159ms 960x1280
+[43945ms] render:     bitmap 8ms
+[43946ms] render:   render 168ms
+[43946ms] render: renderToBitmap(live) OK 190ms 960x1280
+[44522ms] thumb: 渲染 25 张缩略图 (section=0 film=kodak_tmax_100 print=ilford_multigrade_iv_rc edge=800)
+[46037ms] thumb: 缩略图完成 25/25 张 1515ms 色=[969696,8e8e8e,8f8f8f,909090,939393,909090,8c8c8c,8f8f8f,939393,919191,929292,8e8e8e,919292,6b6b6b,6c6c6c,8b8b8b,919191,929292,676767,676767,919191,919292,9d9d9d,9a9a9a,9a9a9a] distinct=15
+[52325ms] render: [change] kodak_tmax_100/kodak_portra_endura
+[52375ms] render:   setParams 49ms
+[52375ms] render:   solve 0ms
+[52538ms] render:     native 163ms 960x1280
+[52547ms] render:     bitmap 9ms
+[52548ms] render:   render 173ms
+[52548ms] render: renderToBitmap(live) OK 223ms 960x1280
+[54188ms] render: [change] kodak_portra_400/kodak_portra_endura
+[54241ms] render:   setParams 51ms
+[54241ms] render:   solve 0ms
+[54429ms] render:     native 188ms 960x1280
+[54438ms] render:     bitmap 9ms
+[54438ms] render:   render 197ms
+[54438ms] render: renderToBitmap(live) OK 250ms 960x1280
+[56556ms] render: [change] fujifilm_xtra_400/kodak_portra_endura
+[56605ms] render:   setParams 48ms
+[56605ms] render:   solve 0ms
+[56778ms] render:     native 173ms 960x1280
+[56787ms] render:     bitmap 9ms
+[56787ms] render:   render 182ms
+[56787ms] render: renderToBitmap(live) OK 231ms 960x1280
+[62481ms] thumb: 渲染 7 张缩略图 (section=1 film=fujifilm_xtra_400 print=kodak_portra_endura edge=800)
+[63028ms] thumb: 缩略图完成 7/7 张 547ms 色=[838180,807e84,86878b,878587,83817f,827d7b,7d7a7a] distinct=7
+----
+【本次会话】
+[276ms] init: 创建引擎
+[355ms] init: create OK
+[691ms] render: [init] kodak_portra_400/kodak_portra_endura
+[691ms] render: 异常: params_delta: expected a string at byte 572 lastError=params_delta: expected a string at byte 572
+[857ms] thumb: 磁盘命中 26 张（section=0）
+[22711ms] import: 收到 Uri=content://media/picker/0/com.android.providers.media.photopicker/media/1000023743
+[22720ms] import: 源片名=1000023743
+[23019ms] import: 解码 OK 2999x2250
+[23033ms] import: EXIF 拍摄日=无 数据=""
+[23047ms] import: EXIF 光圈=无
+[23053ms] import: 缩略图源 384x288 key=384x288-1c3f1af171512c61
+[23206ms] render: [import] kodak_portra_400/kodak_portra_endura
+[23208ms] render: 异常: params_delta: expected a string at byte 572 lastError=params_delta: expected a string at byte 572
+[23302ms] thumb: 渲染 26 张缩略图 (section=0 film=kodak_portra_400 print=kodak_portra_endura edge=800)
+[25768ms] thumb: 缩略图完成 26/26 张 2466ms 色=[827f81,827f7e,827f80,827f81,828181,85807f,817f80,837f7f,7f7d7e,817f7e,817e7d,807e7d,817e7d,97624f,a2624b,827e7e,838081,847f81,896553,85664f,817f7e,817e7d,c97759,c67558,c57558,c67659] distinct=22
+[27337ms] render: [change] kodak_portra_800_push1/kodak_portra_endura
+[27338ms] render: 异常: params_delta: expected a string at byte 578 lastError=params_delta: expected a string at byte 578
+[42487ms] render: [change] kodak_portra_800_push1/kodak_portra_endura
+[42489ms] render: 异常: params_delta: expected a string at byte 569 lastError=params_delta: expected a string at byte 569

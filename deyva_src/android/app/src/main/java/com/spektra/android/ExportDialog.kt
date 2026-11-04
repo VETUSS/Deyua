@@ -135,7 +135,7 @@ fun ExportPanel(
         Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("导出", color = Color.White, fontSize = 17.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             Spacer(Modifier.weight(1f))
-            Text("$imgName · 1张", color = Dv.label2, fontSize = 13.sp)
+            Text("源片 $imgName", color = Dv.label2, fontSize = 12.sp)
             Spacer(Modifier.width(12.dp))
             // [r13] 关闭键原来是个 18sp 的「×」裸文字（可点面积 ~20dp），换成 44dp 触控区
             Box(Modifier.size(44.dp).clip(CircleShape)
@@ -215,12 +215,24 @@ fun ExportPanel(
             }
         }
         // 质量
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("质量", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-            Text("$quality", color = Color.White, fontSize = 13.sp)
+        // [r19] PNG / TIFF 是**无损**编码，quality 参数根本没人读 —— 旧版这里照样给一根
+        // 滑杆，拖到 30 与拖到 100 导出的字节一模一样，是标准的"摆设控件"。
+        // 现在无损格式只报一句"无损"，不再给一根不接线的滑杆。
+        val lossless = format == ExportFormat.PNG || format == ExportFormat.TIFF
+        if (lossless) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("质量", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                Text(if (format == ExportFormat.TIFF) "16 位无损" else "无损", color = Color.White, fontSize = 13.sp)
+            }
+        } else {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("质量", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                Text("$quality", color = Color.White, fontSize = 13.sp)
+            }
+            Slider(value = quality.toFloat(), onValueChange = { quality = it.toInt() }, valueRange = 1f..100f,
+                   modifier = Modifier.padding(horizontal = 14.dp))
         }
-        Slider(value = quality.toFloat(), onValueChange = { quality = it.toInt() }, valueRange = 1f..100f,
-               modifier = Modifier.padding(horizontal = 14.dp))
         // 文件名（命名 token）：四项开关，至少留一项。点亮的项按「原片名_胶片_相纸_日期」
         // 的固定顺序拼（顺序与上游 order 默认一致），下面实时给出样例，不需要猜。
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -256,7 +268,8 @@ fun ExportPanel(
                 SegChip("共享", saveDest == 2) { saveDest = 2 }
             }
         }
-        Text("每种尺寸都从原件重新冲洗。冲洗期间请保持 Deyva 打开。", color = Dv.label3, fontSize = 11.sp,
+        Text("按上面选的尺寸输出：先按全尺寸冲洗一帧，再高质量缩放到目标长边（不会二次冲洗）。",
+             color = Dv.label3, fontSize = 11.sp,
              modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.Center) {
             Box(Modifier.iosTap(pressScale = 0.97f, pressDim = 0.9f, haptic = true) {

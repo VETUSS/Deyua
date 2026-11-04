@@ -181,6 +181,40 @@ fun UnderlineTabs(
     }
 }
 
+/**
+ * 微型两档分段（r19）。
+ *
+ * 用来塞进**已有的**一行里（目前是胶片页的「胶片 / 相纸」导航行右端）：整块 32dp 高、
+ * 内档 28dp、10sp，视觉上比 [DvChip] 轻一档，所以不会和导航抢注意力。
+ *
+ * 为什么不是"点一下就隐藏的开关"：上一版把「原色」做成一次性提示，点完入口就没了，
+ * 用户没法关回去（反馈原话）。这里两档**永远都在**，当前档位用琥珀底标出来。
+ */
+@Composable
+fun MiniSeg(
+    labels: List<String>, index: Int, onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
+            .background(Dv.panelRaised).padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        labels.forEachIndexed { i, l ->
+            val sel = i == index
+            Box(Modifier.height(28.dp).clip(RoundedCornerShape(7.dp))
+                .background(if (sel) Dv.accentSoft else Color.Transparent)
+                .iosTap(pressScale = 0.95f, pressDim = 0.82f, haptic = true) { onSelect(i) }
+                .padding(horizontal = 9.dp),
+                contentAlignment = Alignment.Center) {
+                Text(l, color = if (sel) Dv.accent else Dv.label3, fontSize = 10.sp,
+                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                    letterSpacing = 0.3.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 二级选项
 
 /** 选项胶囊。选中：琥珀字 + 琥珀 1dp 细边 + 抬升底；未选中：暖灰字 + 透明底。 */

@@ -41,7 +41,8 @@ import androidx.compose.ui.unit.sp
  * 320dp 高的固定卡片里 —— 26 个胶片只能看到 8 个，名字 9~10sp 基本靠猜。
  *
  * 新版按"看片台"（light table）的顺序组织：
- *   ① 一级切换「胶片 / 相纸」用文字 + 滑动下划线（UnderlineTabs）；
+ *   ① 一级切换「胶片 / 相纸」用文字 + 滑动下划线（UnderlineTabs），右端并排一枚
+ *      32dp 的「校色 / 原色」微型两档 —— 它曾经独占两行，把网格压到只剩一行；
  *   ② 品牌系列用 chip，横向滚动，不再和一级切换抢视觉；
  *   ③ 主体是 3 列**接触印相**网格：缩略图更大（约 100dp 见方），名字允许两行，
  *      选中的那一格描琥珀细边 + 名字变琥珀 —— "从印相样张里挑一张"的感觉；
@@ -68,11 +69,30 @@ fun FilmPaperTab(
                    else groups.firstOrNull { it.name == series }?.variants ?: emptyList()
 
     Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 12.dp)) {
-        UnderlineTabs(
-            labels = listOf("胶片", "相纸"), index = section,
-            onSelect = { onSection(it); series = "全部" },
-            reduceMotion = reduceMotion,
-        )
+        // [r19] 「校色 / 原色」从"独立一行 chip + 两行说明"（约 52dp）缩进这一行的右端。
+        //
+        // 上一版它独占两行，把 3 列网格压到只剩一行可见 —— 26 支胶片只能看到 3 个，
+        // 找片全靠划。这里换成 32dp 的微型两档，塞进本来就有 46dp 高的导航行里：
+        // 网格立刻多出整整一行的空间，而入口仍然是**常驻**的（点不消失）。
+        //
+        // 右端固定留 88dp 槽位，切到「相纸」时只是不画那块 —— 两个标题不会左右跳。
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            UnderlineTabs(
+                labels = listOf("胶片", "相纸"), index = section,
+                onSelect = { onSection(it); series = "全部" },
+                reduceMotion = reduceMotion,
+                modifier = Modifier.weight(1f),
+            )
+            Box(Modifier.width(88.dp), contentAlignment = Alignment.CenterEnd) {
+                if (section == 0) {
+                    MiniSeg(
+                        labels = listOf("校色", "原色"),
+                        index = if (filmTrueColor) 1 else 0,
+                        onSelect = { i -> if ((i == 1) != filmTrueColor) onFilmTrueColor(i == 1) },
+                    )
+                }
+            }
+        }
         // 品牌系列（第二层）：横向 chip，选中琥珀
         LazyRow(
             Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
@@ -85,31 +105,6 @@ fun FilmPaperTab(
             items(groups, key = { it.name }) { g ->
                 DvChip(g.name, series == g.name, { series = g.name })
             }
-        }
-
-        // [r18] 胶片色彩：校色 / 原色。之前这里是一条"点一下看本色"的提示，一点就消失，
-        // 关回去就再也找不到入口了（用户反馈原话）。现在做成常驻的两档：
-        // 两个状态都能点，下面一行随时说清当前这一档在做什么、为什么 26 支会/不会一样。
-        if (section == 0) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("胶片色彩", color = Dv.label2, fontSize = 11.sp, letterSpacing = 0.3.sp)
-                Spacer(Modifier.width(10.dp))
-                DvChip("校色", !filmTrueColor, { if (filmTrueColor) onFilmTrueColor(false) }, size = 10)
-                DvChip("原色", filmTrueColor, { if (!filmTrueColor) onFilmTrueColor(true) }, size = 10)
-            }
-            Text(
-                if (filmTrueColor)
-                    "已关掉自动校色：每支片按自己的滤片洗，色偏偏暖偏冷一眼分得开（成片同步变化）"
-                else
-                    "彩扩机会把每支胶片修成同一个中性色，所以 26 支看着接近 —— 想看差别就点「原色」",
-                color = if (filmTrueColor) Dv.accent.copy(alpha = 0.85f) else Dv.label4,
-                fontSize = 9.5f.sp, lineHeight = 13.sp, maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
-            )
         }
 
         if (variants.isEmpty()) {
@@ -271,6 +266,14 @@ fun FormatTab(
     darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
     camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
     onReseed: () -> Unit,
+    // [r19] 「校色 / 原色」的常驻第二入口（胶片页右上是快捷档，这里是明细 + 解释）。
+    filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
+    // 原色模式下这支胶片自带的两支滤片偏移（CC）。滤片读数要把这一份算进去，
+    // 否则开着原色读数是 0 CC、画面却是暖的 —— 又一处"读数与画面不符"。
+    trueColorCastM: Float, trueColorCastY: Float,
+    // 这张照片有没有可印的拍摄数据（EXIF 快门/光圈/模式…）。没有时「DATA 字面」
+    // 印出来是一片空白 —— 与其留一个点了没反应的空档，不如当场标成不可用。
+    hasShootingData: Boolean,
     reduceMotion: Boolean,
 ) {
     // 默认展开第一组（画幅）。折叠状态只是"看哪一组"，与参数无关，不参与配方。
@@ -287,8 +290,14 @@ fun FormatTab(
         // ================= 0 · 画幅 =================
         Section("画幅", "geometry", 0, 0 in open, ::toggle,
             trailing = { Label(FORMATS.getOrElse(formatIdx) { "" }, color = Dv.label3, size = 9) }) {
-            ChipScroller(FORMATS.map { it to it }, formatIdx, onFormat)
-            Spacer(Modifier.height(6.dp))
+            // [r19] 片边开启时这一组其实**不生效**：引擎取的是片门的毫米长度
+            // （pipeline.cpp:102 `overscan_wanted() ? gate_long_mm : film_format_mm`），
+            // 颗粒尺度、光晕半径全按片门算。旧版照样给一排可点的胶囊，点了画面毫无变化 ——
+            // 又一个"摆设"。现在只显示当前值并说明它被谁接管。
+            if (!overscanActive) {
+                ChipScroller(FORMATS.map { it to it }, formatIdx, onFormat)
+                Spacer(Modifier.height(6.dp))
+            }
             if (overscanActive) {
                 // 片边开启时画框由片门比例决定，裁剪/旋转会被引擎忽略（上游同规则）
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
@@ -297,7 +306,7 @@ fun FormatTab(
                     verticalAlignment = Alignment.CenterVertically) {
                     GlyphIcon(Glyph.Undo, Dv.accent, 14.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("片边开启中 · 画面按片门比例装框，裁剪与拉直暂时锁定",
+                    Text("片边开启中 · 画幅由「片边 · 片幅」接管，裁剪与拉直暂时锁定",
                         color = Dv.orangeLight, fontSize = 10.5f.sp, lineHeight = 14.sp)
                 }
             } else {
@@ -427,10 +436,33 @@ fun FormatTab(
                     color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp,
                     modifier = Modifier.padding(vertical = 4.dp))
             } else {
+                // [r19] 「DATA」面印的是**这张照片自己的**快门/光圈/模式/焦距（来自 EXIF）。
+                // 截图、导出的 PNG、没有 EXIF 的图 —— 这一档以前看着可选、点了却印出一片空白。
+                // 现在没有数据就把它标暗并说明，而不是留个空档。
                 EnumRow("字面", listOf("lcd", "dots", "data"), dateBack.style,
-                    { applyDate(dateBack.copy(style = it)) }) { it.uppercase() }
+                    { applyDate(dateBack.copy(style = it)) },
+                    disabled = if (hasShootingData) emptySet() else setOf("data")) { it.uppercase() }
+                if (!hasShootingData) {
+                    Text("这张照片没有拍摄数据（EXIF），所以「DATA」面印不出内容 —— 已置灰",
+                        color = Dv.label4, fontSize = 9.5f.sp, lineHeight = 13.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 2.dp))
+                }
+                // 「齿孔间」是把字印在片基/齿孔之间，只有开了片边才有那块位置。
+                // 没开片边时引擎直接跳过整个日期节点（那就等于开关失效），所以置灰并说清。
                 EnumRow("位置", listOf("frame", "rebate"), dateBack.placement,
-                    { applyDate(dateBack.copy(placement = it)) }) { if (it == "frame") "画面内" else "齿孔间" }
+                    { applyDate(dateBack.copy(placement = it)) },
+                    disabled = if (overscanActive) emptySet() else setOf("rebate")) {
+                    if (it == "frame") "画面内" else "齿孔间"
+                }
+                if (!overscanActive && dateBack.placement == "frame") {
+                    Text("「齿孔间」需要片边提供位置；开启「片边」后才能选",
+                        color = Dv.label4, fontSize = 9.5f.sp, lineHeight = 13.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 2.dp))
+                } else if (!overscanActive && dateBack.placement == "rebate") {
+                    Text("现在是「齿孔间」但片边没开 —— 这行字不会印出来，请开启片边或切回「画面内」",
+                        color = Dv.red.copy(alpha = 0.85f), fontSize = 9.5f.sp, lineHeight = 13.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 2.dp))
+                }
                 EnumRow("角落", listOf("br", "bl", "tr", "tl"), dateBack.corner,
                     { applyDate(dateBack.copy(corner = it)) }) {
                     when (it) { "br" -> "右下"; "bl" -> "左下"; "tr" -> "右上"; else -> "左上" }
@@ -470,6 +502,15 @@ fun FormatTab(
             Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
                 color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(bottom = 4.dp))
+            // [r19] 「校色 / 原色」的常驻说明位。快捷档在胶片页右上（不占高度），这里
+            // 负责回答"它到底在做什么"：彩扩机会按每支胶片各自的中性滤片把它配平到
+            // 同一个中性点（所以 26 支印出来几乎一样）；关掉配平、共用一套滤片，
+            // 每支片自身的色偏才重新显现。这就是同一台放大机、同一盒滤片的真实做法。
+            SwitchRow(
+                "保留各片本色", filmTrueColor, onFilmTrueColor,
+                note = "关：各片按自己的滤片配平（彩扩机做法，互相接近）· 开：共用一套滤片，色偏各自显现",
+            )
+            Spacer(Modifier.height(4.dp))
             ParamBlock("亮度", "%+.1f 档".format(brightStops)) {
                 TickerSlider(value = brightStops.coerceIn(-2f, 2f),
                     onValueChange = { onDarkroom(darkroom.copy(exposure = Math.pow(2.0, -it.toDouble()).toFloat())) },
@@ -479,12 +520,14 @@ fun FormatTab(
             // [r18] 读数换成 CC：一个 shift 单位 = 60 CC（MainActivity.FILTER_CC_SCALE）。
             // 以前显示原始 shift，而引擎默认 1 CC/单位 —— 滑杆推到头只有 1 CC，画面上
             // 什么都不会变，等于一根没接线的滑杆。
-            ParamBlock("黄滤片", "%+.0f CC".format(darkroom.yShift * 60f), note = "→ 更蓝") {
+            ParamBlock("黄滤片", "%+.0f CC".format(darkroom.yShift * 60f + trueColorCastY),
+                note = if (trueColorCastY != 0f) "含原色 %+.0f".format(trueColorCastY) else "→ 更蓝") {
                 TickerSlider(value = darkroom.yShift, onValueChange = { onDarkroom(darkroom.copy(yShift = it)) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = -1f..1f, snapStep = 0.05f,
                     majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
             }
-            ParamBlock("品红滤片", "%+.0f CC".format(darkroom.mShift * 60f), note = "→ 更绿") {
+            ParamBlock("品红滤片", "%+.0f CC".format(darkroom.mShift * 60f + trueColorCastM),
+                note = if (trueColorCastM != 0f) "含原色 %+.0f".format(trueColorCastM) else "→ 更绿") {
                 TickerSlider(value = darkroom.mShift, onValueChange = { onDarkroom(darkroom.copy(mShift = it)) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = -1f..1f, snapStep = 0.05f,
                     majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
@@ -555,10 +598,13 @@ private fun <T> ChipScroller(items: List<Pair<T, String>>, selectedIndex: Int, o
     }
 }
 
-/** 左标签 + 右侧胶囊枚举（片门/齿孔/载体/字面/位置/角落）。选项多时横向滚动。 */
+/** 左标签 + 右侧胶囊枚举（片门/齿孔/载体/字面/位置/角落）。选项多时横向滚动。
+ *  [disabled] 里的选项画成"暗、不可点"的胶囊：它在当前条件下**什么都不会发生**
+ *  （比如没有 EXIF 时的 DATA 面），与其让用户点了没反应，不如当场说明。 */
 @Composable
 private fun EnumRow(
     title: String, options: List<String>, current: String, onSelect: (String) -> Unit,
+    disabled: Set<String> = emptySet(),
     display: (String) -> String = { o -> if (o == "auto") "Auto" else o.replaceFirstChar { it.uppercase() } },
 ) {
     Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -566,7 +612,15 @@ private fun EnumRow(
         Spacer(Modifier.width(10.dp))
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
             options.forEach { o ->
-                DvChip(display(o), current == o, { onSelect(o) }, size = 11)
+                if (o in disabled) {
+                    Box(Modifier.padding(end = 6.dp).clip(RoundedCornerShape(Dv.rChip))
+                        .border(1.dp, Dv.separator.copy(alpha = 0.6f), RoundedCornerShape(Dv.rChip))
+                        .padding(horizontal = 12.dp, vertical = 9.dp)) {
+                        Text(display(o), color = Dv.label4, fontSize = 11.sp)
+                    }
+                } else {
+                    DvChip(display(o), current == o, { onSelect(o) }, size = 11)
+                }
             }
         }
     }
