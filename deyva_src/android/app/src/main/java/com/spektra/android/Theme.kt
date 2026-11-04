@@ -99,7 +99,7 @@ object Dv {
     val red = Color(0xFFFF6B5E)
 
     // ---- 圆角 ----
-    val rSheet = 26.dp
+    val rSheet = 20.dp   // r15: 26 → 20，配合台沿渐隐，弧线不再切出月牙
     val rCard = 14.dp
     val rChip = 10.dp
     val rBtn = 12.dp

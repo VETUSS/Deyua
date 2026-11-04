@@ -1297,6 +1297,28 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 Spacer(Modifier.height(sheetH))
             }
 
+            // ---------- 台沿：画面与面板之间的过渡带（r15） ----------
+            // 面板顶是 20dp 圆角，竖构图照片恰好压到它的下沿，圆弧外侧被切成两块月牙：
+            // 那里是画面径向渐变最亮的一段（#1A1611），比面板 #12100D 更亮，
+            // 于是看上去像面板被咬掉两个口子、照片下面凭空多了两块深色台阶。
+            // 在面板底下垫一条向上渐隐的同色带：圆弧外先被面板色填满，弧线自己消失，
+            // 顺带把照片下沿压暗一档 —— 像胶片搁在灯箱台面上，而不是悬在一道硬边上。
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .height(sheetH + 46.dp)
+                    .drawBehind {
+                        val f = (46.dp.toPx() / size.height).coerceIn(0.02f, 0.6f)
+                        drawRect(Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0f to Dv.panel.copy(alpha = 0f),
+                                0.42f * f to Dv.panel.copy(alpha = 0.62f),
+                                f to Dv.panel,
+                                1f to Dv.panel,
+                            )
+                        ))
+                    }
+            )
+
             // ---------- 暗房控制台 ----------
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(sheetH)
@@ -1304,9 +1326,19 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     .background(Dv.panel)
                     .clipToBounds()
                     .drawBehind {
-                        // 顶边一道 1px 暖白高光：玻璃/金属面板被光打到的边缘
-                        drawLine(Color.White.copy(alpha = 0.10f), Offset(0f, 0.5f),
-                            Offset(size.width, 0.5f), strokeWidth = 1f)
+                        // 顶边一道 1px 暖白高光：玻璃/金属面板被光打到的边缘。
+                        // 两端各留 34dp 淡出 —— 直线如果一路顶到圆角，会在弧的起点处
+                        // 断成一个亮疙瘩，反而把弧线勾得更清楚。
+                        val edge = 34.dp.toPx()
+                        drawLine(
+                            Brush.horizontalGradient(
+                                0f to Color.Transparent,
+                                (edge / size.width).coerceAtMost(0.4f) to Color.White.copy(alpha = 0.10f),
+                                (1f - edge / size.width).coerceAtLeast(0.6f) to Color.White.copy(alpha = 0.10f),
+                                1f to Color.Transparent,
+                            ),
+                            Offset(0f, 0.5f), Offset(size.width, 0.5f), strokeWidth = 1f,
+                        )
                     }
             ) {
                 // 冲洗进度：一条 2dp 细线压在面板最上沿（不占布局、不抢注意力）
