@@ -36,10 +36,12 @@ object ThumbStore {
     const val SRC_EDGE = 384
     /** 目录带版本号：尺寸/算法一变就换目录，免得读到上一版的旧图。
      *  v4（r15）：缩略图渲染改成开自动曝光 —— v3 里那批是"关 AE、被压到同一个中灰"的图，
-     *  颜色彼此只差 1~2/255。不换目录的话升级后仍会命中它们，"缩略图全一样"看起来没修。 */
-    private const val DIR = "thumbs-v4"
+     *  颜色彼此只差 1~2/255。不换目录的话升级后仍会命中它们，"缩略图全一样"看起来没修。
+     *  v5（r17）：缩略图开始带颗粒、并且「胶片本色」用另一套滤片 —— v4 那批是
+     *  "无颗粒 + 每片各自配平"的图，和现在的渲染不是同一件事。 */
+    private const val DIR = "thumbs-v5"
     /** 旧版本目录，进 App 时顺手清掉（都是纯缓存，删了只会重渲）。 */
-    private val STALE_DIRS = listOf("thumbs-v1", "thumbs-v2", "thumbs-v3")
+    private val STALE_DIRS = listOf("thumbs-v1", "thumbs-v2", "thumbs-v3", "thumbs-v4")
     private const val KEEP_BYTES = 48L * 1024 * 1024   // 48 MB 上限，超了按最旧删
 
     private fun dir(ctx: Context): File = File(ctx.cacheDir, DIR).apply { mkdirs() }

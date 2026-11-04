@@ -226,6 +226,19 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
 
     var filmVariant by remember { mutableStateOf("kodak_portra_400") }
     var printVariant by remember { mutableStateOf("kodak_portra_endura") }
+    // [r17] 胶片本色。这是"为什么 26 支胶片看着一模一样"的总开关。
+    //
+    // 引擎在 digest() 里读 engine/resources/neutral_print_filters.json：每张相纸 ×
+    // 每种光 × **每支胶片**都有一组中性滤片（c/m/y），印相时按它把这支胶片配平到
+    // 中性。这是彩扩机/暗房的做法，物理上完全正确 —— 但它的副作用是：18 支彩色负片
+    // 全被各自的滤片拉回同一个中性点，印在 Portra Endura 上几乎就是同一张照片。
+    // 数据能说明差多少：Fujifilm C200 需要 M70/Y84 才配平，Vision3 500T 只要 M29/Y35，
+    // 差 40 CC —— 可两者印出来的平均色只差 1~2/255。
+    //
+    // 关（默认）：保持这套自动配平，出片与你现在看到的一模一样。
+    // 开：所有胶片共用**一套**滤片（该相纸全部胶片补偿量的平均值），于是每支胶片
+    //     自身的色偏重新显现 —— 这也是"同一台放大机、同一套滤片"的真实做法。
+    var filmTrueColor by remember { mutableStateOf(false) }
     var formatIdx by remember { mutableIntStateOf(2) }
     var exposureEv by remember { mutableFloatStateOf(0f) }
     var halationAmount by remember { mutableFloatStateOf(1f) }
@@ -408,6 +421,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         // 多一个逗号就成了 `1.0,,"overscan_active"`，引擎解析器读下一个 key 时报
         // "expected a string at byte N"，整帧渲染失败（r11 初版即此错，画面全黑）。
         append("\"halation_scatter_amount\":${halationScatter}")
+        // [r17] 胶片本色：把三支中性滤片换成"共用一套"，各胶片自身的色偏才显现。
+        // 关闭时不发这三个键 —— 引擎沿用 digest() 按 profile 算出的专属滤片，
+        // 出片与 r16 逐像素一致。这三个键都在 PRINT_LAYER_KEYS 里，改动走 reprint
+        // 快路径（复用负片，只重印相纸），不会重冲。
+        if (filmTrueColor) append(packDelta(printVariant))
         // 片边（引擎真实 overscan）：开启时把格式/模式/seed/雾/漏光/片门/齿孔/载体交给引擎
         // forceNoOverscan 只由分级自救写入：卡死重试时临时按"无片边"下发，不改用户的开关状态。
         if (overscanActive && !forceNoOverscan) {
@@ -940,24 +958,28 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     // 相纸差异（表面光泽 glare）在 52 dp 上仍看得出来，保留；颗粒在 256 px 上
                     // 只有一两个像素一颗，印出来是脏点而不是颗粒感，缩略图统一关掉。
                     val keepGlare = section == 1
-                    // [r9] 输入色彩空间必须和主渲染一致（buildDelta 里那三行）。原来缩略图没带这几项，
-                    // 引擎就按默认（线性 ProPhoto）去解释 sRGB 编码的照片 —— 结果是所有缩略图都发灰发白、
-                    // 彼此差别被压平，看起来不像"各胶片的颜色"。缩略图和主图是同一份 float，处理必须同源。
+                    // [r17] 颗粒要开。它在缩略图里是**唯一还能看出胶片差别的那一半**：
+                    // 配平之后各胶片的色调几乎一样，剩下的就是颗粒结构与反差。原来这里
+                    // 为了提速把颗粒一起关了，于是 26 张缩略图干净得像同一张图。
+                    // 只开主颗粒层（sublayers 关掉，那是逐层叠加的多次噪声，最贵的一档）。
+                    val grainOn = grainAmount > 0f
                     eng.setParams(s, "{\"film_stock\":\"$fs\",\"print_stock\":\"$ps\"$hs,"
                         + inDelta
                         // [r15] 自动曝光必须开 —— 这是"缩略图颜色全一样"的真正原因。
                         // 原来这里写 auto_exposure:false（为了省掉每张一次的测光），可引擎在
                         // 关掉 AE 时用负片的固定密度印相：每种负片都被印到同一个中灰上，
-                        // 26 张的平均色只差 1~2/255（日志里 18 张都是 #827f7e 附近），
-                        // 看起来就是"负片全都一个色、反转片也全都一个色"。主图一直是正常的，
-                        // 因为 buildDelta 从不下发这一项，走的是引擎默认的 true。
-                        // 测光在 384 px 上只多十几毫秒，换来的是每张真的按自己的密度曝光。
+                        // 26 张的平均色只差 1~2/255，看起来就是"负片全都一个色"。
+                        // 主图一直是正常的，因为 buildDelta 从不下发这一项，走引擎默认的 true。
                         + "\"auto_exposure\":true,\"auto_exposure_method\":\"center_weighted\","
                         + "\"exposure_compensation_ev\":0.0,"
-                        // 片边/日期背印在 52 dp 上完全看不见，却是整个流水线里最贵的一步（CPU 光栅化 + GPU 合成），
-                        // 26 张里白白多花一倍时间。显式关掉，别依赖粘性 delta 的默认值。
+                        + "\"grain_active\":$grainOn,\"grain_amount\":$grainAmount,\"grain_sublayers_active\":false,"
+                        // 片边/日期背印在 96 dp 上完全看不见，却是整个流水线里最贵的一步（CPU 光栅化 +
+                        // GPU 合成），26 张里白白多花一倍时间。显式关掉，别依赖粘性 delta 的默认值。
                         + "\"overscan_active\":false,\"date_imprint_active\":false,"
-                        + "\"grain_active\":false,\"halation_active\":false,\"dir_couplers_active\":false,\"glare_active\":$keepGlare}")
+                        + "\"halation_active\":false,\"dir_couplers_active\":false,\"glare_active\":$keepGlare"
+                        // [r17] 胶片本色：共用滤片，各胶片自己的色偏才在缩略图上分得开
+                        + (if (filmTrueColor) packDelta(ps) else "")
+                        + "}")
                     val b = eng.renderToBitmap(s, "live", quiet = true)
                     if (b != null) {
                         out["$fs@$ps"] = b
@@ -988,19 +1010,22 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     fun renderMissingThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, photoKey: String,
                             section: Int, filmId: String, printId: String) {
         val activeId = if (section == 1) printId else filmId
+        // [r17] 「胶片本色」换的是滤片，同一张照片渲出来的颜色是另一套 —— 磁盘缓存必须分命名空间，
+        // 否则开了本色却读到"自动配平"那批图，看起来就是开关没反应。
+        val pk = if (filmTrueColor) "$photoKey#vc" else photoKey
         // [r15] 当前选中的那一格排到最前面：开了自动曝光以后每张都多一次测光，
         // 整组渲完要几秒；至少让用户先看到自己正看着的那个型号是对的。
         val need = (if (section == 1) PRINT_VARIANTS else FILM_VARIANTS)
             .sortedBy { if (it.id == activeId) 0 else 1 }
         // 1) 磁盘命中：同一张照片＋同一组胶片/相纸，颜色不会变，没必要重算
         val fromDisk = HashMap<String, Bitmap>()
-        if (photoKey.isNotEmpty()) {
+        if (pk.isNotEmpty()) {
             for (v in need) {
                 val k = if (section == 0) "${v.id}@$printId" else "$filmId@${v.id}"
                 if (thumbCache[k] != null) continue
                 val fs = if (section == 0) v.id else filmId
                 val ps = if (section == 0) printId else v.id
-                ThumbStore.load(ctx, photoKey, fs, ps)?.let { fromDisk[k] = it }
+                ThumbStore.load(ctx, pk, fs, ps)?.let { fromDisk[k] = it }
             }
             if (fromDisk.isNotEmpty()) {
                 thumbCache = thumbCache + fromDisk
@@ -1014,7 +1039,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         if (missing.isEmpty()) return
         val myReq = thumbReq
         runCatching {
-            val add = renderThumbs(eng, ts, photoKey, filmId, printId, missing, section) { thumbReq != myReq }
+            val add = renderThumbs(eng, ts, pk, filmId, printId, missing, section) { thumbReq != myReq }
             // 合并时以"渲染结果 + 已命中"为准；期间若被清空（换照片）就不再写回旧图
             if (thumbReq == myReq) thumbCache = thumbCache + add
         }
@@ -1114,7 +1139,36 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     }
     // 缩略图懒加载：依赖 section + 当前胶片/相纸，切胶片/切相纸都会让组合 key 失效而重渲（色调反映 胶片×相纸）。
     // 只渲当前 tab 对应组，用版本号让切 tab 取消过期渲染；importBusy 期间让位主渲染，避免抢锁饿死。
-    LaunchedEffect(section, thumbSrc, thumbPhotoKey, importBusy, filmVariant, printVariant) {
+    // [r17] 「胶片本色」换的是整套滤片（c/m/y 三支中性滤片）。
+    //
+    // 这里有个坑：引擎的参数是**粘性**的 —— set_params 会把上一次的参数当作 current
+    // 带进新的 params 树，所以"关掉本色时干脆不发这三个键"根本清不掉它们，画面上会
+    // 一直留着上一套滤片。唯一的干净办法是从头开一次会话（init_params → digest 重新
+    // 按 profile 算出每支胶片自己的滤片）。切换本色是低频动作，重开一次（约 1 秒）
+    // 换来的是"开/关都能立刻回到正确状态"。
+    //
+    // 顺带：缩略图缓存整体作废（换滤片 = 换一整套颜色），并重新渲一帧主图。
+    val trueColorFirst = remember { booleanArrayOf(true) }
+    LaunchedEffect(filmTrueColor) {
+        if (trueColorFirst[0]) { trueColorFirst[0] = false; return@LaunchedEffect }
+        thumbCache = emptyMap()
+        thumbReq++
+        val eng = engine ?: return@LaunchedEffect
+        if (importBusy) return@LaunchedEffect          // 导入流程自己会重开会话
+        val pd = photoData
+        withContext(Dispatchers.Default) {
+            if (pd != null) {
+                val s = withEngineGate(30000L, "truecolor reopen") {
+                    if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
+                    eng.open(pd.first, pd.second, pd.third, 3, "{\"preview_long_edge\":1280}")
+                } ?: 0L
+                if (s != 0L) { session = s; Diagnostics.log("render", "胶片本色切换：重开会话") }
+            }
+            if (session != 0L) renderWithHeal(eng, session, "truecolor")?.let { preview = it }
+        }
+    }
+
+    LaunchedEffect(section, thumbSrc, thumbPhotoKey, importBusy, filmVariant, printVariant, filmTrueColor) {
         val ts = thumbSrc; val eng = engine; val pk = thumbPhotoKey
         if (ts != null && eng != null && !importBusy) {
             withContext(Dispatchers.Default) {
@@ -1125,7 +1179,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
 
     val eng = engine
     // 去抖渲染：快速连续切换胶片/相纸时合并为最后一次渲染，避免每次 setParams(400-1500ms) 堆积卡顿
-    LaunchedEffect(renderTick, filmVariant, printVariant, formatIdx, antihalationRemoved) {
+    LaunchedEffect(renderTick, filmVariant, printVariant, formatIdx, antihalationRemoved, filmTrueColor) {
         if (session != 0L && eng != null) {
             delay(250)
             withContext(Dispatchers.Default) {
@@ -1440,7 +1494,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                     when (tab) {
                         0 -> FilmPaperTab(
-                            thumbCache = thumbCache, fallbackBmp = photoBmp,
+                            thumbCache = thumbCache,
                             section = section, onSection = { section = it; thumbReq++ },
                             filmVariant = filmVariant, onFilmVariant = { filmVariant = it; renderTick++ },
                             printVariant = printVariant,
@@ -1448,6 +1502,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             onPrintVariant = { printVariant = it; if (scanFilm) scanFilm = false; renderTick++ },
                             scanFilm = scanFilm, onScanFilm = { scanFilm = it; renderTick++ },
                             exposureEv = exposureEv, onEvChange = { exposureEv = it }, onEvCommit = { renderTick++ },
+                            filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
                             reduceMotion = reduceMotion,
                         )
                         1 -> FormatTab(
@@ -1504,6 +1559,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 dirCouplersAmount = d.dirCouplers; halationScatter = d.halationScatter
                             },
                             onDarkroomCommit = { renderTick++ },
+                            // [r17] 胶片本色：改的是放大机三支中性滤片（PRINT 层），
+                            // 走 reprint 快路径 —— 复用负片，只重印，不重冲。
+                            filmTrueColor = filmTrueColor,
+                            onFilmTrueColor = { filmTrueColor = it },
                             camera = CameraCfg(
                                 filter = cameraFilter, aeMethod = autoExposureMethod, lensBlur = lensBlurUm,
                             ),
@@ -2052,6 +2111,29 @@ private fun edgeTextFor(filmId: String, gauge: String): String {
 }
 
 // JSON 字符串转义（片边名与日期都在 JSON 里，引号/反斜杠必须转义）
+// [r17] 「胶片本色」共用的中性滤片：每张相纸在 TH-KG3 下、20 支胶片补偿量的均值。
+// 数值取自 engine/resources/neutral_print_filters.json（c/m/y 三列逐项平均）。
+// 均值不是"正确的配平"，而是一套**中性的参考滤片**：用它洗所有胶片时，谁偏暖谁偏冷
+// 就按各自 profile 的真实需求显出来，而不是被各自的滤片抹平。
+val SHARED_PACK: Map<String, FloatArray> = mapOf(
+    "kodak_portra_endura" to floatArrayOf(0f, 53.5f, 54.3f),
+    "kodak_supra_endura" to floatArrayOf(0f, 52.8f, 56.7f),
+    "kodak_ultra_endura" to floatArrayOf(0f, 54.6f, 54.2f),
+    "kodak_endura_premier" to floatArrayOf(0f, 58.8f, 59.3f),
+    "kodak_ektacolor_edge" to floatArrayOf(0f, 55.4f, 57.3f),
+    "fujifilm_crystal_archive_typeii" to floatArrayOf(0f, 65.3f, 73.3f),
+    "kodak_2383" to floatArrayOf(0f, 60.3f, 65.1f),
+    "kodak_2393" to floatArrayOf(0f, 67.1f, 74.9f),
+)
+/** 表外相纸（黑白银盐相纸没有彩色滤片）退回引擎默认 c/m/y = 0/65/55。 */
+fun sharedPack(printId: String): FloatArray = SHARED_PACK[printId] ?: floatArrayOf(0f, 65f, 55f)
+
+/** 拼成 delta 片段（不含前导逗号），本色关闭时返回空串。 */
+fun packDelta(printId: String): String {
+    val p = sharedPack(printId)
+    return ",\"c_filter_neutral\":${p[0]},\"m_filter_neutral\":${p[1]},\"y_filter_neutral\":${p[2]}"
+}
+
 // [r11·第0批] PRINT 层的参数字段（对应 params.cpp 里 LAYER == PRINT 的那些）。
 // 只改这些时负片完全不变，可以用 spk_reprint 跳过重冲。
 private val PRINT_LAYER_KEYS = setOf(

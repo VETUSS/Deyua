@@ -1,7 +1,9 @@
 package com.spektra.android
 
 import android.graphics.Bitmap
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
@@ -49,12 +51,13 @@ import androidx.compose.ui.unit.sp
  */
 @Composable
 fun FilmPaperTab(
-    thumbCache: Map<String, Bitmap>, fallbackBmp: Bitmap?,
+    thumbCache: Map<String, Bitmap>,
     section: Int, onSection: (Int) -> Unit,
     filmVariant: String, onFilmVariant: (String) -> Unit,
     printVariant: String, onPrintVariant: (String) -> Unit,
     scanFilm: Boolean, onScanFilm: (Boolean) -> Unit,
     exposureEv: Float, onEvChange: (Float) -> Unit, onEvCommit: () -> Unit,
+    filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     reduceMotion: Boolean,
 ) {
     // section = 0 胶片, 1 相纸；series 为当前选中的品牌系列（"全部"显示该 tab 下所有型号）
@@ -81,6 +84,20 @@ fun FilmPaperTab(
             }
             items(groups, key = { it.name }) { g ->
                 DvChip(g.name, series == g.name, { series = g.name })
+            }
+        }
+
+        // [r17] 一句能点的话，直接解释"为什么这些格子看着都一样"。
+        // 本色关着时才会出现；点一下切换，缩略图整批重渲成各胶片的本来颜色。
+        if (section == 0 && !filmTrueColor) {
+            Row(Modifier.fillMaxWidth().height(24.dp)
+                .iosTap(pressDim = 0.6f, haptic = true) { onFilmTrueColor(true) }
+                .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("各胶片已按中性配平 · ", color = Dv.label4, fontSize = 9.5f.sp)
+                Text("点这里看本色", color = Dv.accent, fontSize = 9.5f.sp, fontWeight = FontWeight.Medium)
+                Text("（同一套滤片冲洗，色偏才分得开）", color = Dv.label4, fontSize = 9.5f.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
 
@@ -113,8 +130,9 @@ fun FilmPaperTab(
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(borderW, borderC, RoundedCornerShape(8.dp))) {
                                 FilmThumb(
-                                    cache = thumbCache, fallback = fallbackBmp,
+                                    cache = thumbCache,
                                     id = if (section == 0) "${v.id}@$printVariant" else "$filmVariant@${v.id}",
+                                    byFilm = section == 0,
                                 )
                             }
                             Spacer(Modifier.height(5.dp))
@@ -163,15 +181,42 @@ fun FilmPaperTab(
     }
 }
 
-/** 网格里的一格缩略图（缓存未命中时退回原片，再不行给一块底色，绝不留空洞）。 */
+/**
+ * 网格里的一格缩略图。
+ *
+ * r17 之前，缓存没命中时这里会退回**未经冲洗的原片**。于是每次切「胶片/相纸」，
+ * 新 key 全都未命中，整片格子先闪一遍原片、再逐张跳成成片 —— 就是"点一下颜色
+ * 变一下"的来源。现在三条规则：
+ *  1. 绝不拿原片顶替成片。宁可先空着，也不要在成片的位置放一张没冲洗的图；
+ *  2. 同一支胶片（或同一张相纸）在另一半组合下的旧图可以先用 —— 换相纸时色差
+ *     只有一点点，比原片接近得多；新图到了再淡入；
+ *  3. 到位时 180ms 淡入，不再硬切。
+ */
 @Composable
-private fun FilmThumb(cache: Map<String, Bitmap>, fallback: Bitmap?, id: String) {
-    val bmp = cache[id]
+private fun FilmThumb(cache: Map<String, Bitmap>, id: String, byFilm: Boolean) {
+    // key 是 "胶片@相纸"。胶片页每格换的是胶片（比前缀），相纸页每格换的是相纸（比后缀）——
+    // 弄反了的话，相纸页 8 格的前缀都是同一支胶片，会全都命中同一张图。
+    val me = if (byFilm) id.substringBefore('@') else id.substringAfter('@')
+    val exact = cache[id]
+    val near = if (exact == null)
+        cache.entries.firstOrNull {
+            (if (byFilm) it.key.substringBefore('@') else it.key.substringAfter('@')) == me
+        }?.value else null
+    val target = exact ?: near
+
+    // 记住上一张真渲出来的图：新组合还没好时先用它顶着，别闪成空白
+    val last = remember(id) { mutableStateOf<Bitmap?>(null) }
+    SideEffect { if (target != null && target !== last.value) last.value = target }
+    val shown = target ?: last.value
+
     val m = Modifier.fillMaxSize()
-    when {
-        bmp != null -> Image(bmp.asImageBitmap(), id, m, contentScale = ContentScale.Crop)
-        fallback != null -> Image(fallback.asImageBitmap(), id, m, contentScale = ContentScale.Crop)
-        else -> Box(m.background(Dv.panelRaised))
+    if (shown != null) {
+        Crossfade(shown, animationSpec = tween(180), label = "thumb") { b ->
+            Image(b.asImageBitmap(), id, m, contentScale = ContentScale.Crop)
+        }
+    } else {
+        // 真的还没有任何图（刚导入 / 引擎失败）：一块暗房色的空片位
+        Box(m.background(Brush.verticalGradient(listOf(Dv.panelRaised, Dv.panel))))
     }
 }
 
@@ -213,6 +258,7 @@ fun FormatTab(
     flipH: Boolean, onFlipH: (Boolean) -> Unit,
     flipV: Boolean, onFlipV: (Boolean) -> Unit,
     darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
+    filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
     onReseed: () -> Unit,
     reduceMotion: Boolean,
@@ -414,6 +460,13 @@ fun FormatTab(
             Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
                 color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(bottom = 4.dp))
+            // [r17] 为什么 26 支胶片印出来几乎一样，以及怎么让它们重新不一样。
+            SwitchRow(
+                "胶片本色",
+                filmTrueColor, onFilmTrueColor,
+                note = if (filmTrueColor) "所有胶片共用一套滤片 —— 每支的色偏、冷暖都显出来了"
+                       else "关：每支胶片按自己的滤片配平到中性（彩扩机做法，所以看着都一样）",
+            )
             ParamBlock("亮度", "%+.1f 档".format(brightStops)) {
                 TickerSlider(value = brightStops.coerceIn(-2f, 2f),
                     onValueChange = { onDarkroom(darkroom.copy(exposure = Math.pow(2.0, -it.toDouble()).toFloat())) },
