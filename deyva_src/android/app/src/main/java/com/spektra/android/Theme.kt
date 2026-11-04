@@ -152,18 +152,9 @@ fun UnderlineTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     reduceMotion: Boolean = false,
-    // [r21] 高度可调。控制台里连着两行页签（胶片/调校、胶片/相纸），都按 46dp 排的话
-    // 光页签就吃掉 92dp，下面 3 列缩略图只能露一行半 —— 用户反馈原话"显得很局促"。
-    // 这两行都压到 34~38dp，字号跟着降 1sp —— 仍是整行可点（页签很宽，不靠高度兜触控）。
-    height: Dp = 46.dp,
-    fontSize: Float = 14f,
-    // [r22] 固定每格宽度（不撑满）。控制台里「胶片 / 相纸」是二级切换，铺满整行会和
-    // 上面的一级分段一样宽、看起来像同一层；收成两小格左对齐，层级立刻就分明了。
-    itemWidth: Dp? = null,
 ) {
     val pos by animateFloatAsState(index.toFloat(), livelySpec(reduceMotion), label = "tabUnderline")
-    Row(modifier.then(if (itemWidth != null) Modifier else Modifier.fillMaxWidth())
-        .height(height)
+    Row(modifier.fillMaxWidth().height(46.dp)
         .drawBehind {
             if (labels.isEmpty()) return@drawBehind
             val itemW = size.width / labels.size
@@ -178,55 +169,13 @@ fun UnderlineTabs(
         }) {
         labels.forEachIndexed { i, label ->
             val sel = i == index
-            Box(Modifier.then(if (itemWidth != null) Modifier.width(itemWidth) else Modifier.weight(1f))
-                .height(height)
+            Box(Modifier.weight(1f).height(46.dp)
                 .iosTap(pressDim = 0.5f, haptic = true) { onSelect(i) },
                 contentAlignment = Alignment.Center) {
                 Text(label, color = if (sel) Dv.paper else Dv.label3,
-                    fontSize = fontSize.sp,
+                    fontSize = 14.sp,
                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                     letterSpacing = 1.2.sp)
-            }
-        }
-    }
-}
-
-/**
- * 微型两档分段（r19，r20 再缩小一档）。
- *
- * 整块 26dp 高、内档 22dp、9.5sp —— 比 [DvChip] 轻一档还小，放在网格上方当"注脚"
- * 用，不会和胶片/相纸的大分级抢注意力。原先 32dp 时贴在导航行右端像第三个页签，
- * 现在回到独立一行；高度只占 26dp，网格基本不多让位置。
- *
- * 为什么不是"点一下就隐藏的开关"：r17 把「原色」做成一次性提示，点完入口就没了，
- * 用户没法关回去（反馈原话）。这里两档**永远都在**，当前档位用琥珀底标出来。
- */
-@Composable
-fun MiniSeg(
-    labels: List<String>, index: Int, onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-    // [r22] 尺寸可调：控制台顶部那一行「胶片 / 调校」要大到能当一级导航（30dp / 11.5sp），
-    // 而「校色 / 原色」是注脚（26dp / 9.5sp）。同一个组件两个尺码，语汇统一、分量不同。
-    height: Dp = 26.dp,
-    fontSize: Float = 9.5f,
-    hPad: Dp = 8.dp,
-) {
-    val inner = height - 3.dp
-    Row(
-        modifier.height(height).clip(RoundedCornerShape(8.dp))
-            .background(Dv.panelRaised).padding(1.5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        labels.forEachIndexed { i, l ->
-            val sel = i == index
-            Box(Modifier.height(inner).clip(RoundedCornerShape(6.dp))
-                .background(if (sel) Dv.accentSoft else Color.Transparent)
-                .iosTap(pressScale = 0.95f, pressDim = 0.82f, haptic = true) { onSelect(i) }
-                .padding(horizontal = hPad),
-                contentAlignment = Alignment.Center) {
-                Text(l, color = if (sel) Dv.accent else Dv.label3, fontSize = fontSize.sp,
-                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                    letterSpacing = 0.2.sp, maxLines = 1)
             }
         }
     }
@@ -239,9 +188,6 @@ fun MiniSeg(
 fun DvChip(
     label: String, selected: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier, size: Int = 12,
-    // [r21] 紧凑档：竖向内边距 9→6、横向 12→10。胶片页的品牌系列那一排用它，
-    // 一行从 ~38dp 收到 ~30dp —— 省下的正是缩略图第二行要的位置。
-    dense: Boolean = false,
 ) {
     val bg by androidx.compose.animation.animateColorAsState(
         if (selected) Dv.accentSoft else Color.Transparent, fluidSpec(false), label = "chipBg")
@@ -252,7 +198,7 @@ fun DvChip(
         .border(1.dp, if (selected) Dv.accent.copy(alpha = 0.55f) else Dv.separator,
             RoundedCornerShape(Dv.rChip))
         .iosTap(pressScale = 0.95f, pressDim = 0.82f, haptic = true, onClick = onClick)
-        .padding(horizontal = if (dense) 10.dp else 12.dp, vertical = if (dense) 6.dp else 9.dp)) {
+        .padding(horizontal = 12.dp, vertical = 9.dp)) {
         Text(label, color = fg, fontSize = size.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
     }

@@ -1246,10 +1246,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     // 所有状态与回调一字未改，只换了摆放方式。
     var showMore by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
-    val sheetFrac = remember { Animatable(0.60f) }
-    // [r21] 半开档是按屏宽算出来的，初值只能取个近似 —— 首帧对齐一次，避免一进
-    // App 就歪在半路上（之后用户拖到哪档就停哪档，不再插手）。
-    val sheetAligned = remember { booleanArrayOf(false) }
+    val sheetFrac = remember { Animatable(0.58f) }
     // 第一次进来把手是琥珀色的（"这里可以拖"），动过一次就变回普通白
     var sheetHint by remember { mutableStateOf(true) }
     val sheetScope = rememberCoroutineScope()
@@ -1277,18 +1274,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             // 三档高度。全开档不是固定的 0.9 —— 屏幕矮的机器上那样会把画面压成一条缝，
             // 所以按"顶栏 56 + 画面至少 150dp"倒算，再夹在 0.62…0.90 之间。
             val peekFrac = 0.16f
-            // [r21] 半开档不写死 0.58，改成按"3 列网格正好露出两整行"倒算：
-            //   固定头部 ≈ 把手 32 + 片名行 46 + 页签 36 + 页签 34 + 品牌行 30 + 间距 4 + 曝光 67
-            //              = 249dp（再留 5dp 余量取 254）
-            //   一格缩略图 = 列宽/1.28 + 名字两行与内边距 ≈ 37dp
-            // 夹在 0.56…0.74：矮屏不至于把画面压没，高屏也不会因为"算出来更小"而只露一行半。
-            val cellW = (maxWidth - 24.dp - 12.dp) / 3   // 页边 12×2 + 列间距 6×2
-            val cellH = cellW / 1.28f + 37.dp
-            val halfFrac = ((254.dp + cellH * 2 + 30.dp) / maxH).coerceIn(0.56f, 0.74f)
+            val halfFrac = 0.58f
             val fullFrac = ((maxH - 56.dp - 150.dp) / maxH).coerceIn(0.62f, 0.90f)
-            LaunchedEffect(halfFrac) {
-                if (!sheetAligned[0]) { sheetAligned[0] = true; sheetFrac.snapTo(halfFrac) }
-            }
             val detents = listOf(peekFrac, halfFrac, fullFrac)
             val springBack = spring<Float>(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
             fun animTo(target: Float) {
@@ -1530,43 +1517,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
 
                 // 收起状态只留片名/工具/导出：内容不参与布局，也不会在窄高度里溢出
                 if (!collapsed) {
-                // 一级切换：胶片 / 调校（r22）
-                //
-                // 旧版这里是**整行铺满的文字页签 + 琥珀下划线**，紧接着胶片页里还有一模一样的
-                // 第二行「胶片 / 相纸」—— 四条页签叠在一起，"胶片"两个字各出现一次、样式还
-                // 完全相同，用户看到的就是"很不协调"（反馈原话）。
-                //
-                // 现在两级用两种语汇：
-                //   · 一级（换整块面板）＝ 左侧一枚 30dp 的**实心分段**，像模式开关；
-                //   · 二级（换胶片/相纸）＝ 下面一行**左对齐的小字页签**，像子目录。
-                // 一行里还顺手接住了「校色 / 原色」—— 它原来挤在品牌 chip 那一行的右端，
-                // 把最后一个 chip 压掉一半（截图里"Kodak 电影卷 Vision3"就是被切掉的那个）。
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 2.dp)
-                        .height(30.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    MiniSeg(
-                        // "选片"而不是"胶片"：下面二级页签里已经有一个"胶片"了，
-                        // 屏幕上同时出现两个"胶片"（一个实心、一个带下划线）是这一块
-                        // 最刺眼的地方。改叫"选片"（挑胶片／挑相纸）就没有歧义了。
-                        labels = listOf("选片", "调校"),
-                        index = tab, onSelect = { tab = it },
-                        height = 30.dp, fontSize = 11.5f, hPad = 16.dp,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    // 色彩只属于胶片页（调校页没有"看哪支片"这回事），所以跟着 tab 出现/收起；
-                    // 左侧的分段位置固定，所以右边这块进进出出不会让分段左右跳动。
-                    if (tab == 0) {
-                        Text("色彩", color = Dv.label3, fontSize = 9.5f.sp, letterSpacing = 0.3.sp)
-                        Spacer(Modifier.width(7.dp))
-                        MiniSeg(
-                            labels = listOf("校色", "原色"),
-                            index = if (filmTrueColor) 1 else 0,
-                            onSelect = { i -> if ((i == 1) != filmTrueColor) filmTrueColor = i == 1 },
-                        )
-                    }
-                }
+                // 一级切换：胶片 / 调校
+                UnderlineTabs(
+                    labels = listOf("胶片", "调校"), index = tab,
+                    onSelect = { tab = it }, reduceMotion = reduceMotion,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                )
 
                 // 内容区（clipToBounds：面板被拖到很矮时宁可裁掉，也不让它盖住上面的片名）
                 Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
@@ -1580,6 +1536,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             onPrintVariant = { printVariant = it; if (scanFilm) scanFilm = false; renderTick++ },
                             scanFilm = scanFilm, onScanFilm = { scanFilm = it; renderTick++ },
                             exposureEv = exposureEv, onEvChange = { exposureEv = it }, onEvCommit = { renderTick++ },
+                            filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
                             reduceMotion = reduceMotion,
                         )
                         1 -> FormatTab(
@@ -1645,8 +1602,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 cameraFilter = c.filter; autoExposureMethod = c.aeMethod; lensBlurUm = c.lensBlur
                             },
                             onCameraCommit = { renderTick++ },
-                            // [r19] 色彩模式的第二个入口（暗房组里），与胶片页右上那枚
-                            // 微型两档共享同一个状态。
+                            // [r19] 色彩模式的第二个入口（暗房组里），与胶片页那排
+                            // 「校色 / 原色」共享同一个状态。
                             filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
                             trueColorCastM = if (filmTrueColor) (filmCastCc(filmVariant)?.get(0) ?: 0f) else 0f,
                             trueColorCastY = if (filmTrueColor) (filmCastCc(filmVariant)?.get(1) ?: 0f) else 0f,

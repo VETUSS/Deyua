@@ -24,9 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -44,8 +41,7 @@ import androidx.compose.ui.unit.sp
  * 320dp 高的固定卡片里 —— 26 个胶片只能看到 8 个，名字 9~10sp 基本靠猜。
  *
  * 新版按"看片台"（light table）的顺序组织：
- *   ① 一级切换「胶片 / 相纸」用文字 + 滑动下划线（UnderlineTabs），右端并排一枚
- *      32dp 的「校色 / 原色」微型两档 —— 它曾经独占两行，把网格压到只剩一行；
+ *   ① 一级切换「胶片 / 相纸」用文字 + 滑动下划线（UnderlineTabs）；
  *   ② 品牌系列用 chip，横向滚动，不再和一级切换抢视觉；
  *   ③ 主体是 3 列**接触印相**网格：缩略图更大（约 100dp 见方），名字允许两行，
  *      选中的那一格描琥珀细边 + 名字变琥珀 —— "从印相样张里挑一张"的感觉；
@@ -61,6 +57,7 @@ fun FilmPaperTab(
     printVariant: String, onPrintVariant: (String) -> Unit,
     scanFilm: Boolean, onScanFilm: (Boolean) -> Unit,
     exposureEv: Float, onEvChange: (Float) -> Unit, onEvCommit: () -> Unit,
+    filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     reduceMotion: Boolean,
 ) {
     // section = 0 胶片, 1 相纸；series 为当前选中的品牌系列（"全部"显示该 tab 下所有型号）
@@ -71,55 +68,49 @@ fun FilmPaperTab(
                    else groups.firstOrNull { it.name == series }?.variants ?: emptyList()
 
     Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 12.dp)) {
-        // 二级切换：胶片 / 相纸（r22）
-        //
-        // 只占两小格、左对齐、字号小一档。它不是"页"，是这一页里的两个子目录 ——
-        // 一级的「胶片 / 调校」已经由上面那枚实心分段承担了，两行都用铺满的下划线
-        // 会让人以为屏幕上有两个并列的导航（这正是上一版显得不协调的地方）。
-        Row(Modifier.fillMaxWidth().padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-            UnderlineTabs(
-                labels = listOf("胶片", "相纸"), index = section,
-                onSelect = { onSection(it); series = "全部" },
-                reduceMotion = reduceMotion,
-                height = 34.dp, fontSize = 12.5f, itemWidth = 56.dp,
-                modifier = Modifier.padding(start = 4.dp),
-            )
-            Spacer(Modifier.weight(1f))
-            // 右端一枚计数：这一行左边只有两个小词，右边留白太空；
-            // 顺手告诉用户"这一档有多少款"（换系列时数字跟着变）。
-            Text("${variants.size} 款", color = Dv.label4, fontSize = 9.5f.sp,
-                fontFamily = Dv.mono, modifier = Modifier.padding(end = 4.dp))
-        }
-        // 品牌系列（第二层）：横向 chip。r22 起这一行**归 chip 专用**——
-        // 原来右端还钉着「色彩 校色|原色」，把最后一个品牌 chip 压掉半截
-        // （截图里"Kodak 电影卷 Vision3"就是这么被切掉的）。
+        UnderlineTabs(
+            labels = listOf("胶片", "相纸"), index = section,
+            onSelect = { onSection(it); series = "全部" },
+            reduceMotion = reduceMotion,
+        )
+        // 品牌系列（第二层）：横向 chip，选中琥珀
         LazyRow(
-            Modifier.fillMaxWidth()
-                // 右端 24dp 渐隐：chip 划到边缘是柔和淡出，不是一刀切。
-                // 不滑的时候它就是一条阴影，看着像"后面还有"，比硬边干净。
-                .drawWithContent {
-                    drawContent()
-                    val fade = 30.dp.toPx()
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(Color.Transparent, Dv.panel),
-                            startX = size.width - fade, endX = size.width),
-                        topLeft = Offset(size.width - fade, 0f),
-                        size = Size(fade, size.height),
-                    )
-                }
-                .padding(top = 1.dp, bottom = 1.dp),
+            Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
             contentPadding = PaddingValues(horizontal = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             item {
-                DvChip("全部", series == "全部", { series = "全部" }, size = 11, dense = true)
+                DvChip("全部", series == "全部", { series = "全部" })
             }
             items(groups, key = { it.name }) { g ->
-                DvChip(g.name, series == g.name, { series = g.name }, size = 11, dense = true)
+                DvChip(g.name, series == g.name, { series = g.name })
             }
         }
-        Spacer(Modifier.height(4.dp))
+
+        // [r18] 胶片色彩：校色 / 原色。之前这里是一条"点一下看本色"的提示，一点就消失，
+        // 关回去就再也找不到入口了（用户反馈原话）。现在做成常驻的两档：
+        // 两个状态都能点，下面一行随时说清当前这一档在做什么、为什么 26 支会/不会一样。
+        if (section == 0) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("胶片色彩", color = Dv.label2, fontSize = 11.sp, letterSpacing = 0.3.sp)
+                Spacer(Modifier.width(10.dp))
+                DvChip("校色", !filmTrueColor, { if (filmTrueColor) onFilmTrueColor(false) }, size = 10)
+                DvChip("原色", filmTrueColor, { if (!filmTrueColor) onFilmTrueColor(true) }, size = 10)
+            }
+            Text(
+                if (filmTrueColor)
+                    "已关掉自动校色：每支片按自己的滤片洗，色偏偏暖偏冷一眼分得开（成片同步变化）"
+                else
+                    "彩扩机会把每支胶片修成同一个中性色，所以 26 支看着接近 —— 想看差别就点「原色」",
+                color = if (filmTrueColor) Dv.accent.copy(alpha = 0.85f) else Dv.label4,
+                fontSize = 9.5f.sp, lineHeight = 13.sp, maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
+            )
+        }
 
         if (variants.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -146,9 +137,7 @@ fun FilmPaperTab(
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (sel) Dv.accent.copy(alpha = 0.06f) else Color.Transparent)
                             .padding(3.dp)) {
-                            // [r21] 1.15 → 1.28：格子略扁一点，每格少约 10dp。
-                            // 三列一行的高度就是这么挤出来的（名字仍留两行）。
-                            Box(Modifier.fillMaxWidth().aspectRatio(1.28f)
+                            Box(Modifier.fillMaxWidth().aspectRatio(1.15f)
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(borderW, borderC, RoundedCornerShape(8.dp))) {
                                 FilmThumb(
@@ -157,7 +146,7 @@ fun FilmPaperTab(
                                     byFilm = section == 0,
                                 )
                             }
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(5.dp))
                             Text(
                                 v.label,
                                 color = if (sel) Dv.accent else Dv.label2,
@@ -178,27 +167,21 @@ fun FilmPaperTab(
         }
 
         // 直扫底片（No Print Profile）：只在相纸页出现，点任一相纸即关闭（上游同规则）
-        // [r21] 从两行（标题 + 副标，40dp）压成一行（34dp）：副标并到标题右边，
-        // 相纸页的网格因此多让出 6dp。
         if (section == 1) {
-            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 0.dp, top = 2.dp)
-                .height(34.dp),
+            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 0.dp, top = 2.dp, bottom = 2.dp)
+                .height(40.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("直扫底片", color = Dv.label1, fontSize = 11.5f.sp, letterSpacing = 0.4.sp)
-                Spacer(Modifier.width(8.dp))
-                Text(if (scanFilm) "正在看底片本身 · 点任一相纸即关闭" else "跳过相纸，直接看冲好的底片",
-                    color = if (scanFilm) Dv.accent else Dv.label3, fontSize = 9.5f.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("直扫底片", color = Dv.label1, fontSize = 12.sp, letterSpacing = 0.4.sp)
+                    Text(if (scanFilm) "正在看底片本身 · 点任一相纸即关闭" else "跳过相纸，直接看冲好的底片",
+                        color = if (scanFilm) Dv.accent else Dv.label3, fontSize = 9.5f.sp)
+                }
                 DvToggle(checked = scanFilm, onChange = onScanFilm, desc = "直扫底片")
             }
         }
 
         // 曝光补偿：等宽读数 + 刻度滑杆（滑杆自带回位钮）
-        // [r22] 底部留 6dp：滑杆刻度和屏幕底边/手势条之间要有一口气，
-        // 上一版贴着底切边，最下面一排刻度看着像被裁掉的。
-        Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
             ParamRow("胶片曝光", "%+.2f EV".format(exposureEv), note = "—3…+3")
             TickerSlider(
                 value = exposureEv, onValueChange = onEvChange, onValueChangeFinished = onEvCommit,
@@ -288,7 +271,7 @@ fun FormatTab(
     darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
     camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
     onReseed: () -> Unit,
-    // [r19] 「校色 / 原色」的常驻第二入口（胶片页右上是快捷档，这里是明细 + 解释）。
+    // [r19] 「校色 / 原色」的常驻第二入口（胶片页上是一排两档，这里是明细 + 解释）。
     filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     // 原色模式下这支胶片自带的两支滤片偏移（CC）。滤片读数要把这一份算进去，
     // 否则开着原色读数是 0 CC、画面却是暖的 —— 又一处"读数与画面不符"。
@@ -524,7 +507,7 @@ fun FormatTab(
             Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
                 color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(bottom = 4.dp))
-            // [r19] 「校色 / 原色」的常驻说明位。快捷档在胶片页右上（不占高度），这里
+            // [r19] 「校色 / 原色」的常驻说明位。胶片页上那一排只是两个词，这里
             // 负责回答"它到底在做什么"：彩扩机会按每支胶片各自的中性滤片把它配平到
             // 同一个中性点（所以 26 支印出来几乎一样）；关掉配平、共用一套滤片，
             // 每支片自身的色偏才重新显现。这就是同一台放大机、同一盒滤片的真实做法。
