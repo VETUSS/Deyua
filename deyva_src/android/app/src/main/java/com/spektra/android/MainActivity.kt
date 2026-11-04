@@ -24,6 +24,7 @@ import androidx.compose.foundation.border
 import androidx.core.content.FileProvider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -121,57 +122,6 @@ private fun <T> withEngineGate(timeoutMs: Long, what: String, block: () -> T): T
 
 // [r13] fluidSpec / livelySpec 已抽到 IosUI.kt（连同 iosTap 按压反馈与 Haptics）。
 // 拆两条轨的理由：默认 UI 变化要临界阻尼（不过冲），只有手势/位移动画才允许轻微回弹。
-
-// iOS 分段控制（图二参考）：选中段=白底黑字圆角胶囊，未选中=深色圆角灰字；容器深色圆角承载
-//
-// [r13] 白胶囊改成「滑动」而不是「瞬移」：这是 iOS 分段控制最标志性的一个细节 ——
-// 原实现是每段自己背景变白/变透明，切换时是硬切，看起来像网页 tab。
-// 现在白底由容器统一 drawBehind 画一块，位置用弹簧追 selected 索引，
-// 所以胶囊会从旧段滑到新段（可中断：连点几下会从当前位置继续，不会排队）。
-@Composable
-fun SegmentedControl(
-    selected: Int, options: List<Pair<String, Int>>, onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier, reduceMotion: Boolean = false,
-) {
-    // iOS 分段控制标准比例：整高约 32dp，文字 13sp 常规、选中 semibold，胶囊白底/未选中深色灰字
-    val idx = options.indexOfFirst { it.second == selected }.coerceAtLeast(0)
-    val pos by animateFloatAsState(idx.toFloat(), livelySpec(reduceMotion), label = "segPill")
-    val d = LocalDensity.current
-    val padPx = with(d) { 2.dp.toPx() }
-    val radiusPx = with(d) { 7.dp.toPx() }
-    var boxW by remember { mutableIntStateOf(0) }
-    var boxH by remember { mutableIntStateOf(0) }
-    Row(
-        modifier.clip(RoundedCornerShape(9.dp)).background(Ios.panelRaised)
-            .onSizeChanged { boxW = it.width; boxH = it.height }
-            .drawBehind {
-                if (boxW <= 0 || options.isEmpty()) return@drawBehind
-                val itemW = (boxW - 2 * padPx) / options.size
-                val x = padPx + itemW * pos.coerceIn(0f, options.lastIndex.toFloat())
-                drawRoundRect(
-                    color = Color.White,
-                    topLeft = Offset(x, padPx),
-                    size = Size(itemW, boxH - 2 * padPx),
-                    cornerRadius = CornerRadius(radiusPx),
-                )
-            }
-            .padding(2.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        options.forEach { (label, value) ->
-            val sel = value == selected
-            Box(
-                Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
-                    .iosTap(pressDim = 0.6f, haptic = true) { onSelect(value) }
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(label, color = if (sel) Color.Black else Ios.label2,
-                     fontSize = 13.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
-            }
-        }
-    }
-}
 
 data class Variant(val id: String, val label: String)
 data class StockGroup(val name: String, val variants: List<Variant>)
@@ -1170,124 +1120,273 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         }
     }
 
-    Scaffold(containerColor = Color.Black) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad)) {
-            TopNav(tab, onPickPhoto, { tab = 0 }, { tab = 1 }, { showLog = true }, { showGallery = true })
-            // 预览 HDR：开关开启时把预览叠加高光恢复（与导出 gain map 同一曲线），后台计算避免卡顿
-            LaunchedEffect(preview, previewHdr) {
-                hdrPreviewBmp = if (previewHdr && preview != null)
-                    withContext(Dispatchers.Default) { UltraHdrJpeg.hdrLook(preview!!) } else null
+    // ===== r14 界面骨架：整幅画面 + 刊头顶栏 + 可拖拽的暗房控制台 =====
+    //
+    // 旧版是 Column 三等分：顶栏 52 / 预览（weight 1）/ 固定 320dp 卡片 + 56dp 工具条。
+    // 三个问题：① 控制区永远是同一块面积，看片时也占着 40% 屏幕；② 顶栏里「冲洗/编辑」
+    // 与下面板的分段控件是两份一模一样的切换；③ 底栏三个按钮把「导出」挤到最右，右手
+    // 拇指最难够到的位置放的是最高频的动作。
+    //
+    // 新版把控制层做成一块**可以拖动的控制台**，浮在画面之上：
+    //   · 预览独占整幅，顶栏浮在最上面（只剩刊头 + 导入/相册/诊断）；
+    //   · 控制台三档：收起 / 半开（默认）/ 全开，可拖、可点把手切换；
+    //   · 收起时只剩片名、重置/更多和导出 —— 看片时屏幕上几乎什么都没有；
+    //   · 导出从最右的角落移到控制台右上（拇指自然落点），重置/更多收成图标。
+    // 所有状态与回调一字未改，只换了摆放方式。
+    var showMore by remember { mutableStateOf(false) }
+    val sheetFrac = remember { Animatable(0.58f) }
+    // 第一次进来把手是琥珀色的（"这里可以拖"），动过一次就变回普通白
+    var sheetHint by remember { mutableStateOf(true) }
+    val sheetScope = rememberCoroutineScope()
+
+    // 状态提示自动退场：成功类 4.5s 后消失，免得一条"冲洗完成"永远压在画面上；
+    // 失败/卡死类保留，因为那就是用户需要读到的东西。
+    LaunchedEffect(status) {
+        val s = status
+        if (s != null && !(s.contains("失败") || s.contains("卡死") || s.contains("未完成"))) {
+            delay(4500)
+            if (status == s) status = null
+        }
+    }
+
+    // 预览 HDR：开关开启时把预览叠加高光恢复（与导出 gain map 同一曲线），后台计算避免卡顿
+    LaunchedEffect(preview, previewHdr) {
+        hdrPreviewBmp = if (previewHdr && preview != null)
+            withContext(Dispatchers.Default) { UltraHdrJpeg.hdrLook(preview!!) } else null
+    }
+
+    Scaffold(containerColor = Dv.root) { pad ->
+        BoxWithConstraints(Modifier.fillMaxSize().padding(pad)) {
+            val maxH = maxHeight
+            val maxHPx = with(LocalDensity.current) { maxH.toPx() }
+            // 三档高度。全开档不是固定的 0.9 —— 屏幕矮的机器上那样会把画面压成一条缝，
+            // 所以按"顶栏 56 + 画面至少 150dp"倒算，再夹在 0.62…0.90 之间。
+            val peekFrac = 0.16f
+            val halfFrac = 0.58f
+            val fullFrac = ((maxH - 56.dp - 150.dp) / maxH).coerceIn(0.62f, 0.90f)
+            val detents = listOf(peekFrac, halfFrac, fullFrac)
+            val springBack = spring<Float>(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+            fun animTo(target: Float) {
+                sheetScope.launch { sheetFrac.animateTo(target, springBack) }
             }
-            Box(
-                Modifier.weight(1f).fillMaxWidth().clipToBounds()
-                    .onSizeChanged { prevW = it.width; prevH = it.height }
-                    // 手势 1:1 直接操纵：缩放围绕图片中心（保持居中），平移被限制在照片边界内（不露黑底）
-                    .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
-                        val ns = (scaleAnim.value * zoom).coerceIn(1f, 4f)
-                        animScope.launch {
-                            scaleAnim.snapTo(ns)
-                            // 只有纯拖动(zoom≈1)才更新平移，缩放时保持图片居中、不跑位
-                            if (zoom <= 1.0001f) {
-                                val mul = if (ns > 1f) ns else 1f
-                                // 照片 Fit 后的显示尺寸
-                                val ib = preview; val iw = ib?.width ?: 0; val ih = ib?.height ?: 0
-                                val dw = if (iw > 0 && ih > 0 && prevW > 0) minOf(prevW.toFloat(), prevH.toFloat() * iw / ih) else prevW.toFloat()
-                                val dh = if (iw > 0 && ih > 0 && prevH > 0) minOf(prevH.toFloat(), prevW.toFloat() * ih / iw) else prevH.toFloat()
-                                val pw = dw * ns; val ph = dh * ns
-                                // 照片边缘不能进入预览框内(即不露出黑背景)：|pan| <= (照片尺寸-预览尺寸)/2
-                                val mx = maxOf(0f, (pw - prevW) / 2f)
-                                val my = maxOf(0f, (ph - prevH) / 2f)
-                                panAnim.snapTo(Offset((panAnim.value.x + pan.x * mul).coerceIn(-mx, mx), (panAnim.value.y + pan.y * mul).coerceIn(-my, my)))
-                            }
-                        }
-                    } }
-                    // 长按看原图 + 双击弹簧缩放（可中断：手指再次落下即打断，从当前值继续）
-                    .pointerInput(Unit) { detectTapGestures(
-                        onPress = { showOriginal = true; tryAwaitRelease(); showOriginal = false },
-                        onDoubleTap = {
-                            if (scaleAnim.value > 1.6f) {
-                                animScope.launch {
-                                    scaleAnim.animateTo(1f, fluidSpec<Float>(reduceMotion))
-                                    panAnim.animateTo(Offset.Zero, fluidSpec<Offset>(reduceMotion))
-                                }
-                            } else {
-                                animScope.launch { scaleAnim.animateTo(2f, fluidSpec<Float>(reduceMotion)) }
-                            }
-                        }
-                    ) },
-                contentAlignment = Alignment.Center
-            ) {
-                val bmp = when {
-                    showOriginal -> photoBmp
-                    previewHdr && hdrPreviewBmp != null -> hdrPreviewBmp
-                    else -> preview
-                }
-                when {
-                    bmp != null -> Image(bmp.asImageBitmap(), "预览", Modifier.fillMaxSize().graphicsLayer(scaleX = scaleAnim.value, scaleY = scaleAnim.value, translationX = panAnim.value.x, translationY = panAnim.value.y), contentScale = ContentScale.Fit)
-                    engineError != null -> Text(engineError ?: "", color = Ios.red, fontSize = 11.sp, modifier = Modifier.padding(16.dp))
-                    else -> CircularProgressIndicator(color = Orange)
-                }
-                // [r13] 长按看原图：原来按下去画面直接换成原图，没有任何提示 ——
-                // 手指挡住的地方看不出变化时，用户会以为是没反应/卡了。
-                // 左上角给一枚玻璃小标签，90ms 淡入（抬手 140ms 淡出，出得比进得快是 iOS 惯例）。
-                // 用全限定名调用：这里同时有 BoxScope 和 ColumnScope 两个隐式接收者，
-                // 裸写 AnimatedVisibility 会被解析成 ColumnScope 的那个扩展。
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showOriginal && photoBmp != null,
-                    modifier = Modifier.align(Alignment.TopStart).padding(10.dp),
-                    enter = fadeIn(tween(90)), exit = fadeOut(tween(140)),
-                ) {
-                    Box(Modifier.clip(RoundedCornerShape(16.dp)).background(Ios.glassBar)
-                        .padding(horizontal = 11.dp, vertical = 5.dp)) {
-                        Text("原图 · 松手返回成片", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-                // 预览 HDR 开关（iOS 玻璃胶囊，默认关）
-                Box(Modifier.align(Alignment.TopEnd).padding(10.dp).clip(RoundedCornerShape(16.dp))
-                    .background(Ios.glassBar)
-                    .iosTap(pressScale = 0.94f, pressDim = 0.8f, haptic = true) { previewHdr = !previewHdr }
-                    .padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (previewHdr) "● HDR" else "○ HDR", color = if (previewHdr) Orange else Ios.label2, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    }
+            val snapSheet: () -> Unit = {
+                animTo(detents.minByOrNull { kotlin.math.abs(it - sheetFrac.value) } ?: halfFrac)
+            }
+            val toggleSheet: () -> Unit = {
+                animTo(if (sheetFrac.value > 0.35f) peekFrac else halfFrac)
+            }
+            val dragSheet: (Float) -> Unit = { dy ->
+                sheetScope.launch {
+                    sheetHint = false
+                    sheetFrac.snapTo((sheetFrac.value - dy / maxHPx).coerceIn(peekFrac * 0.92f, fullFrac))
                 }
             }
-            if (progress.any { it.active } || progress.any { !it.done } && session != 0L) {
-                // [r13] 原来这里是 5 组「●/◐/○ + 8sp 小字」，横向 SpaceEvenly 摊满一行 ——
-                // 8sp 的汉字几乎读不出来，而且 5 列文字宽度不一，整行是"抖"的。
-                // 改成 Apple 常用的做法：一行状态文字（当前阶段 + 进度计数）+ 一条 2dp 细进度条，
-                // 信息量不减（还多了当前在做哪一步），占的高度反而更小，也不再左右跳。
-                val doneN = progress.count { it.done }
-                val activeLabel = progress.firstOrNull { it.active }?.label
-                    ?: progress.firstOrNull { !it.done }?.label ?: ""
-                val frac by animateFloatAsState(
-                    if (progress.isEmpty()) 0f else doneN.toFloat() / progress.size,
-                    fluidSpec(reduceMotion), label = "washFrac")
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("冲洗中 · $activeLabel", color = Ios.orangeLight, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                        Spacer(Modifier.weight(1f))
-                        Text("$doneN/${progress.size}", color = Ios.label2, fontSize = 11.sp)
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Box(Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(1.dp)).background(Ios.label4)) {
-                        Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(Orange))
-                    }
-                }
-            }
-            status?.let { Text(it, color = Ios.label2, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
-            Text("${labelOf(filmVariant)} · ${if (scanFilm) "直扫底片" else labelOf(printVariant)}", color = Ios.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
-            // 下半部分大框 = 内容区（胶片/相纸 + 格式/配光），统一圆角普通表面卡片
-            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp).clip(RoundedCornerShape(18.dp)).background(Ios.panel)) {
-                // iOS 分段控制（图二参考）：选中=白底黑字圆角胶囊，未选中=深色圆角灰字
-                SegmentedControl(
-                    selected = tab,
-                    options = listOf("胶片与相纸" to 0, "格式" to 1),
-                    onSelect = { tab = it },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)
+            val collapsed = sheetFrac.value < 0.32f
+            val sheetH = maxH * sheetFrac.value
+            // 「冲洗中」只在这两件事真的在进行时出现：某一步被标记为 active，或导入/重冲正在跑。
+            // 旧的判定是 `progress.any { !it.done } && session != 0` —— 冷启动时那五步本来就
+            // 一步都没跑过，于是 App 一打开就永远显示"冲洗中 · 解码"，进度条停在 0%。
+            val busy = progress.any { it.active } || importBusy
+            val doneN = progress.count { it.done }
+            val washFrac by animateFloatAsState(
+                if (progress.isEmpty()) 0f else doneN.toFloat() / progress.size,
+                fluidSpec(reduceMotion), label = "washFrac")
+
+            Column(Modifier.fillMaxSize()) {
+                TopBar(
+                    onPickPhoto = onPickPhoto,
+                    onGallery = { showGallery = true },
+                    onDiagnose = { showLog = true },
                 )
-                // 内容区固定高度 + 瞬时切换：消除 Crossfade 新旧内容并存导致的"高度抖动/预览框被压"
-                Box(Modifier.fillMaxWidth().height(320.dp)) {
+                // ---------- 画面舞台：一张照片，别的什么都没有 ----------
+                Box(
+                    Modifier.weight(1f).fillMaxWidth()
+                        .onSizeChanged { prevW = it.width; prevH = it.height }
+                        // 底纹：暖炭黑向中心微亮的径向渐变，像灯箱上的散光，让照片"浮"起来
+                        .background(Brush.radialGradient(
+                            listOf(Color(0xFF1A1611), Dv.root),
+                            radius = 1400f,
+                        ))
+                        // 手势 1:1 直接操纵：缩放围绕图片中心（保持居中），平移被限制在照片边界内（不露黑底）
+                        .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
+                            val ns = (scaleAnim.value * zoom).coerceIn(1f, 4f)
+                            animScope.launch {
+                                scaleAnim.snapTo(ns)
+                                // 只有纯拖动(zoom≈1)才更新平移，缩放时保持图片居中、不跑位
+                                if (zoom <= 1.0001f) {
+                                    val mul = if (ns > 1f) ns else 1f
+                                    val ib = preview; val iw = ib?.width ?: 0; val ih = ib?.height ?: 0
+                                    val dw = if (iw > 0 && ih > 0 && prevW > 0) minOf(prevW.toFloat(), prevH.toFloat() * iw / ih) else prevW.toFloat()
+                                    val dh = if (iw > 0 && ih > 0 && prevH > 0) minOf(prevH.toFloat(), prevW.toFloat() * ih / iw) else prevH.toFloat()
+                                    val pw = dw * ns; val ph = dh * ns
+                                    val mx = maxOf(0f, (pw - prevW) / 2f)
+                                    val my = maxOf(0f, (ph - prevH) / 2f)
+                                    panAnim.snapTo(Offset((panAnim.value.x + pan.x * mul).coerceIn(-mx, mx), (panAnim.value.y + pan.y * mul).coerceIn(-my, my)))
+                                }
+                            }
+                        } }
+                        // 长按看原图 + 双击弹簧缩放（可中断：手指再次落下即打断，从当前值继续）
+                        .pointerInput(Unit) { detectTapGestures(
+                            onPress = { showOriginal = true; tryAwaitRelease(); showOriginal = false },
+                            onDoubleTap = {
+                                if (scaleAnim.value > 1.6f) {
+                                    animScope.launch {
+                                        scaleAnim.animateTo(1f, fluidSpec<Float>(reduceMotion))
+                                        panAnim.animateTo(Offset.Zero, fluidSpec<Offset>(reduceMotion))
+                                    }
+                                } else {
+                                    animScope.launch { scaleAnim.animateTo(2f, fluidSpec<Float>(reduceMotion)) }
+                                }
+                            }
+                        ) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = when {
+                        showOriginal -> photoBmp
+                        previewHdr && hdrPreviewBmp != null -> hdrPreviewBmp
+                        else -> preview
+                    }
+                    when {
+                        bmp != null -> Image(bmp.asImageBitmap(), "预览",
+                            Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 6.dp)
+                                .graphicsLayer(scaleX = scaleAnim.value, scaleY = scaleAnim.value,
+                                    translationX = panAnim.value.x, translationY = panAnim.value.y),
+                            contentScale = ContentScale.Fit)
+                        engineError != null -> Text(engineError ?: "", color = Dv.red, fontSize = 11.sp,
+                            modifier = Modifier.padding(16.dp))
+                        else -> CircularProgressIndicator(color = Dv.accent, strokeWidth = 2.dp)
+                    }
+                    // 长按看原图：玻璃小标签（90ms 淡入 / 140ms 淡出，出得比进得快是 iOS 惯例）
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showOriginal && photoBmp != null,
+                        modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
+                        enter = fadeIn(tween(90)), exit = fadeOut(tween(140)),
+                    ) {
+                        Box(Modifier.clip(RoundedCornerShape(14.dp)).background(Dv.glassBar)
+                            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 11.dp, vertical = 5.dp)) {
+                            Text("原图 · 松手返回成片", color = Dv.label1, fontSize = 10.5f.sp)
+                        }
+                    }
+                    // HDR 预览开关（默认关）
+                    Box(Modifier.align(Alignment.TopEnd).padding(12.dp).clip(RoundedCornerShape(14.dp))
+                        .background(if (previewHdr) Dv.accentSoft else Dv.glassBar)
+                        .border(1.dp, if (previewHdr) Dv.accent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.08f),
+                            RoundedCornerShape(14.dp))
+                        .iosTap(pressScale = 0.94f, pressDim = 0.8f, haptic = true) { previewHdr = !previewHdr }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(5.dp).clip(CircleShape)
+                                .background(if (previewHdr) Dv.accent else Dv.label3))
+                            Spacer(Modifier.width(6.dp))
+                            Text("HDR", color = if (previewHdr) Dv.accent else Dv.label2,
+                                fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.2.sp)
+                        }
+                    }
+                    // 状态提示：悬在画面底部（不再占一行布局高度，界面不会因为一句话上下跳）
+                    status?.let { s ->
+                        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) {
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = true, enter = fadeIn(tween(140)), exit = fadeOut(tween(140))) {
+                                StatusPill(s, warn = s.contains("失败") || s.contains("卡死") || s.contains("未完成"))
+                            }
+                        }
+                    }
+                }
+                // 预留给控制台的高度（控制台绝对定位浮在上面，画面不会被它挡住）
+                Spacer(Modifier.height(sheetH))
+            }
+
+            // ---------- 暗房控制台 ----------
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(sheetH)
+                    .clip(RoundedCornerShape(topStart = Dv.rSheet, topEnd = Dv.rSheet))
+                    .background(Dv.panel)
+                    .clipToBounds()
+                    .drawBehind {
+                        // 顶边一道 1px 暖白高光：玻璃/金属面板被光打到的边缘
+                        drawLine(Color.White.copy(alpha = 0.10f), Offset(0f, 0.5f),
+                            Offset(size.width, 0.5f), strokeWidth = 1f)
+                    }
+            ) {
+                // 冲洗进度：一条 2dp 细线压在面板最上沿（不占布局、不抢注意力）
+                if (busy) {
+                    Box(Modifier.fillMaxWidth().height(2.dp).background(Dv.accentDim)) {
+                        Box(Modifier.fillMaxWidth(washFrac.coerceIn(0f, 1f)).fillMaxHeight()
+                            .background(Dv.accent))
+                    }
+                }
+                // 拖拽把手（28dp 热区，点一下在半开/收起之间切换）
+                Box(
+                    Modifier.fillMaxWidth().height(32.dp)
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragStart = { sheetHint = false },
+                                onDragEnd = { snapSheet() },
+                                onDragCancel = { snapSheet() },
+                            ) { change, dy -> change.consume(); dragSheet(dy) }
+                        }
+                        .iosTap(pressDim = 0.7f) { toggleSheet() },
+                    contentAlignment = Alignment.Center,
+                ) { SheetGrabber(active = sheetHint || busy) }
+
+                // 片名 / 工具 / 导出
+                Row(
+                    Modifier.fillMaxWidth().height(46.dp).padding(start = 16.dp, end = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        Modifier.weight(1f)
+                            // 片名区也可以拖（它不是按钮，不会和点击冲突）
+                            .pointerInput(Unit) {
+                                detectVerticalDragGestures(
+                                    onDragStart = { sheetHint = false },
+                                    onDragEnd = { snapSheet() },
+                                    onDragCancel = { snapSheet() },
+                                ) { change, dy -> change.consume(); dragSheet(dy) }
+                            }
+                    ) {
+                        Text(
+                            labelOf(filmVariant),
+                            color = Dv.label1, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.4.sp, maxLines = 1,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (busy) "冲洗中 · ${progress.firstOrNull { it.active }?.label ?: "准备"}"
+                                else if (scanFilm) "直扫底片 · 未经相纸" else labelOf(printVariant),
+                                color = if (busy) Dv.orangeLight else Dv.label3,
+                                fontSize = 9.5f.sp, maxLines = 1,
+                            )
+                            Text("  ·  ", color = Dv.label4, fontSize = 9.5f.sp)
+                            Text("%+.2f EV".format(exposureEv), color = Dv.label3,
+                                fontSize = 9.5f.sp, fontFamily = Dv.mono)
+                        }
+                    }
+                    DvIconButton(Glyph.Undo, "重置参数", box = 40.dp, glyphSize = 19.dp,
+                        tint = Dv.label2, onClick = {
+                        exposureEv = 0f; halationAmount = 1f; grainAmount = 1f
+                        antihalationRemoved = false; formatIdx = 2
+                        renderTick++
+                        animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
+                    })
+                    DvIconButton(Glyph.More, "更多", box = 40.dp, glyphSize = 20.dp,
+                        tint = Dv.label2, onClick = { showMore = true })
+                    Spacer(Modifier.width(6.dp))
+                    DvPrimaryButton("导出", enabled = session != 0L) { if (session != 0L) showExport = true }
+                }
+
+                // 收起状态只留片名/工具/导出：内容不参与布局，也不会在窄高度里溢出
+                if (!collapsed) {
+                // 一级切换：胶片 / 调校
+                UnderlineTabs(
+                    labels = listOf("胶片", "调校"), index = tab,
+                    onSelect = { tab = it }, reduceMotion = reduceMotion,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                )
+
+                // 内容区（clipToBounds：面板被拖到很矮时宁可裁掉，也不让它盖住上面的片名）
+                Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                     when (tab) {
                         0 -> FilmPaperTab(
                             thumbCache = thumbCache, fallbackBmp = photoBmp,
@@ -1365,48 +1464,42 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         )
                     }
                 }
-            }
-            var showMore by remember { mutableStateOf(false) }
-            // 底部工具栏 = 控制层，圆角毛玻璃卡片（与顶栏/按钮统一圆角语言）
-            //
-            // [r13] 三个工具从文字字形换成矢量图标 + 44dp 触控区；「导出」按钮加按下微缩。
-            // 原来「↺」离左边缘只有 16dp、图标本身可点面积 20dp 见方，是全界面最难点中的地方。
-            Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp)) {
-                Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(start = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                ToolButton(Glyph.Undo, label = "重置参数") {
-                    exposureEv = 0f; halationAmount = 1f; grainAmount = 1f; antihalationRemoved = false; formatIdx = 2
-                    renderTick++
-                    // 缩放/平移归位（流体）
-                    animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
-                }
-                ToolButton(Glyph.More, label = "更多") { showMore = true }
-                ToolButton(Glyph.Copy, label = "复制成片") {
-                    val bmp = preview
-                    if (bmp != null) {
-                        val r = Exporter.encodeAndSave(ctx, bmp, ExportFormat.PNG, "sRGB", 100, true, "copy", "Deyva 复制")
-                        status = if (r.first) "已复制一份到相册" else "复制失败"
-                    } else status = "暂无成片可复制"
-                }
-                Spacer(Modifier.weight(1f))
-                Box(Modifier.clip(RoundedCornerShape(14.dp)).background(if (session != 0L) Orange else Orange.copy(alpha = 0.35f))
-                    .iosTap(pressScale = 0.96f, pressDim = 0.88f) { if (session != 0L) showExport = true }
-                    .padding(horizontal = 28.dp, vertical = 12.dp)) {
-                    Text("导出", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                }
                 }
             }
+
+            // ---------- 「更多」动作表（底部上滑，iOS 动作表形态） ----------
             if (showMore) {
-                AlertDialog(onDismissRequest = { showMore = false }, containerColor = Ios.panelRaised,
-                    title = { Text("更多", color = Color.White, fontSize = 15.sp) },
-                    text = {
-                        Column {
-                            // 分享当前成片（把预览编码为 JPEG 走系统分享）
-                            // [r13] 四个菜单项改成 46dp 整行、左对齐、发丝分隔线（iOS 动作表的样子）。
-                            // 原来是一串 13sp 的裸文字，行高只有 ~32dp、左侧缩进也不一致。
-                            MenuRow("分享当前成片") {
-                                showMore = false
-                                val p = preview
-                                if (p == null) { status = "还没有可分享的成片，请先冲洗照片"; return@MenuRow }
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))
+                    .iosTap(pressDim = 1f) { showMore = false }) {
+                    Column(
+                        Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                            .clip(RoundedCornerShape(topStart = Dv.rSheet, topEnd = Dv.rSheet))
+                            .background(Dv.panel).padding(bottom = 10.dp)
+                    ) {
+                        Box(Modifier.fillMaxWidth().height(26.dp), contentAlignment = Alignment.Center) {
+                            SheetGrabber(active = false)
+                        }
+                        Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 14.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("更多", color = Dv.label1, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.sp)
+                            Spacer(Modifier.weight(1f))
+                            DvIconButton(Glyph.Close, "关闭", { showMore = false }, tint = Dv.label3, box = 36.dp,
+                                glyphSize = 16.dp, bg = Dv.panelRaised)
+                        }
+                        Hairline(alpha = 0.07f)
+                        ActionRow("复制成片到相册") {
+                            showMore = false
+                            val bmp = preview
+                            if (bmp != null) {
+                                val r = Exporter.encodeAndSave(ctx, bmp, ExportFormat.PNG, "sRGB", 100, true, "copy", "Deyva 复制")
+                                status = if (r.first) "已复制一份到相册" else "复制失败"
+                            } else status = "暂无成片可复制"
+                        }
+                        ActionRow("分享当前成片") {
+                            showMore = false
+                            val p = preview
+                            if (p == null) { status = "还没有可分享的成片，请先冲洗照片" } else {
                                 Thread {
                                     runCatching {
                                         val f = File(ctx.cacheDir, "share_${System.currentTimeMillis()}.jpg")
@@ -1423,27 +1516,23 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 }.start()
                                 status = "正在准备分享成片…"
                             }
-                            MenuDivider()
-                            // [r11] 配方落盘：起名 → 存 filesDir/recipes.json（原来只写内存字符串）
-                            MenuRow("保存配方…") {
-                                showMore = false
-                                showSaveRecipe = true
-                            }
-                            MenuDivider()
-                            // [r11] 我的配方：应用 / 改名 / 删除；进入前重读一次，避免多入口时列表陈旧
-                            MenuRow("我的配方（${recipes.size}）") {
-                                showMore = false
-                                recipes = RecipeStore.load(ctx)
-                                showRecipeList = true
-                            }
-                            MenuDivider()
-                            MenuRow("关于 Deyva") {
-                                showMore = false
-                                status = "Deyva v0.8.93 · 移植自开源 spektrafilm 光谱物理引擎 · GPL-3.0"
-                            }
                         }
-                    },
-                    confirmButton = { TextButton({ showMore = false }) { Text("关闭", color = Orange) } })
+                        ActionRow("保存配方…") {
+                            showMore = false
+                            showSaveRecipe = true
+                        }
+                        ActionRow("我的配方（${recipes.size}）") {
+                            showMore = false
+                            recipes = RecipeStore.load(ctx)
+                            showRecipeList = true
+                        }
+                        ActionRow("关于 Deyva") {
+                            showMore = false
+                            status = "Deyva v0.8.93-r14 · 移植自开源 spektrafilm 光谱物理引擎 · GPL-3.0"
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
             }
         }
     }
@@ -1491,18 +1580,18 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     }
 
     if (showExport) {
-        AlertDialog(onDismissRequest = { if (!exporting) showExport = false }, containerColor = Ios.panelRaised,
+        AlertDialog(onDismissRequest = { if (!exporting) showExport = false }, containerColor = Dv.panelRaised,
             title = { Text(if (exporting) "正在导出" else "导出", color = Color.White, fontSize = 16.sp) },
             text = {
                 if (exporting) {
                     // 导出过程 = 控制层，玻璃卡片；Apple 式：一条整体线性进度条平滑推进 + 当前阶段文字 + 步骤静态状态（不再各自转圈错位）
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(vertical = 16.dp)) {
-                        Text(exportInfo, color = Ios.label2, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Dv.glassBar).padding(vertical = 16.dp)) {
+                        Text(exportInfo, color = Dv.label2, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
                         Spacer(Modifier.height(16.dp))
                         // 整体进度：圆角线性条，进度=已完成步数/总步数，平滑滑动（确定性进度，替代多个 spinner）
                         val doneN = progress.count { it.done }
                         val frac by animateFloatAsState(if (progress.isEmpty()) 0f else doneN.toFloat() / progress.size, fluidSpec(reduceMotion))
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Ios.panelRaised)) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Dv.panelRaised)) {
                             Box(Modifier.fillMaxWidth(frac.coerceIn(0f, 1f)).fillMaxHeight().background(Orange))
                         }
                         Spacer(Modifier.height(10.dp))
@@ -1510,7 +1599,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         val cur = progress.firstOrNull { it.active }?.label
                         val allDone = doneN == progress.size
                         Text(if (allDone) "已完成" else "正在${cur ?: "冲洗"}…",
-                            color = if (allDone) Ios.blue else Ios.orangeLight, fontSize = 12.sp,
+                            color = if (allDone) Dv.blue else Dv.orangeLight, fontSize = 12.sp,
                             modifier = Modifier.padding(horizontal = 16.dp))
                         Spacer(Modifier.height(12.dp))
                         // 步骤静态状态链：✓ 完成 / ● 当前 / ○ 未到（无转圈，一眼看清到哪一步）
@@ -1518,18 +1607,18 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             progress.forEach { s ->
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(if (s.done) "✓" else if (s.active) "●" else "○",
-                                        color = if (s.done) Orange else if (s.active) Ios.orangeLight else Ios.label4,
+                                        color = if (s.done) Orange else if (s.active) Dv.orangeLight else Dv.label4,
                                         fontSize = 13.sp, fontWeight = if (s.done || s.active) androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal)
                                     Spacer(Modifier.height(5.dp))
-                                    Text(s.label, color = if (s.done) Ios.label2 else if (s.active) Ios.orangeLight else Ios.label4, fontSize = 9.sp)
+                                    Text(s.label, color = if (s.done) Dv.label2 else if (s.active) Dv.orangeLight else Dv.label4, fontSize = 9.sp)
                                 }
                             }
                         }
                         Spacer(Modifier.height(14.dp))
                         val ok = exportOk
                         when (ok) {
-                            true -> Text("已加入${if (exportInfo.contains("照片")) "“照片”" else "文件"}。", color = Ios.label2, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
-                            false -> Text("导出失败，请点“诊断”导出日志。", color = Ios.red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                            true -> Text("已加入${if (exportInfo.contains("照片")) "“照片”" else "文件"}。", color = Dv.label2, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                            false -> Text("导出失败，请点“诊断”导出日志。", color = Dv.red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
                             else -> {}
                         }
                     }
@@ -1656,7 +1745,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 }
             },
             confirmButton = { if (exporting) TextButton({ showExport = false; exporting = false }) { Text("完成", color = Orange) } },
-            dismissButton = { if (!exporting) TextButton({ showExport = false }) { Text("取消", color = Ios.label2) } })
+            dismissButton = { if (!exporting) TextButton({ showExport = false }) { Text("取消", color = Dv.label2) } })
     }
 
     if (showLog) {
@@ -1668,14 +1757,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 append("==== 运行日志 ====\n").append(Diagnostics.dump())
             }
         }
-        AlertDialog(onDismissRequest = { showLog = false }, containerColor = Ios.panelRaised,
+        AlertDialog(onDismissRequest = { showLog = false }, containerColor = Dv.panelRaised,
             title = { Text("诊断日志", color = Color.White, fontSize = 16.sp) },
-            text = { Text(text, color = Ios.blue, fontSize = 8.sp, modifier = Modifier.verticalScroll(rememberScrollState()).heightIn(max = 420.dp)) },
+            text = { Text(text, color = Dv.blue, fontSize = 8.sp, modifier = Modifier.verticalScroll(rememberScrollState()).heightIn(max = 420.dp)) },
             confirmButton = { TextButton({
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("spektra_log", text)); showLog = false; status = "诊断日志已复制，请粘贴发给开发者"
             }) { Text("复制全文", color = Orange) } },
-            dismissButton = { TextButton({ showLog = false }) { Text("关闭", color = Ios.label2) } })
+            dismissButton = { TextButton({ showLog = false }) { Text("关闭", color = Dv.label2) } })
     }
     if (showGallery) GalleryPage(onClose = { showGallery = false })
 
@@ -1685,651 +1774,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
 fun labelOf(variantId: String): String =
     (FILM_GROUPS + PRINT_GROUPS).firstOrNull { g -> g.variants.any { it.id == variantId } }?.variants?.firstOrNull { it.id == variantId }?.label ?: variantId
 
-@Composable
-fun TopNav(tab: Int, onPickPhoto: () -> Unit, onDevelop: () -> Unit, onEdit: () -> Unit, onDiagnose: () -> Unit, onGallery: () -> Unit) {
-    // 顶部导航 = 控制层，圆角毛玻璃卡片（与内部圆角按钮统一圆角语言，符合 iOS 悬浮玻璃栏）
-    //
-    // [r13] 三处手感问题一次修掉：
-    //  1. 触控区：原来是 13~16sp 的裸 Text 直接 clickable，实际可点高度只有 ~20dp，
-    //     Apple 最小 44dp —— 拇指点"编辑"经常点到预览图上。现在每个入口包一层 44dp 高的
-    //     Box（宽度按文字自然宽度 + 水平内边距），视觉位置不变、可点面积翻倍。
-    //  2. 按下反馈：改成 iOS 导航栏那种"整块变暗"，没有 Material 涟漪。
-    //  3. 主/次分层：照片·冲洗·编辑是主操作（16sp），相册·诊断是次操作（13sp），
-    //     组间距由 12dp 收到 6dp + 组间 16dp，右手拇指不用横跨整条栏。
-    Column(Modifier.fillMaxWidth().padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 4.dp)) {
-        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            NavText("照片", Color.White, 16.sp, FontWeight.Normal) { onPickPhoto() }
-            Spacer(Modifier.width(2.dp))
-            NavText("冲洗", if (tab == 0) Orange else Color.White, 16.sp,
-                if (tab == 0) FontWeight.Bold else FontWeight.Normal) { onDevelop() }
-            NavText("编辑", if (tab == 1) Orange else Color.White, 16.sp,
-                if (tab == 1) FontWeight.Bold else FontWeight.Normal) { onEdit() }
-            Spacer(Modifier.weight(1f))
-            NavText("相册", Orange, 13.sp, FontWeight.Medium) { onGallery() }
-            NavText("诊断", Ios.label2, 13.sp, FontWeight.Normal) { onDiagnose() }
-        }
-    }
-}
-
-// 顶栏里的一个文字入口：44dp 高触控区 + 按下变暗（不缩，和 iOS 导航栏文字按钮一致）
-@Composable
-private fun NavText(
-    label: String, color: Color, size: androidx.compose.ui.unit.TextUnit, weight: FontWeight,
-    onClick: () -> Unit,
-) {
-    Box(
-        Modifier.height(44.dp).clip(RoundedCornerShape(10.dp))
-            .iosTap(pressDim = 0.45f) { onClick() }
-            .padding(horizontal = 8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, color = color, fontSize = size, fontWeight = weight)
-    }
-}
-
-// 底栏里的一个图标按钮：44×44 触控区 + 按下微缩 + 无障碍标签
-// （图标是 Canvas 画的，读屏软件拿不到名字，所以必须显式给 contentDescription）
-@Composable
-private fun ToolButton(glyph: Glyph, label: String, onClick: () -> Unit) {
-    Box(
-        Modifier.size(44.dp).clip(CircleShape)
-            .iosTap(pressScale = 0.92f, pressDim = 0.55f) { onClick() }
-            .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) {
-        GlyphIcon(glyph, Color.White, 22.dp)
-    }
-}
-
-// 「更多」菜单里的一行（r13）：46dp 整行、左对齐、按下整行变暗 —— iOS 动作表的标准形态
-@Composable
-private fun MenuRow(label: String, onClick: () -> Unit) {
-    Box(
-        Modifier.fillMaxWidth().height(46.dp)
-            .iosTap(pressDim = 0.5f) { onClick() }
-            .padding(horizontal = 4.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(label, color = Ios.label1, fontSize = 15.sp)
-    }
-}
-
-// 菜单行之间的发丝线（8% 白，和 iOS 分隔线强度接近；两端留 4dp 缩进）
-@Composable
-private fun MenuDivider() {
-    Box(Modifier.fillMaxWidth().padding(horizontal = 4.dp).height(1.dp).background(Color.White.copy(alpha = 0.08f)))
-}
-
-@Composable
-fun FilmPaperTab(
-    thumbCache: Map<String, Bitmap>, fallbackBmp: Bitmap?,
-    section: Int, onSection: (Int) -> Unit,
-    filmVariant: String, onFilmVariant: (String) -> Unit,
-    printVariant: String, onPrintVariant: (String) -> Unit,
-    scanFilm: Boolean, onScanFilm: (Boolean) -> Unit,
-    exposureEv: Float, onEvChange: (Float) -> Unit, onEvCommit: () -> Unit,
-    reduceMotion: Boolean,
-) {
-    // section = 0 胶片, 1 相纸；series 为当前选中的品牌系列（“全部”显示该 tab 下所有型号）
-    var series by remember { mutableStateOf("全部") }
-    val groups = if (section == 0) FILM_GROUPS else PRINT_GROUPS
-    val activeVariant = if (section == 0) filmVariant else printVariant
-    val variants = if (series == "全部") groups.flatMap { it.variants }
-                    else groups.firstOrNull { it.name == series }?.variants ?: emptyList()
-    Column(Modifier.fillMaxWidth().fillMaxHeight().background(Ios.panel).padding(vertical = 3.dp)) {
-        // 胶片·全部 / 相纸·全部 分段控制（对齐 iOS 截图：选中白底黑字胶囊、未选中深色灰字）
-        SegmentedControl(
-            selected = section,
-            options = listOf("胶片·全部" to 0, "相纸·全部" to 1),
-            onSelect = { onSection(it); series = "全部" },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-            reduceMotion = reduceMotion,
-        )
-        // 品牌系列 chips（第三层分组）——胶囊式，字号加大、点按区加大，避免误触
-        // [r13] 加按下反馈 + 轻触觉：此前点 chip 毫无反馈，只有画面变化，很容易重复点。
-        LazyRow(Modifier.padding(top = 6.dp), contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
-                Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { series = "全部" }
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (series == "全部") Orange else Ios.panel)
-                    .padding(horizontal = 16.dp, vertical = 9.dp)) {
-                    Text("全部", color = if (series == "全部") Color.White else Ios.label2, fontSize = 13.sp,
-                         fontWeight = if (series == "全部") androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
-                }
-            }
-            items(groups, key = { it.name }) { g ->
-                Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { series = g.name }
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (series == g.name) Orange else Ios.panel)
-                    .padding(horizontal = 16.dp, vertical = 9.dp)) {
-                    Text(g.name, color = if (series == g.name) Color.White else Ios.label2, fontSize = 13.sp,
-                         fontWeight = if (series == g.name) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
-                }
-            }
-        }
-        // 型号网格缩略图（厚片 + 型号名）—— weight 占满剩余空间，给预览框更多位置；滑杆固定在底部
-        if (variants.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("该系列暂无型号", color = Ios.label2, fontSize = 12.sp)
-            }
-        } else {
-            Box(Modifier.weight(1f)) {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
-                    contentPadding = PaddingValues(bottom = 2.dp)
-                ) {
-                items(variants, key = { it.id }) { v ->
-                    val sel = v.id == activeVariant
-                    // 关键：按 section 路由——胶片区点胶片(→film_stock)，相纸区点相纸(→print_stock)
-                    val onClick = { if (section == 0) onFilmVariant(v.id) else onPrintVariant(v.id) }
-                    // 选中态用弹簧动画：背景色、描边宽度、轻微放大（流体、可中断；reduceMotion 时降级）
-                    val bg by animateColorAsState(if (sel) Ios.panelRaised else Ios.panel, fluidSpec(reduceMotion))
-                    val borderW by animateDpAsState(if (sel) 1.5.dp else 0.dp, fluidSpec(reduceMotion))
-                    val borderC by animateColorAsState(if (sel) Orange else Color.Transparent, fluidSpec(reduceMotion))
-                    // 选中"弹起"是位移动画，用带一点过冲的 livelySpec；描边/底色用临界阻尼，不能抖
-                    val cardScale by animateFloatAsState(if (sel) 1.06f else 1f, livelySpec(reduceMotion))
-                    Column(
-                        Modifier.padding(3.dp)
-                            // [r13] 按压层放在最外层：这样整张卡（含底色/描边）一起被按下去，而不是只有缩略图缩
-                            .iosTap(pressScale = 0.95f, pressDim = 0.9f, haptic = true, onClick = onClick)
-                            .clip(RoundedCornerShape(12.dp)).graphicsLayer { scaleX = cardScale; scaleY = cardScale }
-                            .background(bg)
-                            .border(borderW, borderC, RoundedCornerShape(12.dp))
-                            .padding(5.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        // key 与渲染一致：胶片区=「胶片@当前相纸」，相纸区=「当前胶片@相纸」，保证缩略图反映当前组合
-                        Thumb(thumbCache, fallbackBmp, if (section == 0) "${v.id}@$printVariant" else "$filmVariant@${v.id}", 52)
-                        Spacer(Modifier.height(3.dp))
-                        // [r13] 9sp → 10sp：9sp 的汉字在 4 列网格里几乎只能靠猜，10.5sp 是下限
-                        Text(v.label, color = if (sel) Orange else Color.White, fontSize = 10.sp, lineHeight = 12.sp,
-                             maxLines = 1, textAlign = TextAlign.Center)
-                    }
-                }
-            }
-            // 底部渐变淡出遮罩：被裁剪的残行柔和隐去，不再硬切
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(44.dp)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Ios.panel))))
-        }
-        }
-        // [r11 第 4 批] 直扫底片（上游「No Print Profile」）：跳过印相纸，直接看冲好的
-        // 底片（负片带橙色片基 mask，反转片是正像）。只在相纸页给入口 —— 它替代的正是
-        // 相纸这一格；点任一相纸即自动关闭（上游 selectPrintStock 里也是 p.scanFilm=false），
-        // 所以它不构成独立于「胶片 × 相纸」之外的第五层状态。
-        if (section == 1) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("直扫底片 No Print", color = Color.White, fontSize = 12.sp)
-                    Text(if (scanFilm) "正在看底片本身 · 点任一相纸即关闭" else "跳过相纸，直接看冲好的底片",
-                        color = if (scanFilm) Orange else Ios.label2, fontSize = 10.sp)
-                }
-                Switch(checked = scanFilm, onCheckedChange = onScanFilm)
-            }
-        }
-        // 胶片曝光滑杆 —— 固定贴在底部，缩略图网格用尽上方空间（苹果式刻度条：当前刻度上浮 + 跨刻度震动）
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 0.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("胶片曝光", color = Color.White, fontSize = 12.sp)
-            Spacer(Modifier.weight(1f)); Text("%.1f EV".format(exposureEv), color = Color.White, fontSize = 12.sp)
-        }
-        TickerSlider(value = exposureEv, onValueChange = onEvChange, onValueChangeFinished = onEvCommit,
-            valueRange = -3f..3f, snapStep = 0.25f, majorStep = 1f, reduceMotion = reduceMotion,
-            default = 0f,
-            modifier = Modifier.padding(horizontal = 14.dp))
-    }
-}
-
-@Composable
-fun Thumb(cache: Map<String, Bitmap>, fallback: Bitmap?, id: String, edge: Int) {
-    val bmp = cache[id]
-    // 方形框 + centerCrop：取照片中间局部放大填满，避免整张图缩进小框后颜色糊成一团；
-    // 这样每种胶片/相纸在缩略图上的色调差异（中间主体区域）更明显，便于初学者分辨。
-    val m = Modifier.width(edge.dp).height(edge.dp).clip(RoundedCornerShape(14.dp))
-    if (bmp != null) Image(bmp.asImageBitmap(), id, m, contentScale = ContentScale.Crop)
-    else if (fallback != null) Image(fallback.asImageBitmap(), id, m, contentScale = ContentScale.Crop)
-    else Box(m.background(Ios.label4))
-}
-
-@Composable
-fun FormatTab(
-    formatIdx: Int, onFormat: (Int) -> Unit,
-    antihalationRemoved: Boolean, onAntihalation: (Boolean) -> Unit,
-    halation: Float, onHalationChange: (Float) -> Unit, onHalationCommit: () -> Unit,
-    grain: Float, onGrainChange: (Float) -> Unit, onGrainCommit: () -> Unit,
-    overscanActive: Boolean, onOverscanActive: (Boolean) -> Unit,
-    overscanFormat: String, onOverscanFormat: (String) -> Unit,
-    overscanFog: Float, onOverscanFog: (Float) -> Unit, onOverscanFogCommit: () -> Unit,
-    overscanLeaks: Float, onOverscanLeaks: (Float) -> Unit, onOverscanLeaksCommit: () -> Unit,
-    overscanGate: String, onOverscanGate: (String) -> Unit,
-    overscanHoles: String, onOverscanHoles: (String) -> Unit,
-    overscanCarrier: String, onOverscanCarrier: (String) -> Unit,
-    overscanEdgeText: Boolean, onOverscanEdgeText: (Boolean) -> Unit,
-    dateBack: DateBackCfg, onDateBack: (DateBackCfg) -> Unit, onDateBackCommit: () -> Unit,
-    // [r11 第 3 批] 片边/日期补充：光圈、帧号、日期内缩
-    edgeExtra: EdgeExtraCfg, onEdgeExtra: (EdgeExtraCfg) -> Unit, onEdgeExtraCommit: () -> Unit,
-    // [r11 第 2 批] 几何：裁剪 / 拉直 / 转向 / 翻转（片边开启时整体锁住）
-    cropRatioIdx: Int, onCropRatio: (Int) -> Unit,
-    rotationDeg: Float, onRotation: (Float) -> Unit, onRotationCommit: () -> Unit,
-    quarterTurns: Int, onQuarterTurns: (Int) -> Unit,
-    flipH: Boolean, onFlipH: (Boolean) -> Unit,
-    flipV: Boolean, onFlipV: (Boolean) -> Unit,
-    // [r11 第 1 批] 暗房放大机 + 相机侧 + 胶片细节强度
-    darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
-    camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
-    onReseed: () -> Unit,
-    reduceMotion: Boolean,
-) {
-    Column(Modifier.fillMaxWidth().fillMaxHeight().verticalScroll(rememberScrollState()).background(Ios.panel).padding(vertical = 8.dp)) {
-        Row(Modifier.padding(horizontal = 12.dp)) {
-            FORMATS.forEachIndexed { i, f ->
-                val active = i == formatIdx
-                Column(Modifier.padding(end = 8.dp)
-                    .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onFormat(i) }
-                    .border(if (active) 2.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(f, color = if (active) Orange else Color.White, fontSize = 11.sp, textAlign = TextAlign.Center)
-                }
-            }
-        }
-
-        // ---- 画幅：裁剪 / 拉直 / 转向 / 翻转（r11 第 2 批）----
-        // 片边开启时整段锁住：画框由片门比例决定，插入裁剪/旋转会让"先裁到片门"
-        // 的前提失效（r1 画面破损的同一雷区）。上游 CropSection 也是这么锁的。
-        HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Ios.label4)
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("画幅", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.weight(1f))
-            if (overscanActive) Text("片边锁定中", color = Ios.label3, fontSize = 11.sp)
-        }
-        if (overscanActive) {
-            Text("片边开启时画面按片门比例装框；关掉片边才能裁剪与拉直",
-                color = Ios.label3, fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-        } else {
-            // 裁剪比例
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-                CROP_RATIOS.forEachIndexed { i, (label, _) ->
-                    val active = cropRatioIdx == i
-                    Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
-                        modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
-                            .background(if (active) Ios.panelRaised else Color.Transparent)
-                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
-                            .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onCropRatio(i) }
-                            .padding(horizontal = 12.dp, vertical = 7.dp))
-                }
-            }
-            // 拉直：±15° 够手机拍照用；computeCrop 会随角度自动收缩，四角不会拉伸
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("拉直", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f))
-                Text("%+.1f°".format(rotationDeg), color = Color.White, fontSize = 13.sp)
-            }
-            TickerSlider(
-                value = rotationDeg, onValueChange = onRotation, onValueChangeFinished = onRotationCommit,
-                valueRange = -15f..15f, snapStep = 0.5f, majorStep = 5f, reduceMotion = reduceMotion,
-                default = 0f,
-                modifier = Modifier.padding(horizontal = 12.dp))
-            // 90° 转向
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("转向", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.width(12.dp))
-                listOf(0 to "0°", 1 to "90°", 2 to "180°", 3 to "270°").forEach { (turns, label) ->
-                    val active = quarterTurns == turns
-                    Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
-                        modifier = Modifier.padding(end = 6.dp).clip(RoundedCornerShape(9.dp))
-                            .background(if (active) Ios.panelRaised else Color.Transparent)
-                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(9.dp))
-                            .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onQuarterTurns(turns) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp))
-                }
-            }
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("水平翻转", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f))
-                Switch(checked = flipH, onCheckedChange = onFlipH)
-            }
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("垂直翻转", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f))
-                Switch(checked = flipV, onCheckedChange = onFlipV)
-            }
-        }
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("移除防光晕层", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Switch(checked = antihalationRemoved, onCheckedChange = onAntihalation)
-        }
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("颗粒", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f)); Text("%.2f×".format(grain), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(value = grain, onValueChange = onGrainChange, onValueChangeFinished = onGrainCommit,
-            valueRange = 0f..2f, snapStep = 0.1f, majorStep = 0.5f, reduceMotion = reduceMotion,
-            default = 1f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("光晕", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f)); Text("%.2f×".format(halation), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(value = halation, onValueChange = onHalationChange, onValueChangeFinished = onHalationCommit,
-            valueRange = 0f..4f, snapStep = 0.2f, majorStep = 1f, reduceMotion = reduceMotion,
-            default = 1f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-
-        // ---- 片边（Overscan，引擎真实实现）----
-        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("片边 Overscan", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.weight(1f))
-            Switch(checked = overscanActive, onCheckedChange = onOverscanActive)
-        }
-        if (overscanActive) {
-            // [r11 第 3 批] 从 6 种补到引擎全部 10 种（kFormats）。少了 4 种时，
-            // osBestFormat 自动匹配可能选中 UI 上根本没有的格式，胶囊整排没有高亮项。
-            // 比例都已在 osGateRatio / osFormatAspect 里写好，这里只是把入口放出来。
-            val osFormats = listOf(
-                "135", "135 Half", "135 宽幅",
-                "120 6×4.5", "120 6×6", "120 6×7", "120 6×8", "120 6×9", "120 6×12", "120 6×17",
-            )
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-                osFormats.forEach { f ->
-                    val active = overscanFormat == osFormatKey(f)
-                    Text(f, color = if (active) Orange else Color.White, fontSize = 12.sp,
-                        modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
-                            .background(if (active) Ios.panelRaised else Color.Transparent)
-                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
-                            .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onOverscanFormat(osFormatKey(f)) }
-                            .padding(horizontal = 12.dp, vertical = 7.dp))
-                }
-            }
-            // 片边雾（卷筒边缘的雾化曝光）
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("片边雾 Edge Fog", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f)); Text("%.1f".format(overscanFog), color = Color.White, fontSize = 13.sp)
-            }
-            TickerSlider(value = overscanFog, onValueChange = onOverscanFog, onValueChangeFinished = onOverscanFogCommit,
-                valueRange = 0f..4f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-                default = 1f,
-                modifier = Modifier.padding(horizontal = 12.dp))
-            // 漏光（卷筒漏光）
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("漏光 Light Leak", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f)); Text("%.1f".format(overscanLeaks), color = Color.White, fontSize = 13.sp)
-            }
-            TickerSlider(value = overscanLeaks, onValueChange = onOverscanLeaks, onValueChangeFinished = onOverscanLeaksCommit,
-                valueRange = 0f..4f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-                default = 0f,
-                modifier = Modifier.padding(horizontal = 12.dp))
-            // 片门 / 齿孔 / 载体（开源 gate 族 / holes / carrier 枚举）
-            OverscanSegRow("片门 Gate", listOf("auto", "square", "rounded", "eared", "shouldered", "kicked"),
-                overscanGate, onOverscanGate)
-            OverscanSegRow("齿孔 Holes", listOf("white", "black"), overscanHoles, onOverscanHoles)
-            OverscanSegRow("载体 Carrier", listOf("none", "black", "open"), overscanCarrier, onOverscanCarrier)
-            // 边码文字：胶片厂印在片基上的那行字（KODAK GB 200-7 / FUJI S-400 / EASTMAN 5219…）
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column {
-                    Text("边码文字 Edge Print", color = Color.White, fontSize = 13.sp)
-                    Text("厂商印在片基上的型号与帧号", color = Ios.label2, fontSize = 11.sp)
-                }
-                Spacer(Modifier.weight(1f))
-                Switch(checked = overscanEdgeText, onCheckedChange = onOverscanEdgeText)
-            }
-            // [r11 第 3 批] 光圈：印在边码里（真实胶片边上有镜头光圈记录）。
-            // 用胶囊因为光圈是离散档位；最左「不印」= 0，与引擎语义一致。
-            Text("光圈", color = Ios.label2, fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-                F_STOPS.forEach { f ->
-                    val active = kotlin.math.abs(edgeExtra.fNumber - f) < 0.05f
-                    Text(if (f == 0f) "不印" else "f/${if (f % 1f == 0f) f.toInt().toString() else f.toString()}",
-                        color = if (active) Orange else Color.White, fontSize = 12.sp,
-                        modifier = Modifier.padding(end = 6.dp).clip(RoundedCornerShape(9.dp))
-                            .background(if (active) Ios.panelRaised else Color.Transparent)
-                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(9.dp))
-                            .clickable { onEdgeExtra(edgeExtra.copy(fNumber = f)); onEdgeExtraCommit() }
-                            .padding(horizontal = 10.dp, vertical = 6.dp))
-                }
-            }
-            // 帧号：0 = 继续用随机种子（每次「换卷」自动变），指定后固定印这一格
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("起始帧号", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f))
-                Text(if (edgeExtra.frameNumber <= 0) "随机" else "${edgeExtra.frameNumber}",
-                    color = Color.White, fontSize = 13.sp)
-            }
-            TickerSlider(
-                value = edgeExtra.frameNumber.toFloat(),
-                onValueChange = { onEdgeExtra(edgeExtra.copy(frameNumber = it.toInt())) },
-                onValueChangeFinished = onEdgeExtraCommit,
-                valueRange = 0f..40f, snapStep = 1f, majorStep = 5f, reduceMotion = reduceMotion,
-                default = 0f,
-                modifier = Modifier.padding(horizontal = 12.dp))
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("随机种子 Reseed", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f))
-                Text("换卷", color = Orange, fontSize = 13.sp, modifier = Modifier
-                    .clip(RoundedCornerShape(9.dp)).background(Ios.panelRaised)
-                    .clickable { onReseed() }.padding(horizontal = 14.dp, vertical = 7.dp))
-            }
-        }
-
-        // ---- 日期后背（RFC-031）----
-        // 独立于片边的开关：画面内角落(placement=frame)在裸照片上也能印，
-        // 齿孔间(rebate)才需要片边。开源的三种字面这里都给。
-        // 分段/开关改完立刻提交渲染；滑块拖动时只改值，松手才渲染（同其它滑块的规矩）。
-        val applyDate: (DateBackCfg) -> Unit = { c -> onDateBack(c); onDateBackCommit() }
-        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("日期后背 Date Back", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.weight(1f))
-            Switch(checked = dateBack.active, onCheckedChange = { applyDate(dateBack.copy(active = it)) })
-        }
-        if (dateBack.active) {
-            // 字面：LCD 七段 / 点阵 / 拍摄数据（RFC-033）
-            OverscanSegRow("字面 Face", listOf("lcd", "dots", "data"), dateBack.style,
-                { applyDate(dateBack.copy(style = it)) }) { it.uppercase() }
-            // 位置：画面内四角 / 齿孔间（135）· 片边（120）
-            OverscanSegRow("位置 Place", listOf("frame", "rebate"), dateBack.placement,
-                { applyDate(dateBack.copy(placement = it)) }) { if (it == "frame") "画面内" else "齿孔间" }
-            // 角落（仅画面内有效；齿孔间的位置由引擎按版面排）
-            OverscanSegRow("角落 Corner", listOf("br", "bl", "tr", "tl"), dateBack.corner,
-                { applyDate(dateBack.copy(corner = it)) }) {
-                when (it) { "br" -> "右下"; "bl" -> "左下"; "tr" -> "右上"; else -> "左上" }
-            }
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("字号 Size", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f)); Text("%.2f×".format(dateBack.size), color = Color.White, fontSize = 13.sp)
-            }
-            TickerSlider(value = dateBack.size, onValueChange = { onDateBack(dateBack.copy(size = it)) },
-                onValueChangeFinished = onDateBackCommit, valueRange = 0.4f..3f, snapStep = 0.1f, majorStep = 1f,
-                reduceMotion = reduceMotion, default = 1f, modifier = Modifier.padding(horizontal = 12.dp))
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("浓度 EV", color = Color.White, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f)); Text("%+.1f".format(dateBack.ev), color = Color.White, fontSize = 13.sp)
-            }
-            TickerSlider(value = dateBack.ev, onValueChange = { onDateBack(dateBack.copy(ev = it)) },
-                onValueChangeFinished = onDateBackCommit, valueRange = -2f..8f, snapStep = 0.5f, majorStep = 2f,
-                reduceMotion = reduceMotion, default = 3.5f, modifier = Modifier.padding(horizontal = 12.dp))
-            // [r11 第 3 批] 印字距画框边缘的距离（仅「画面内」位置有效；齿孔间由版面排）。
-            // 引擎默认 3.0 / 2.4 mm，滑到 0 就贴边。
-            if (dateBack.placement == "frame") {
-                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("距边·横", color = Color.White, fontSize = 13.sp)
-                    Spacer(Modifier.weight(1f))
-                    Text("%.1f mm".format(edgeExtra.insetX), color = Color.White, fontSize = 13.sp)
-                }
-                TickerSlider(
-                    value = edgeExtra.insetX,
-                    onValueChange = { onEdgeExtra(edgeExtra.copy(insetX = it)) },
-                    onValueChangeFinished = onEdgeExtraCommit,
-                    valueRange = 0f..15f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-                    default = 3f,
-                    modifier = Modifier.padding(horizontal = 12.dp))
-                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("距边·纵", color = Color.White, fontSize = 13.sp)
-                    Spacer(Modifier.weight(1f))
-                    Text("%.1f mm".format(edgeExtra.insetY), color = Color.White, fontSize = 13.sp)
-                }
-                TickerSlider(
-                    value = edgeExtra.insetY,
-                    onValueChange = { onEdgeExtra(edgeExtra.copy(insetY = it)) },
-                    onValueChangeFinished = onEdgeExtraCommit,
-                    valueRange = 0f..15f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-                    default = 2.4f,
-                    modifier = Modifier.padding(horizontal = 12.dp))
-            }
-        }
-
-        // ---- 暗房放大机（r11 第 1 批）----
-        // 真实暗房：同一张底片，换相纸、拨放大机滤色片，颜色差很多 —— 这是胶片模拟
-        // 最有质感的一段，比再多几种胶片更有用。
-        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
-        Text("暗房放大机", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-        Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
-            color = Ios.label2, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp))
-        // 亮度：引擎的 print_exposure 是「少曝光更亮」，这里换算成摄影习惯的「档」，
-        // 往右更亮。+1 档 = 印相曝光减半（2^-1）。
-        val brightStops = (-Math.log(darkroom.exposure.toDouble()) / Math.log(2.0)).toFloat()
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("亮度", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%+.1f 档".format(brightStops), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = brightStops.coerceIn(-2f, 2f),
-            onValueChange = { onDarkroom(darkroom.copy(exposure = Math.pow(2.0, -it.toDouble()).toFloat())) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = -2f..2f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-            default = 0f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-        // 黄 / 品红：二色性放大机头的两根轴。加黄 → 相更蓝，加品红 → 相更绿（引擎实测）。
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("黄滤片", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%+.2f → 更蓝".format(darkroom.yShift), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = darkroom.yShift,
-            onValueChange = { onDarkroom(darkroom.copy(yShift = it)) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = -1f..1f, snapStep = 0.05f, majorStep = 0.5f, reduceMotion = reduceMotion,
-            default = 0f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("品红滤片", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%+.2f → 更绿".format(darkroom.mShift), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = darkroom.mShift,
-            onValueChange = { onDarkroom(darkroom.copy(mShift = it)) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = -1f..1f, snapStep = 0.05f, majorStep = 0.5f, reduceMotion = reduceMotion,
-            default = 0f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-        // 预闪：印画面前先给相纸一次均匀曝光，抬暗部。有用区间只有 0…0.03，
-        // 所以显示成 ×100（0…3），否则滑杆前 3% 就走完了全部有用范围。
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("预闪", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%.2f".format(darkroom.preflash * 100f), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = (darkroom.preflash * 100f).coerceIn(0f, 3f),
-            onValueChange = { onDarkroom(darkroom.copy(preflash = it / 100f)) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = 0f..3f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-            default = 0f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-
-        // ---- 胶片细节强度（r11 第 1 批）----
-        // 引擎里这三项默认都是开的、强度 1.0；以前宿主一个都没下发，只能用默认值。
-        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
-        Text("胶片细节", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("相纸光泽", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%.2f×".format(darkroom.glare), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = darkroom.glare, onValueChange = { onDarkroom(darkroom.copy(glare = it)) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = 0f..3f, snapStep = 0.05f, majorStep = 1f, reduceMotion = reduceMotion,
-            default = 1f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("定向成色耦合", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%.2f×".format(darkroom.dirCouplers), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = darkroom.dirCouplers, onValueChange = { onDarkroom(darkroom.copy(dirCouplers = it)) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = 0f..4f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
-            default = 1f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("光晕散射", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%.2f×".format(darkroom.halationScatter), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = darkroom.halationScatter, onValueChange = { onDarkroom(darkroom.copy(halationScatter = it)) },
-            onValueChangeFinished = onDarkroomCommit,
-            valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f, reduceMotion = reduceMotion,
-            default = 1f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-
-        // ---- 相机（r11 第 1 批）----
-        // 这三项都是「拍照时」的设定：滤色片改变进入镜头的光谱，测光决定自动曝光的
-        // 算法，镜头虚化模拟老镜头的像差。改它们要重冲负片（比改暗房慢）。
-        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
-        Text("相机", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-        Text("镜头滤色片", color = Ios.label2, fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-            CAMERA_FILTERS.forEach { (id, label) ->
-                val active = camera.filter == id
-                Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
-                    modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
-                        .background(if (active) Ios.panelRaised else Color.Transparent)
-                        .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
-                        .clickable { onCamera(camera.copy(filter = id)); onCameraCommit() }
-                        .padding(horizontal = 12.dp, vertical = 7.dp))
-            }
-        }
-        Text("测光方式", color = Ios.label2, fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-            AE_METHODS.forEach { (id, label) ->
-                val active = camera.aeMethod == id
-                Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
-                    modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
-                        .background(if (active) Ios.panelRaised else Color.Transparent)
-                        .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
-                        .clickable { onCamera(camera.copy(aeMethod = id)); onCameraCommit() }
-                        .padding(horizontal = 12.dp, vertical = 7.dp))
-            }
-        }
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("镜头虚化", color = Color.White, fontSize = 13.sp)
-            Spacer(Modifier.weight(1f))
-            Text("%.0f µm".format(camera.lensBlur), color = Color.White, fontSize = 13.sp)
-        }
-        TickerSlider(
-            value = camera.lensBlur, onValueChange = { onCamera(camera.copy(lensBlur = it)) },
-            onValueChangeFinished = onCameraCommit,
-            valueRange = 0f..200f, snapStep = 5f, majorStep = 50f, reduceMotion = reduceMotion,
-            default = 0f,
-            modifier = Modifier.padding(horizontal = 12.dp))
-    }
-}
-
 // 片边格式显示名 -> 引擎 kFormats 键
-private fun osFormatKey(label: String): String = when (label) {
+internal fun osFormatKey(label: String): String = when (label) {
     "135 Half" -> "135_half"
     "135 宽幅" -> "135_xpan"
     "120 6×4.5" -> "120_645"
@@ -2652,28 +2098,6 @@ private fun readExifAperture(ctx: Context, uri: Uri): Float = runCatching {
         if (f != null && f > 0.0) f.toFloat() else 0f
     } ?: 0f
 }.getOrDefault(0f)
-
-// 一个带左标签的分段胶囊行（片边枚举选择）
-@Composable
-fun OverscanSegRow(title: String, options: List<String>, current: String, onSelect: (String) -> Unit,
-                   display: (String) -> String = { o: String -> if (o == "auto") "Auto" else o.replaceFirstChar { it.uppercase() } }) {
-    Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Color.White, fontSize = 13.sp)
-        Spacer(Modifier.weight(1f))
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            options.forEach { o ->
-                val active = current == o
-                Text(display(o),
-                    color = if (active) Orange else Color.White, fontSize = 12.sp,
-                    modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(9.dp))
-                        .background(if (active) Ios.panelRaised else Color.Transparent)
-                        .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(9.dp))
-                        .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onSelect(o) }
-                        .padding(horizontal = 10.dp, vertical = 6.dp))
-            }
-        }
-    }
-}
 
 // 拿 Uri 的真实文件名（photopicker 尾段只有数字），用于 RAW 扩展名检测
 private fun rawDisplayName(ctx: Context, uri: Uri): String {

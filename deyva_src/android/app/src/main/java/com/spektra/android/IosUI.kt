@@ -131,7 +131,7 @@ fun <T> livelySpec(reduce: Boolean): AnimationSpec<T> =
  * 混在真图标里一眼就"不是系统画的"。这里用 Canvas 按 24dp 网格画三枚，线宽统一 1.7dp、
  * 圆角端点，和系统 SF Symbols 的观感一致（也方便以后换色/换尺寸）。
  */
-enum class Glyph { Undo, More, Copy }
+enum class Glyph { Undo, More, Copy, Plus, Grid, Pulse, Close }
 
 @Composable
 fun GlyphIcon(glyph: Glyph, tint: Color = Color.White, box: androidx.compose.ui.unit.Dp = 22.dp) {
@@ -188,6 +188,56 @@ fun GlyphIcon(glyph: Glyph, tint: Color = Color.White, box: androidx.compose.ui.
                     size = Size(w, w), cornerRadius = CornerRadius(s * 0.085f),
                     style = Stroke(width = stroke * 0.95f),
                 )
+            }
+            // [r14] 导入照片：一枚十字。线宽与其它图标统一，交点圆头不重叠（两段各让出半线宽）
+            Glyph.Plus -> {
+                val r = s * 0.30f
+                drawLine(tint, Offset(c.x - r, c.y), Offset(c.x + r, c.y),
+                    strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(tint, Offset(c.x, c.y - r), Offset(c.x, c.y + r),
+                    strokeWidth = stroke, cap = StrokeCap.Round)
+            }
+            // [r14] 相册：2×2 四格（与系统"照片"图标的语汇一致，但角更圆、格间距更大）
+            Glyph.Grid -> {
+                val w = s * 0.30f
+                val gap = s * 0.075f
+                val rad = s * 0.055f
+                val o = w / 2f + gap / 2f
+                listOf(-o to -o, o to -o, -o to o, o to o).forEach { (dx, dy) ->
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(c.x + dx - w / 2f, c.y + dy - w / 2f),
+                        size = Size(w, w), cornerRadius = CornerRadius(rad),
+                        style = Stroke(width = stroke * 0.9f),
+                    )
+                }
+            }
+            // [r14] 关闭：两条对角交叉线（交叉点留 1px 空隙，避免圆头叠出一个小疙瘩）
+            Glyph.Close -> {
+                val r = s * 0.24f
+                drawLine(tint, Offset(c.x - r, c.y - r), Offset(c.x - r * 0.12f, c.y - r * 0.12f),
+                    strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(tint, Offset(c.x + r * 0.12f, c.y + r * 0.12f), Offset(c.x + r, c.y + r),
+                    strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(tint, Offset(c.x + r, c.y - r), Offset(c.x + r * 0.12f, c.y - r * 0.12f),
+                    strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(tint, Offset(c.x - r * 0.12f, c.y + r * 0.12f), Offset(c.x - r, c.y + r),
+                    strokeWidth = stroke, cap = StrokeCap.Round)
+            }
+            // [r14] 诊断：一条心电图（表示"读数/信号"，而不是虫子或问号）
+            Glyph.Pulse -> {
+                val y = c.y
+                val p = Path().apply {
+                    moveTo(c.x - s * 0.33f, y)
+                    lineTo(c.x - s * 0.16f, y)
+                    lineTo(c.x - s * 0.07f, y - s * 0.18f)
+                    lineTo(c.x + s * 0.03f, y + s * 0.20f)
+                    lineTo(c.x + s * 0.13f, y - s * 0.06f)
+                    lineTo(c.x + s * 0.20f, y)
+                    lineTo(c.x + s * 0.33f, y)
+                }
+                drawPath(p, tint, style = Stroke(width = stroke * 0.95f,
+                    cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
         }
     }

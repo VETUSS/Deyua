@@ -47,11 +47,11 @@ fun SaveRecipeDialog(defaultName: String, onDismiss: () -> Unit, onSave: (String
     var name by remember { mutableStateOf(defaultName.take(40)) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Ios.panelRaised,
+        containerColor = Dv.panelRaised,
         title = { Text("保存配方", color = Color.White, fontSize = 15.sp) },
         text = {
             Column {
-                Text("把当前这一整套设置存到本机，重开 App 也还在", color = Ios.label2, fontSize = 12.sp)
+                Text("把当前这一整套设置存到本机，重开 App 也还在", color = Dv.label2, fontSize = 12.sp)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = name,
@@ -62,20 +62,20 @@ fun SaveRecipeDialog(defaultName: String, onDismiss: () -> Unit, onSave: (String
                         focusedTextColor = Color.White,
                         unfocusedTextColor = Color.White,
                         focusedBorderColor = Orange,
-                        unfocusedBorderColor = Ios.label4,
+                        unfocusedBorderColor = Dv.label4,
                         cursorColor = Orange,
                     ),
                 )
                 Spacer(Modifier.height(8.dp))
-                Text("同名会覆盖之前那条", color = Ios.label3, fontSize = 11.sp)
+                Text("同名会覆盖之前那条", color = Dv.label3, fontSize = 11.sp)
             }
         },
         confirmButton = {
             TextButton({ if (name.isNotBlank()) onSave(name.trim()) }) {
-                Text("保存", color = if (name.isNotBlank()) Orange else Ios.label3)
+                Text("保存", color = if (name.isNotBlank()) Orange else Dv.label3)
             }
         },
-        dismissButton = { TextButton(onDismiss) { Text("取消", color = Ios.label2) } },
+        dismissButton = { TextButton(onDismiss) { Text("取消", color = Dv.label2) } },
     )
 }
 
@@ -95,37 +95,37 @@ fun RecipeListDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Ios.panelRaised,
+        containerColor = Dv.panelRaised,
         title = { Text("我的配方（${recipes.size}）", color = Color.White, fontSize = 15.sp) },
         text = {
             if (recipes.isEmpty()) {
                 Text("还没有配方。在「更多」里点「保存配方」，把当前设置存下来。",
-                    color = Ios.label2, fontSize = 12.sp)
+                    color = Dv.label2, fontSize = 12.sp)
             } else {
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(recipes, key = { it.id }) { r ->
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 3.dp)
                                 .iosTap(pressDim = 0.85f, haptic = true) { onApply(r) }
-                                .clip(RoundedCornerShape(12.dp)).background(Ios.panel)
+                                .clip(RoundedCornerShape(12.dp)).background(Dv.panel)
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(r.name, color = Color.White, fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium, maxLines = 1)
-                                Text(runtimeLabel(r.at), color = Ios.label3, fontSize = 10.sp)
+                                Text(runtimeLabel(r.at), color = Dv.label3, fontSize = 10.sp)
                             }
                             // [r13] 改名 / 删除：图标从 ✎ ✕ 字形换成 40dp 触控区（原来 ~24dp，很容易点错行）
                             Box(Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
                                 .iosTap(pressDim = 0.5f) { onRename(r) },
                                 contentAlignment = Alignment.Center) {
-                                Text("✎", color = Ios.label2, fontSize = 15.sp)
+                                Text("✎", color = Dv.label2, fontSize = 15.sp)
                             }
                             Box(Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
                                 .iosTap(pressDim = 0.5f) { onDelete(r) },
                                 contentAlignment = Alignment.Center) {
-                                Text("✕", color = Ios.red, fontSize = 14.sp)
+                                Text("✕", color = Dv.red, fontSize = 14.sp)
                             }
                         }
                     }
@@ -142,7 +142,7 @@ fun RenameRecipeDialog(current: String, onDismiss: () -> Unit, onRename: (String
     var name by remember { mutableStateOf(current.take(40)) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Ios.panelRaised,
+        containerColor = Dv.panelRaised,
         title = { Text("配方改名", color = Color.White, fontSize = 15.sp) },
         text = {
             OutlinedTextField(
@@ -154,17 +154,17 @@ fun RenameRecipeDialog(current: String, onDismiss: () -> Unit, onRename: (String
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
                     focusedBorderColor = Orange,
-                    unfocusedBorderColor = Ios.label4,
+                    unfocusedBorderColor = Dv.label4,
                     cursorColor = Orange,
                 ),
             )
         },
         confirmButton = {
             TextButton({ if (name.isNotBlank()) onRename(name.trim()) }) {
-                Text("确定", color = if (name.isNotBlank()) Orange else Ios.label3)
+                Text("确定", color = if (name.isNotBlank()) Orange else Dv.label3)
             }
         },
-        dismissButton = { TextButton(onDismiss) { Text("取消", color = Ios.label2) } },
+        dismissButton = { TextButton(onDismiss) { Text("取消", color = Dv.label2) } },
     )
 }
 

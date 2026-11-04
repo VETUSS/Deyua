@@ -131,17 +131,17 @@ private fun dayLabel(ts: Long): String {
 @Composable
 private fun GalleryTopBar(title: String, subtitle: String?, onBack: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 4.dp)) {
-        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Dv.glassBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             // [r13] 返回键 44dp 触控区 + 按下变暗（原来 16sp 裸文字，可点高度约 20dp）
             Box(Modifier.height(44.dp).clip(RoundedCornerShape(10.dp))
                 .iosTap(pressDim = 0.45f) { onBack() }
                 .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                Text("‹ 返回", color = Ios.blue, fontSize = 16.sp)
+                Text("‹ 返回", color = Dv.blue, fontSize = 16.sp)
             }
             Spacer(Modifier.width(4.dp))
             Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.weight(1f))
-            if (subtitle != null) Text(subtitle, color = Ios.label2, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
+            if (subtitle != null) Text(subtitle, color = Dv.label2, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
         }
     }
 }
@@ -173,7 +173,7 @@ fun GalleryPage(onClose: () -> Unit) {
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
     ) {
-        Box(Modifier.fillMaxSize().background(Ios.root)) {
+        Box(Modifier.fillMaxSize().background(Dv.root)) {
             Column(Modifier.fillMaxSize()) {
                 // 全屏查看单张成片
                 if (selected != null) {
@@ -186,12 +186,12 @@ fun GalleryPage(onClose: () -> Unit) {
                         else CircularProgressIndicator(color = Orange)
                     }
                     Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp)) {
-                        Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Dv.glassBar).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             // [r13] 三个动作各占 1/3 宽、留出 44dp 高的触控区；删除给略重的触觉（warn）
                             Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
                                 .iosTap(pressDim = 0.5f, haptic = true) { hdrOn = !hdrOn },
                                 contentAlignment = Alignment.Center) {
-                                Text(if (hdrOn) "● HDR" else "○ HDR", color = if (hdrOn) Orange else Ios.label2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(if (hdrOn) "● HDR" else "○ HDR", color = if (hdrOn) Orange else Dv.label2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
                                 .iosTap(pressDim = 0.5f) { sharePhoto(ctx, ph.uri) },
@@ -201,7 +201,7 @@ fun GalleryPage(onClose: () -> Unit) {
                             Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
                                 .iosTap(pressDim = 0.5f) { confirmDelete = ph },
                                 contentAlignment = Alignment.Center) {
-                                Text("删除", color = Ios.red, fontSize = 15.sp)
+                                Text("删除", color = Dv.red, fontSize = 15.sp)
                             }
                         }
                     }
@@ -211,9 +211,9 @@ fun GalleryPage(onClose: () -> Unit) {
                     when {
                         !loaded -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Orange) }
                         photos.isEmpty() -> Column(Modifier.weight(1f).fillMaxWidth().padding(vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("还没有用 Deyva 冲洗的成片", color = Ios.label1, fontSize = 15.sp)
+                            Text("还没有用 Deyva 冲洗的成片", color = Dv.label1, fontSize = 15.sp)
                             Spacer(Modifier.height(8.dp))
-                            Text("先导入照片→选胶片/相纸→导出（存储到“照片”），成片会出现在这里。", color = Ios.label3, fontSize = 12.sp)
+                            Text("先导入照片→选胶片/相纸→导出（存储到“照片”），成片会出现在这里。", color = Dv.label3, fontSize = 12.sp)
                         }
                         else -> {
                             // 按冲洗时间（日期）分组：分组头 + 3 列网格
@@ -225,13 +225,13 @@ fun GalleryPage(onClose: () -> Unit) {
                             ) {
                                 groups.forEach { (key, list) ->
                                     item(key = "h$key", span = { GridItemSpan(maxLineSpan) }) {
-                                        Text(dayLabel(key), color = Ios.label1, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                                        Text(dayLabel(key), color = Dv.label1, fontSize = 16.sp, fontWeight = FontWeight.Bold,
                                             modifier = Modifier.padding(start = 8.dp, top = 10.dp, bottom = 4.dp))
                                     }
                                     items(list, key = { it.uri.toString() }) { p ->
                                         val bmp by produceState<Bitmap?>(null, p.uri) { value = loadScaled(ctx, p.uri, 256) }
                                         Box(
-                                            Modifier.padding(3.dp).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(Ios.panel)
+                                            Modifier.padding(3.dp).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(Dv.panel)
                                                 .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { selected = p }
                                         ) {
                                             val b = bmp
@@ -253,27 +253,27 @@ fun GalleryPage(onClose: () -> Unit) {
     if (del != null) {
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
-            containerColor = Ios.panelRaised,
+            containerColor = Dv.panelRaised,
             title = { Text("删除成片", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(Modifier.fillMaxWidth()) {
-                    Text("这张照片也保存在系统相册里，请选择删除方式。", color = Ios.label2, fontSize = 13.sp)
+                    Text("这张照片也保存在系统相册里，请选择删除方式。", color = Dv.label2, fontSize = 13.sp)
                     Spacer(Modifier.height(14.dp))
                     // 仅从软件内移除
-                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ios.panel).clickable {
+                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Dv.panel).clickable {
                         val h = hidden + del.uri.toString()
                         hidden = h; saveHidden(ctx, h)
                         confirmDelete = null; selected = null
                         photos = querySpektraPhotos(ctx, h)
                     }.padding(14.dp)) {
                         Column {
-                            Text("仅从 Deyva 移除", color = Ios.label1, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            Text("系统相册中的文件保留", color = Ios.label3, fontSize = 12.sp)
+                            Text("仅从 Deyva 移除", color = Dv.label1, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text("系统相册中的文件保留", color = Dv.label3, fontSize = 12.sp)
                         }
                     }
                     Spacer(Modifier.height(8.dp))
                     // 同时删除系统相册
-                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ios.panel).clickable {
+                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Dv.panel).clickable {
                         runCatching { ctx.contentResolver.delete(del.uri, null, null) }
                         val h = hidden - del.uri.toString()
                         hidden = h; saveHidden(ctx, h)
@@ -281,13 +281,13 @@ fun GalleryPage(onClose: () -> Unit) {
                         photos = querySpektraPhotos(ctx, h)
                     }.padding(14.dp)) {
                         Column {
-                            Text("同时删除系统相册", color = Ios.red, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            Text("永久删除图片文件", color = Ios.label3, fontSize = 12.sp)
+                            Text("同时删除系统相册", color = Dv.red, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text("永久删除图片文件", color = Dv.label3, fontSize = 12.sp)
                         }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { confirmDelete = null }) { Text("取消", color = Ios.label2, fontSize = 14.sp) } }
+            confirmButton = { TextButton(onClick = { confirmDelete = null }) { Text("取消", color = Dv.label2, fontSize = 14.sp) } }
         )
     }
 }

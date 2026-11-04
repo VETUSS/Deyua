@@ -183,19 +183,19 @@ fun TickerSlider(
                 if (cur) {
                     // 当前刻度：最粗 + 垂直渐变 + 顶部柔光辉光（苹果高光焦点）
                     if (topH > tickBaseH + 0.5f)
-                        drawCircle(Color.White.copy(alpha = 0.20f), radius = glowR, center = top)
+                        drawCircle(Dv.accent.copy(alpha = 0.30f), radius = glowR * 1.25f, center = top)
                     drawLine(
                         brush = Brush.verticalGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.98f), Color.White.copy(alpha = 0.55f)),
+                            colors = listOf(Dv.paper, Dv.accent.copy(alpha = 0.75f)),
                             startY = top.y, endY = baseY,
                         ),
                         start = top, end = bottom, strokeWidth = 3.0f, cap = StrokeCap.Round,
                     )
                 } else {
-                    drawLine(Color.White.copy(alpha = alpha), top, bottom, strokeWidth = 2.4f, cap = StrokeCap.Round)
+                    drawLine(Dv.paper.copy(alpha = alpha), top, bottom, strokeWidth = 2.4f, cap = StrokeCap.Round)
                 }
             } else {
-                drawLine(Color.White.copy(alpha = 0.13f), top, bottom, strokeWidth = 1.4f, cap = StrokeCap.Round)
+                drawLine(Dv.paper.copy(alpha = 0.13f), top, bottom, strokeWidth = 1.4f, cap = StrokeCap.Round)
             }
         }
     }

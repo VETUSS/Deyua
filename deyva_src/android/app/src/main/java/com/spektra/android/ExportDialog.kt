@@ -39,7 +39,7 @@ import java.util.Locale
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 
-val Orange = Color(0xFFFF9500)
+val Orange = Dv.accent
 
 // ===== 导出选项 =====
 enum class ExportFormat(val label: String, val ext: String) {
@@ -98,7 +98,7 @@ fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
     Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onClick() }
         .clip(RoundedCornerShape(10.dp)).background(if (sel) Orange else Color.Transparent)
         .padding(horizontal = 14.dp, vertical = 7.dp)) {
-        Text(label, color = if (sel) Color.White else Ios.label2, fontSize = 12.sp, maxLines = 1,
+        Text(label, color = if (sel) Color.White else Dv.label2, fontSize = 12.sp, maxLines = 1,
              overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
              fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
     }
@@ -131,23 +131,23 @@ fun ExportPanel(
     // 能滚到（并且没有任何一项设置会因此消失）。
     Column(Modifier.fillMaxWidth().heightIn(max = 540.dp)
         .verticalScroll(rememberScrollState())
-        .background(Ios.panelRaised).padding(vertical = 10.dp)) {
+        .background(Dv.panelRaised).padding(vertical = 10.dp)) {
         Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("导出", color = Color.White, fontSize = 17.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             Spacer(Modifier.weight(1f))
-            Text("$imgName · 1张", color = Ios.label2, fontSize = 13.sp)
+            Text("$imgName · 1张", color = Dv.label2, fontSize = 13.sp)
             Spacer(Modifier.width(12.dp))
             // [r13] 关闭键原来是个 18sp 的「×」裸文字（可点面积 ~20dp），换成 44dp 触控区
             Box(Modifier.size(44.dp).clip(CircleShape)
                 .iosTap(pressDim = 0.5f) { onClose() }
                 .semantics { contentDescription = "关闭" },
                 contentAlignment = Alignment.Center) {
-                Text("×", color = Ios.label2, fontSize = 18.sp)
+                Text("×", color = Dv.label2, fontSize = 18.sp)
             }
         }
         // 配方（分组胶囊底 2×2，与格式/尺寸/色彩统一：选中橙色填充）
-        Text("配方", color = Ios.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
-        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(RoundedCornerShape(12.dp)).background(Ios.panel)) {
+        Text("配方", color = Dv.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
             Column(Modifier.padding(4.dp)) {
                 RECIPES.chunked(2).forEachIndexed { ri, row ->
                     Row(Modifier.fillMaxWidth().padding(top = if (ri > 0) 4.dp else 0.dp)) {
@@ -161,7 +161,7 @@ fun ExportPanel(
                                     .padding(horizontal = 6.dp, vertical = 10.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(r.name, color = if (sel) Color.White else Ios.label2, fontSize = 11.sp, maxLines = 1,
+                                Text(r.name, color = if (sel) Color.White else Dv.label2, fontSize = 11.sp, maxLines = 1,
                                      overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                      fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
                             }
@@ -173,8 +173,8 @@ fun ExportPanel(
         }
         // 格式（分段胶囊：自适应宽度完整显示英文全称，不挤压、不截断；空间充足时舒展排开）
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("格式", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Ios.panel)) {
+            Text("格式", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
                 ExportFormat.values().forEachIndexed { i, f ->
                     val sel = f == format
                     Box(
@@ -183,7 +183,7 @@ fun ExportPanel(
                             .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true) { format = f }.padding(horizontal = 12.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(f.label, color = if (sel) Color.White else Ios.label2, fontSize = 12.sp, maxLines = 1,
+                        Text(f.label, color = if (sel) Color.White else Dv.label2, fontSize = 12.sp, maxLines = 1,
                              overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
                              fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
                     }
@@ -191,32 +191,32 @@ fun ExportPanel(
             }
         }
         if (format == ExportFormat.UHDR_JPEG) {
-            Text("HDR：以 sRGB 全尺寸主图 + HDR gain map 导出，HDR 屏显示高动态、普通屏回退 SDR", color = Ios.label3, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+            Text("HDR：以 sRGB 全尺寸主图 + HDR gain map 导出，HDR 屏显示高动态、普通屏回退 SDR", color = Dv.label3, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
         }
         // 尺寸（HDR JPEG 固定全尺寸，隐藏）
         if (format != ExportFormat.UHDR_JPEG) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("尺寸", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-                Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Ios.panel)) {
+                Text("尺寸", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
                     EXPORT_SIZES.forEachIndexed { i, s -> SegChip(s, i == size) { size = i } }
                 }
             }
             val targetW = if (size == 0) sourceW else minOf(sourceW, size)
             val targetH = (sourceH.toLong() * targetW / maxOf(1, sourceW)).toInt()
-            Text("${targetW} × $targetH · ${"%.1f".format(targetW * targetH / 1e6f)} MP", color = Ios.label3, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 14.dp))
+            Text("${targetW} × $targetH · ${"%.1f".format(targetW * targetH / 1e6f)} MP", color = Dv.label3, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 14.dp))
         }
         // 色彩（HDR JPEG 主图固定 sRGB，隐藏）
         if (format != ExportFormat.UHDR_JPEG) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("色彩", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-                Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Ios.panel)) {
+                Text("色彩", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
                     EXPORT_COLOR_SPACES.forEach { c -> SegChip(c, c == color) { color = c } }
                 }
             }
         }
         // 质量
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("质量", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+            Text("质量", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
             Text("$quality", color = Color.White, fontSize = 13.sp)
         }
         Slider(value = quality.toFloat(), onValueChange = { quality = it.toInt() }, valueRange = 1f..100f,
@@ -224,13 +224,13 @@ fun ExportPanel(
         // 文件名（命名 token）：四项开关，至少留一项。点亮的项按「原片名_胶片_相纸_日期」
         // 的固定顺序拼（顺序与上游 order 默认一致），下面实时给出样例，不需要猜。
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("文件名", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+            Text("文件名", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 NameToken.values().forEach { t ->
                     val on = t in tokens
                     Box(
                         Modifier.padding(start = 4.dp).clip(RoundedCornerShape(10.dp))
-                            .background(if (on) Orange else Ios.panel)
+                            .background(if (on) Orange else Dv.panel)
                             .clickable {
                                 // 至少留一项：关到最后一个时不动（与上游 NamingRule.toggle 同规则）
                                 tokens = if (on) { if (tokens.size > 1) tokens - t else tokens }
@@ -238,25 +238,25 @@ fun ExportPanel(
                             }
                             .padding(horizontal = 10.dp, vertical = 7.dp)
                     ) {
-                        Text(t.label, color = if (on) Color.White else Ios.label2, fontSize = 11.sp, maxLines = 1,
+                        Text(t.label, color = if (on) Color.White else Dv.label2, fontSize = 11.sp, maxLines = 1,
                              fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
                     }
                 }
             }
         }
-        Text("$stem.${format.ext}", color = Ios.label3, fontSize = 10.sp,
+        Text("$stem.${format.ext}", color = Dv.label3, fontSize = 10.sp,
              maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
              modifier = Modifier.padding(horizontal = 14.dp, vertical = 1.dp))
         // 存储到
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("存储到", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Ios.panel)) {
+            Text("存储到", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
                 SegChip("照片", saveDest == 0) { saveDest = 0 }
                 SegChip("文件", saveDest == 1) { saveDest = 1 }
                 SegChip("共享", saveDest == 2) { saveDest = 2 }
             }
         }
-        Text("每种尺寸都从原件重新冲洗。冲洗期间请保持 Deyva 打开。", color = Ios.label3, fontSize = 11.sp,
+        Text("每种尺寸都从原件重新冲洗。冲洗期间请保持 Deyva 打开。", color = Dv.label3, fontSize = 11.sp,
              modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.Center) {
             Box(Modifier.iosTap(pressScale = 0.97f, pressDim = 0.9f, haptic = true) {
@@ -268,7 +268,7 @@ fun ExportPanel(
         }
     }
     if (showing) {
-        Text("正在导出…", color = Ios.blue, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+        Text("正在导出…", color = Dv.blue, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
     }
 }
 
