@@ -315,16 +315,29 @@ fun FormatTab(
                 EnumRow("载体", listOf("none", "black", "open"), overscanCarrier, onOverscanCarrier)
                 Spacer(Modifier.height(4.dp))
                 SwitchRow("边码文字", overscanEdgeText, onOverscanEdgeText, note = "厂商印在片基上的型号与帧号")
-                ParamRow("光圈", if (edgeExtra.fNumber <= 0f) "不印"
-                        else "f/${if (edgeExtra.fNumber % 1f == 0f) edgeExtra.fNumber.toInt().toString() else edgeExtra.fNumber}")
+                // [r15] 这一项原来叫「光圈」并显示成 f/2.8，让人以为片边上会印出光圈数字。
+                // 查引擎：overscan.cpp 里 f_number 只参与 `penumbra = gate_gap / (2N)`，
+                // 也就是片门边缘阴影的宽度（params.hpp 注释写的是 "EXIF; sets the gate penumbra"），
+                // 边缘上并不会多出任何字形。这里把真实作用、以及它有多小，直接写在控件旁边。
+                val fnEff = if (edgeExtra.fNumber <= 0f) 5.6f else edgeExtra.fNumber
+                val penUm = 0.29f / (2f * fnEff) * 1000f       // 片门缝隙 0.18–0.40 mm，取中值 0.29
+                ParamRow(
+                    "片门光圈",
+                    if (edgeExtra.fNumber <= 0f) "自动 f/5.6"
+                    else "f/${if (edgeExtra.fNumber % 1f == 0f) edgeExtra.fNumber.toInt().toString() else edgeExtra.fNumber}",
+                    note = "半影 ${"%.0f".format(penUm)} μm",
+                )
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     F_STOPS.forEach { f ->
                         DvChip(
-                            if (f == 0f) "不印" else "f/${if (f % 1f == 0f) f.toInt().toString() else f}",
+                            if (f == 0f) "自动" else "f/${if (f % 1f == 0f) f.toInt().toString() else f}",
                             kotlin.math.abs(edgeExtra.fNumber - f) < 0.05f,
                             { onEdgeExtra(edgeExtra.copy(fNumber = f)); onEdgeExtraCommit() }, size = 11)
                     }
                 }
+                Text("它不印字，只决定片门边缘的柔和度：光圈越大越锐。f/2.8 约 52 μm、f/22 约 7 μm，在 135 画幅上不到 0.2%，全尺寸导出才勉强分辨得出",
+                    color = Dv.label3, fontSize = 9.5f.sp, lineHeight = 13.sp,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp))
                 Spacer(Modifier.height(8.dp))
                 ParamBlock("起始帧号", if (edgeExtra.frameNumber <= 0) "随机" else "${edgeExtra.frameNumber}",
                     note = "0 = 由种子决定") {

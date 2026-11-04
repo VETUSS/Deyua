@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.Crossfade
@@ -915,6 +916,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         var staleFlag = false
         // 每张缩略图的平均色：一行就能看出"到底渲没渲出不同的色调"（都相同 = 没生效）
         val avgs = ArrayList<String>(ids.size)
+        // [r15] 平均色看不出"色偏有没有被压平"：一张偏青一张偏黄，RGB 平均可以正好抵平。
+        // 所以同时收饱和度 —— 负片们如果全是 0.02~0.04，那就是真的没上色，不是"差别小"。
+        val sats = ArrayList<Float>(ids.size)
         try {
             // 一组缩略图的输入侧参数是同一份（同一张照片、同一个片幅），循环外算一次
             val inDelta = inputDelta()
@@ -941,7 +945,15 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     // 彼此差别被压平，看起来不像"各胶片的颜色"。缩略图和主图是同一份 float，处理必须同源。
                     eng.setParams(s, "{\"film_stock\":\"$fs\",\"print_stock\":\"$ps\"$hs,"
                         + inDelta
-                        + "\"auto_exposure\":false,\"exposure_compensation_ev\":0.0,"
+                        // [r15] 自动曝光必须开 —— 这是"缩略图颜色全一样"的真正原因。
+                        // 原来这里写 auto_exposure:false（为了省掉每张一次的测光），可引擎在
+                        // 关掉 AE 时用负片的固定密度印相：每种负片都被印到同一个中灰上，
+                        // 26 张的平均色只差 1~2/255（日志里 18 张都是 #827f7e 附近），
+                        // 看起来就是"负片全都一个色、反转片也全都一个色"。主图一直是正常的，
+                        // 因为 buildDelta 从不下发这一项，走的是引擎默认的 true。
+                        // 测光在 384 px 上只多十几毫秒，换来的是每张真的按自己的密度曝光。
+                        + "\"auto_exposure\":true,\"auto_exposure_method\":\"center_weighted\","
+                        + "\"exposure_compensation_ev\":0.0,"
                         // 片边/日期背印在 52 dp 上完全看不见，却是整个流水线里最贵的一步（CPU 光栅化 + GPU 合成），
                         // 26 张里白白多花一倍时间。显式关掉，别依赖粘性 delta 的默认值。
                         + "\"overscan_active\":false,\"date_imprint_active\":false,"
@@ -951,6 +963,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         out["$fs@$ps"] = b
                         ThumbStore.save(ctx, photoKey, fs, ps, b)
                         avgs.add(avgHex(b))
+                        sats.add(avgSat(b))
                     } else { fail++ }
                 } catch (e: Exception) { fail++; Diagnostics.log("thumb", "${v.id} 失败: ${e.message}") }
             }
@@ -961,8 +974,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         }
         // 一行说清这次到底成了几张、为什么没成 —— 用户日志里一眼能定位。
         // 每张的平均色也打出来：全部相同就说明色调没跟着胶片变（stock 没生效或尺寸设置被拒）。
+        val satsSorted = sats.sorted()
         Diagnostics.log("thumb", "缩略图完成 ${out.size}/${ids.size} 张 ${System.currentTimeMillis() - t0}ms" +
             (if (avgs.isNotEmpty()) " 色=[${avgs.joinToString(",")}] distinct=${avgs.distinct().size}" else "") +
+            (if (satsSorted.isNotEmpty()) " 饱和=${"%.3f".format(satsSorted.first())}/${"%.3f".format(satsSorted[satsSorted.size / 2])}/${"%.3f".format(satsSorted.last())}" else "") +
             (if (fail > 0) " 渲染失败=$fail" else "") +
             (if (gatePreempt) " 让位主渲染" else "") +
             (if (staleFlag) " 已过期" else ""))
@@ -972,7 +987,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     // 主渲染优先补渲：先吃磁盘缓存，再只渲当前组真正缺的那几张。
     fun renderMissingThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, photoKey: String,
                             section: Int, filmId: String, printId: String) {
-        val need = if (section == 1) PRINT_VARIANTS else FILM_VARIANTS
+        val activeId = if (section == 1) printId else filmId
+        // [r15] 当前选中的那一格排到最前面：开了自动曝光以后每张都多一次测光，
+        // 整组渲完要几秒；至少让用户先看到自己正看着的那个型号是对的。
+        val need = (if (section == 1) PRINT_VARIANTS else FILM_VARIANTS)
+            .sortedBy { if (it.id == activeId) 0 else 1 }
         // 1) 磁盘命中：同一张照片＋同一组胶片/相纸，颜色不会变，没必要重算
         val fromDisk = HashMap<String, Bitmap>()
         if (photoKey.isNotEmpty()) {
@@ -1560,9 +1579,25 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         }
                         ActionRow("关于 Deyva") {
                             showMore = false
-                            status = "Deyva v0.8.93-r14 · 移植自开源 spektrafilm 光谱物理引擎 · GPL-3.0"
+                            // 版本号从包装信息读，别在文案里写死 —— 每次升版本都忘改一次，
+                            // 用户看到的就会是一年前的版本号。
+                            val v = runCatching {
+                                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+                            }.getOrNull() ?: ""
+                            status = "Deyva $v · 作者 Vetus · 基于 spektrafilm 光谱物理引擎（GPL-3.0）"
                         }
-                        Spacer(Modifier.height(6.dp))
+                        // [r15] 署名：动作表最底一行，不抢功能项，但一定看得到
+                        Hairline(alpha = 0.06f)
+                        Row(
+                            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("DEYVA · FILM LAB", color = Dv.label4, fontSize = 9.5f.sp,
+                                letterSpacing = 1.6.sp)
+                            Spacer(Modifier.weight(1f))
+                            Text("作者 Vetus", color = Dv.label3, fontSize = 11.sp, letterSpacing = 0.4.sp)
+                        }
+                        Spacer(Modifier.height(2.dp))
                     }
                 }
             }
@@ -1613,44 +1648,85 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
 
     if (showExport) {
         AlertDialog(onDismissRequest = { if (!exporting) showExport = false }, containerColor = Dv.panelRaised,
-            title = { Text(if (exporting) "正在导出" else "导出", color = Color.White, fontSize = 16.sp) },
+            // 导出中不要标题：卡片自己带眉标和读数，再压一行"正在导出"就是同一句话说两遍
+            title = if (exporting) null else ({ Text("导出", color = Color.White, fontSize = 16.sp) }),
             text = {
                 if (exporting) {
-                    // 导出过程 = 控制层，玻璃卡片；Apple 式：一条整体线性进度条平滑推进 + 当前阶段文字 + 步骤静态状态（不再各自转圈错位）
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Dv.glassBar).padding(vertical = 16.dp)) {
-                        Text(exportInfo, color = Dv.label2, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
-                        Spacer(Modifier.height(16.dp))
-                        // 整体进度：圆角线性条，进度=已完成步数/总步数，平滑滑动（确定性进度，替代多个 spinner）
-                        val doneN = progress.count { it.done }
-                        val frac by animateFloatAsState(if (progress.isEmpty()) 0f else doneN.toFloat() / progress.size, fluidSpec(reduceMotion))
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Dv.panelRaised)) {
-                            Box(Modifier.fillMaxWidth(frac.coerceIn(0f, 1f)).fillMaxHeight().background(Orange))
+                    // [r15] 导出进度重做。旧版是 Material 对话框里塞一张玻璃卡片：
+                    // 一条 4dp 的条 + 「✓ ● ○」三个字符 + 五段 9sp 中文横排，
+                    // 字号小到要凑近看，字符状态和标签还分两行，读起来像日志而不是进度。
+                    //
+                    // 新版按"仪表 + 轨道"两段组织：
+                    //   · 上段是读数：等宽大字「3/5」+ 右侧百分比，一眼知道到哪；
+                    //   · 下段是一条贯穿的五点轨道，已过点实心、当前点带光环、未到点灰，
+                    //     步名只在下方出一行（"正在印相…"），不再五个小字挤一排。
+                    val doneN = progress.count { it.done }
+                    val total = progress.size.coerceAtLeast(1)
+                    val frac by animateFloatAsState(doneN.toFloat() / total, fluidSpec(reduceMotion))
+                    val cur = progress.firstOrNull { it.active }?.label
+                    val allDone = doneN == total
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                        .background(Dv.glassBar).padding(horizontal = 18.dp, vertical = 18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("EXPORTING", color = Dv.accent, fontSize = 9.5f.sp,
+                                fontWeight = FontWeight.SemiBold, letterSpacing = 2.2.sp)
+                            Spacer(Modifier.weight(1f))
+                            Text(if (allDone) "完成" else "阶段 ${doneN + 1}/$total",
+                                color = Dv.label3, fontSize = 10.sp, letterSpacing = 0.6.sp)
                         }
-                        Spacer(Modifier.height(10.dp))
-                        // 当前阶段：只说正在做哪一步，不用转圈
-                        val cur = progress.firstOrNull { it.active }?.label
-                        val allDone = doneN == progress.size
-                        Text(if (allDone) "已完成" else "正在${cur ?: "冲洗"}…",
-                            color = if (allDone) Dv.blue else Dv.orangeLight, fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 16.dp))
-                        Spacer(Modifier.height(12.dp))
-                        // 步骤静态状态链：✓ 完成 / ● 当前 / ○ 未到（无转圈，一眼看清到哪一步）
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            progress.forEach { s ->
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(if (s.done) "✓" else if (s.active) "●" else "○",
-                                        color = if (s.done) Orange else if (s.active) Dv.orangeLight else Dv.label4,
-                                        fontSize = 13.sp, fontWeight = if (s.done || s.active) androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal)
-                                    Spacer(Modifier.height(5.dp))
-                                    Text(s.label, color = if (s.done) Dv.label2 else if (s.active) Dv.orangeLight else Dv.label4, fontSize = 9.sp)
+                        Spacer(Modifier.height(7.dp))
+                        Text(exportInfo, color = Dv.label1, fontSize = 13.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(16.dp))
+                        // 读数：整数用等宽大字，右侧百分比跟随平滑过的进度
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Mono("$doneN", color = Dv.paper, size = 34f, weight = FontWeight.Light)
+                            Text("/$total", color = Dv.label3, fontSize = 15.sp,
+                                modifier = Modifier.padding(start = 3.dp, bottom = 6.dp))
+                            Spacer(Modifier.weight(1f))
+                            Mono("${doneN * 100 / total}%", color = Dv.accent, size = 16f)
+                        }
+                        Spacer(Modifier.height(9.dp))
+                        // 进度条：3dp 细条，走过的部分用一段很短的渐变收口，
+                        // 不做整条高光，免得在暗房里像根霓虹灯管
+                        Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(Dv.accentDim)) {
+                            Box(Modifier.fillMaxWidth(frac.coerceIn(0f, 1f)).fillMaxHeight()
+                                .background(Brush.horizontalGradient(
+                                    listOf(Dv.accent.copy(alpha = 0.55f), Dv.accent))))
+                        }
+                        Spacer(Modifier.height(17.dp))
+                        // 五点轨道
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            progress.forEachIndexed { i, s ->
+                                val lit = s.done || s.active
+                                Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                                    if (s.active && !allDone) Box(Modifier.size(14.dp).clip(CircleShape)
+                                        .background(Dv.accent.copy(alpha = 0.18f)))
+                                    Box(Modifier.size(7.dp).clip(CircleShape)
+                                        .background(if (lit) Dv.accent else Dv.label4))
+                                }
+                                if (i != progress.lastIndex) {
+                                    Box(Modifier.weight(1f).height(1.dp)
+                                        .background(if (s.done) Dv.accent.copy(alpha = 0.45f)
+                                                    else Dv.label4.copy(alpha = 0.55f)))
                                 }
                             }
                         }
-                        Spacer(Modifier.height(14.dp))
+                        Spacer(Modifier.height(9.dp))
+                        Text(if (allDone) "已完成" else "正在${cur ?: "冲洗"}…",
+                            color = if (allDone) Dv.paper else Dv.orangeLight, fontSize = 12.5f.sp,
+                            letterSpacing = 0.3.sp)
                         val ok = exportOk
                         when (ok) {
-                            true -> Text("已加入${if (exportInfo.contains("照片")) "“照片”" else "文件"}。", color = Dv.label2, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
-                            false -> Text("导出失败，请点“诊断”导出日志。", color = Dv.red, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                            true -> {
+                                Spacer(Modifier.height(6.dp))
+                                Text("已加入${if (exportInfo.contains("照片")) "“照片”" else "文件"}。",
+                                    color = Dv.label2, fontSize = 12.sp)
+                            }
+                            false -> {
+                                Spacer(Modifier.height(6.dp))
+                                Text("导出失败，请点“诊断”导出日志。", color = Dv.red, fontSize = 12.sp)
+                            }
                             else -> {}
                         }
                     }
@@ -2197,6 +2273,28 @@ private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, 
 }
 
 /** 采样平均色（16×16 网格）：只用于日志里判"缩略图是不是真的被印上了、有没有跟着胶片变"。 */
+/** 平均 HSV 饱和度（采样 16×16 点）。用来判断"缩略图之间到底是色偏不同，还是根本没上色"。 */
+private fun avgSat(b: Bitmap): Float {
+    val stepX = (b.width / 16).coerceAtLeast(1); val stepY = (b.height / 16).coerceAtLeast(1)
+    var acc = 0f; var n = 0
+    var y = 0
+    while (y < b.height) {
+        var x = 0
+        while (x < b.width) {
+            val c = b.getPixel(x, y)
+            val r = ((c shr 16) and 0xFF) / 255f
+            val g = ((c shr 8) and 0xFF) / 255f
+            val bl = (c and 0xFF) / 255f
+            val mx = maxOf(r, g, bl); val mn = minOf(r, g, bl)
+            if (mx > 0.004f) acc += (mx - mn) / mx
+            n++
+            x += stepX
+        }
+        y += stepY
+    }
+    return if (n == 0) 0f else acc / n
+}
+
 private fun avgHex(b: Bitmap): String {
     val stepX = (b.width / 16).coerceAtLeast(1); val stepY = (b.height / 16).coerceAtLeast(1)
     var r = 0L; var g = 0L; var bl = 0L; var n = 0

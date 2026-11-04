@@ -34,8 +34,12 @@ object ThumbStore {
     const val EDGE = 800
     /** 缩略图专用小源的长边：比 800 小，直接决定真正渲染的像素数。 */
     const val SRC_EDGE = 384
-    /** 目录带版本号：尺寸/算法一变就换目录，免得读到上一版的旧图。 */
-    private const val DIR = "thumbs-v3"
+    /** 目录带版本号：尺寸/算法一变就换目录，免得读到上一版的旧图。
+     *  v4（r15）：缩略图渲染改成开自动曝光 —— v3 里那批是"关 AE、被压到同一个中灰"的图，
+     *  颜色彼此只差 1~2/255。不换目录的话升级后仍会命中它们，"缩略图全一样"看起来没修。 */
+    private const val DIR = "thumbs-v4"
+    /** 旧版本目录，进 App 时顺手清掉（都是纯缓存，删了只会重渲）。 */
+    private val STALE_DIRS = listOf("thumbs-v1", "thumbs-v2", "thumbs-v3")
     private const val KEEP_BYTES = 48L * 1024 * 1024   // 48 MB 上限，超了按最旧删
 
     private fun dir(ctx: Context): File = File(ctx.cacheDir, DIR).apply { mkdirs() }
@@ -73,6 +77,8 @@ object ThumbStore {
      *  `BUILTIN_KEY` 那套（未导入照片时的内置测试图）保留下来 —— 那是每次冷启动都要用的。 */
     fun prune(ctx: Context, keepPhotoKey: String) {
         try {
+            // 旧版本目录里是被淘汰的算法渲出来的图，留着既占地方又永远不会被读到
+            for (n in STALE_DIRS) runCatching { File(ctx.cacheDir, n).deleteRecursively() }
             val all = dir(ctx).listFiles() ?: return
             val keepA = safe(keepPhotoKey) + "__"
             val keepB = safe(BUILTIN_KEY) + "__"
