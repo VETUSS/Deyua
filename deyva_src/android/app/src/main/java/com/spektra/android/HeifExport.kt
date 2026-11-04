@@ -9,43 +9,41 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.os.Build
 import android.view.Surface
+import androidx.annotation.RequiresApi
+import androidx.heifwriter.HeifWriter
 import java.io.File
-import java.io.FileDescriptor
 import java.io.FileOutputStream
 
 /**
- * HEIF / HEIC 输出（r20）。
+ * HEIF / HEIC 输出（r20 建立，r24 换编码通道）。
  *
- * 为什么用反射调 `android.media.HeifWriter`，而不是直接 `import`：
- * 本机编译用的 `platforms/android-34/android.jar` 是一份被裁过的 stub，里面**没有**
- * HeifWriter 这个类（`javap android.media.HeifWriter` 报"找不到符号"，api-versions.xml
- * 里也没有），直接引用编译不过。但这个类在真机上是公开 API（Android 9 / API 28 起），
- * 所以按名字找、按签名调 —— 找不到就整条 HEIF 选项不出现，不影响其它格式。
+ * ## 为什么 r20 在你机器上"不支持"
  *
- * 编码走 HeifWriter 的 **Surface 模式**：把已经冲洗好的 Bitmap 画到它给的输入
- * Surface 上，由系统 HEVC 编码器压成 HEIF。这条路上没有我们自己的容器封装，
- * 出来的就是标准 `.heic`（ftyp heic），相册 / 微信 / 系统分享都能直接吃。
+ * 第一版直接反射系统里的 `android.media.HeifWriter`。它不是公开 API（`android.jar` 里没有、
+ * `api-versions.xml` 里也没有），只对系统应用开放 —— Android 9 起有 hidden-API 拦截，
+ * Android 15/16（API 35/37）的名单更严，`Class.forName` 直接取不到这个类，于是
+ * `available` 判成 false，导出面板里 HEIF 那一档就一直是灰的。功能是做了的，只是**通道被系统封了**。
+ *
+ * ## 现在走 androidx.heifwriter
+ *
+ * 这是 AOSP 那份 HeifWriter 的 Jetpack 版（`androidx.heifwriter:heifwriter`）。同一份实现、
+ * 同一个 MediaMuxer(HEIF) + MediaCodec(HEVC) 管线，但它只依赖**公开 API**：
+ * `new MediaMuxer(fd, 3)`、`MediaCodecList`、`MediaCodec`。所以普通应用可以直接用。
+ *
+ * 编解码仍然走 **Surface 模式**：把已经冲洗好的 Bitmap 画到它给的输入 Surface 上，
+ * 由系统 HEVC 编码器压成 HEIF。这条路上没有我们自己的容器封装，出来的就是标准 `.heic`
+ * （ftyp heic），相册 / 微信 / 系统分享都能直接吃。
  *
  * 三点必须交代清楚：
- *  ① 只有 HEVC（video/hevc）编码器存在时才认为可用 —— 有 HEIC 解码器不等于能编码；
+ *  ① 只有 HEVC（video/hevc）**编码器**存在时才认为可用 —— 有 HEIC 解码器不等于能编码；
  *  ② HEIF 里没有 ICC 的位置（HeifWriter 不写 colr 盒），所以**强制 sRGB**：调用方
  *     用 sRGB 渲染，面板里也把色彩那行藏掉。否则 P3 的像素会被当成 sRGB 显示，偏色；
- *  ③ EXIF 由 HeifWriter.addExifData 塞进去，内容是复用 JPEG 那条链路生成的 APP1
- *     段（见 [Exporter.exifApp1]）—— 同一套白名单、同一套"成片覆盖源片"的规则。
+ *  ③ EXIF 由 `addExifData` 塞进去，内容是复用 JPEG 那条链路生成的 APP1 段
+ *     （见 [Exporter.exifApp1]）—— 同一套白名单、同一套"成片覆盖源片"的规则。
  */
 object HeifExport {
-    /** HeifWriter.INPUT_MODE_SURFACE */
-    private const val INPUT_MODE_SURFACE = 1
-
-    private val heifWriterClass: Class<*>? by lazy {
-        if (Build.VERSION.SDK_INT < 28) null
-        else runCatching { Class.forName("android.media.HeifWriter") }.getOrNull()
-    }
-
-    /** API 29+ 才有 HeifWriter.Builder（质量、maxImages、网格等都在它上面）。 */
-    private val builderClass: Class<*>? by lazy {
-        runCatching { Class.forName("android.media.HeifWriter\$Builder") }.getOrNull()
-    }
+    /** 库里 HeifWriter 的 minSdk 是 28；低版本连类都不碰。 */
+    private const val MIN_SDK = 28
 
     /**
      * 有没有 HEVC 编码器（有解码器 ≠ 能编码）。
@@ -59,28 +57,25 @@ object HeifExport {
                 info.isEncoder && info.supportedTypes.any { it.equals("video/hevc", true) }
             }
         }.getOrDefault(false)
-        if (listed) return@lazy true
-        runCatching { MediaCodec.createEncoderByType("video/hevc").release() }.isSuccess
+        if (listed) {
+            Diagnostics.log("heif", "HEVC 编码器：清单里有")
+            return@lazy true
+        }
+        val probe = runCatching { MediaCodec.createEncoderByType("video/hevc").release() }
+        Diagnostics.log("heif", "HEVC 编码器：清单未列出，实例探测 ${if (probe.isSuccess) "成功" else "失败 " + (probe.exceptionOrNull()?.message ?: "")}")
+        probe.isSuccess
     }
 
     /**
-     * 能不能调 HEIF 的压缩质量。
-     *
-     * API 28 的 HeifWriter 只有"最高质量"一档（质量参数是 API 29 的 Builder 才带进来的）。
-     * 面板据此决定是给滑杆还是给一句"最高"—— 绝不能给一根拖到哪都一样的摆设滑杆。
+     * 能否调压缩质量。androidx 版的 Builder 一定有 setQuality（API 28 那条老路没有），
+     * 所以只要通道可用就是 true —— 面板据此给滑杆，而不是给一句"最高"。
      */
-    val supportsQuality: Boolean by lazy {
-        val c = heifWriterClass ?: return@lazy false
-        val i = Int::class.javaPrimitiveType!!
-        runCatching { c.getMethod("setQuality", i) }.isSuccess ||
-            (builderClass?.let { runCatching { it.getMethod("setQuality", i) }.isSuccess } == true)
-    }
+    val supportsQuality: Boolean get() = available
 
     /**
-     * 本机能不能导出 HEIF。**面板据此决定要不要显示这一项** —— 不显示总比点了
-     * 之后弹一句"不支持"好；用户也就不用猜为什么导出来是空的。
+     * 本机能不能导出 HEIF。面板据此决定这一档是可用还是"本机不支持"。
      */
-    val available: Boolean get() = heifWriterClass != null && hasHevcEncoder
+    val available: Boolean get() = Build.VERSION.SDK_INT >= MIN_SDK && hasHevcEncoder
 
     /**
      * 把一张已经冲洗好的成片编码成 HEIF 字节。
@@ -92,7 +87,10 @@ object HeifExport {
         ctx: Context, src: Bitmap, quality: Int,
         metadata: String, sourceExif: Map<String, String>,
     ): ByteArray? {
-        if (heifWriterClass == null || !hasHevcEncoder) return null
+        if (!available) {
+            Diagnostics.log("heif", "跳过：sdk=${Build.VERSION.SDK_INT} hevc=$hasHevcEncoder")
+            return null
+        }
         // HEVC 用 4:2:0 子采样，宽高必须是偶数；差的那一列/行由绘制时的目标矩形裁掉，
         // 不复制整张 Bitmap（12MP 复制一次就是 48MB，低端机会直接 OOM）。
         val w = src.width and 1.inv()
@@ -102,36 +100,7 @@ object HeifExport {
         val tmp = File(ctx.cacheDir, "deyva_heif_${System.nanoTime()}.heic")
         return try {
             FileOutputStream(tmp).use { fos ->
-                val writer = newWriter(fos.fd, w, h, quality) ?: return null
-                var surface: Surface? = null
-                try {
-                    // API 28 没有 setQuality（Builder 才有），这时 isSuccess=false，
-                    // 输出就是系统默认的最高质量 —— 面板那边也知道，不会显示滑杆。
-                    runCatching {
-                        writer.javaClass.getMethod("setQuality", Int::class.javaPrimitiveType)
-                            .invoke(writer, quality.coerceIn(0, 100))
-                    }
-                    // EXIF 交给写入器的时机各家不一样：有的要求 start() 之前（那时还没有
-                    // 图），有的要求 start() 之后。这里先试"之前"，失败就等 start 完再补一次
-                    // —— 写在前后都不影响成片，只是元数据有没有。
-                    var exifDone = exif == null || addExif(writer, exif)
-                    surface = writer.javaClass.getMethod("getInputSurface").invoke(writer) as? Surface
-                    val s = surface ?: error("HeifWriter 没有给出输入 Surface")
-                    writer.javaClass.getMethod("start").invoke(writer)
-                    if (!exifDone && exif != null) exifDone = addExif(writer, exif)
-                    val canvas = s.lockCanvas(null) ?: error("lockCanvas 返回 null")
-                    // 先铺一层不透明底：Surface 首帧可能是脏的，PNG 带 alpha 的成片
-                    // 直接画上去会透出旧内容。
-                    canvas.drawColor(Color.BLACK)
-                    canvas.drawBitmap(src, null, Rect(0, 0, w, h), Paint(Paint.FILTER_BITMAP_FLAG))
-                    s.unlockCanvasAndPost(canvas)
-                    stopWriter(writer)
-                    runCatching { writer.javaClass.getMethod("close").invoke(writer) }
-                    Diagnostics.log("heif", "编码完成 ${w}x$h q=$quality exif=${exif?.size ?: 0}B")
-                } finally {
-                    surface?.release()
-                    closeQuietly(writer)
-                }
+                writeHeif(fos, src, w, h, quality, exif)
             }
             val bytes = tmp.readBytes()
             // ftyp 在 4..8 字节；少于 512B 必然不是一个能看的图。
@@ -142,8 +111,7 @@ object HeifExport {
                 null
             }
         } catch (e: Throwable) {
-            val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
-            Diagnostics.log("heif", "编码失败 ${cause.javaClass.simpleName}: ${cause.message}")
+            Diagnostics.log("heif", "编码失败 ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             runCatching { tmp.delete() }
@@ -151,60 +119,45 @@ object HeifExport {
     }
 
     /**
-     * 造一个 HeifWriter。
+     * 真正落盘的一段：建 writer → 塞 EXIF → 起 Surface → 画一帧 → stop。
      *
-     * 优先用 API 29+ 的 [HeifWriter.Builder]（质量、maxImages 都在它上面），没有就退回
-     * API 28 的四参构造 —— 那条路没有质量参数，输出固定是系统最高质量。
+     * grid（拼贴）默认开，HeifWriter 会自己按 tile 切；小图关掉能少两层盒子、也少几条
+     * tile 接缝。超过 4096px 的长边仍交给它切 —— 单帧 HEVC 有编码器自己的尺寸上限。
      */
-    private fun newWriter(fd: FileDescriptor, w: Int, h: Int, quality: Int): Any? {
-        val i = Int::class.javaPrimitiveType!!
-        builderClass?.let { bc ->
-            runCatching {
-                val b = bc.getConstructor(FileDescriptor::class.java, i, i, i)
-                    .newInstance(fd, w, h, INPUT_MODE_SURFACE)
-                // 单张图，不拼网格（一张 12MP 走 tile 会多出几层盒子，没必要）
-                runCatching { bc.getMethod("setMaxImages", i).invoke(b, 1) }
-                runCatching { bc.getMethod("setQuality", i).invoke(b, quality.coerceIn(0, 100)) }
-                bc.getMethod("build").invoke(b)
-            }.onSuccess { return it }
-        }
-        heifWriterClass?.let { c ->
-            runCatching {
-                c.getConstructor(FileDescriptor::class.java, i, i, i)
-                    .newInstance(fd, w, h, INPUT_MODE_SURFACE)
-            }.onSuccess { return it }
-        }
-        Diagnostics.log("heif", "找不到可用的 HeifWriter 构造器")
-        return null
-    }
-
-    /** API 28 是 addExifData(byte[])；更高版本是 (index, data, offset, length)。成功返回 true。 */
-    private fun addExif(writer: Any, block: ByteArray): Boolean {
-        val c = writer.javaClass
-        val i = Int::class.javaPrimitiveType!!
-        val r = runCatching {
-            c.getMethod("addExifData", ByteArray::class.java).invoke(writer, block)
-        }.recoverCatching {
-            c.getMethod("addExifData", i, ByteArray::class.java, i, i)
-                .invoke(writer, 0, block, 0, block.size)
-        }
-        // EXIF 是旁路信息：写不进去也要把图导出来，只是少了配方/拍摄信息。
-        r.onFailure { e ->
-            Diagnostics.log("heif", "EXIF 未写入 ${(e as? java.lang.reflect.InvocationTargetException)?.targetException?.javaClass?.simpleName ?: e.javaClass.simpleName}")
-        }
-        return r.isSuccess
-    }
-
-    private fun stopWriter(writer: Any) {
-        val c = writer.javaClass
-        runCatching { c.getMethod("stop").invoke(writer) }
-            .recoverCatching {
-                c.getMethod("stop", Long::class.javaPrimitiveType).invoke(writer, 10_000L)
+    @RequiresApi(MIN_SDK)
+    private fun writeHeif(
+        fos: FileOutputStream, src: Bitmap, w: Int, h: Int, quality: Int, exif: ByteArray?,
+    ) {
+        val grid = maxOf(w, h) > 4096
+        val writer = HeifWriter.Builder(fos.fd, w, h, HeifWriter.INPUT_MODE_SURFACE)
+            // 只要一张：surface 模式在 maxImages 张到齐（或 EOS 时间戳到达）时才收尾
+            .setMaxImages(1)
+            .setQuality(quality.coerceIn(0, 100))
+            .setGridEnabled(grid)
+            .build()
+        var surface: Surface? = null
+        try {
+            // EXIF 必须在 start() 之前登记到第 0 张图；写不进去也要把图导出来，
+            // 只是少配方/拍摄信息 —— 元数据永远不该拖垮成片。
+            if (exif != null) {
+                runCatching { writer.addExifData(0, exif, 0, exif.size) }
+                    .onFailure { Diagnostics.log("heif", "EXIF 未写入 ${it.javaClass.simpleName}") }
             }
-            .onFailure { Diagnostics.log("heif", "stop() 失败 ${it.message}") }
-    }
-
-    private fun closeQuietly(writer: Any) {
-        runCatching { writer.javaClass.getMethod("close").invoke(writer) }
+            val s = writer.getInputSurface()
+            surface = s
+            writer.start()
+            val canvas = s.lockCanvas(null) ?: error("lockCanvas 返回 null")
+            // 先铺一层不透明底：Surface 首帧可能是脏的，PNG 带 alpha 的成片
+            // 直接画上去会透出旧内容。
+            canvas.drawColor(Color.BLACK)
+            canvas.drawBitmap(src, null, Rect(0, 0, w, h), Paint(Paint.FILTER_BITMAP_FLAG))
+            s.unlockCanvasAndPost(canvas)
+            // stop 是同步的：等到编码器真正写完才返回，文件在这里才有效
+            writer.stop(20_000L)
+            Diagnostics.log("heif", "编码完成 ${w}x$h q=$quality grid=$grid exif=${exif?.size ?: 0}B")
+        } finally {
+            surface?.release()
+            runCatching { writer.close() }
+        }
     }
 }

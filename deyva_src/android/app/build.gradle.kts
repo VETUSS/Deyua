@@ -14,8 +14,8 @@ android {
         applicationId = "com.spektra.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 923
-        versionName = "0.8.93-r23"
+        versionCode = 924
+        versionName = "0.8.93-r24"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -63,6 +63,12 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    // [r24] HEIF 编码器：androidx.heifwriter:heifwriter:1.1.0（AOSP HeifWriter 的 Jetpack 版）。
+    // 系统里的 android.media.HeifWriter 是 @SystemApi（android.jar 里没有、api-versions 里也没有），
+    // 在 Android 15/16 上被 hidden-API 拦截 —— 真机上 Class.forName 取不到，HEIF 因此被判成
+    // "本机不支持"。Jetpack 版同一套实现，但只用公开的 MediaMuxer/MediaCodec。
+    // 以本地 jar 引入（AAR 的 minSdk=28 会污染 manifest merger，jar 不会）。
+    implementation(files("libs/heifwriter.jar"))
     implementation("androidx.activity:activity-compose:1.9.1")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
     implementation("androidx.compose.ui:ui")

@@ -235,7 +235,7 @@ private fun formatNote(f: ExportFormat, heifOk: Boolean): String = when (f) {
     ExportFormat.UHDR_JPEG -> "主图 + 增益图：HDR 屏看得到高光，普通屏自动回退 SDR。"
     ExportFormat.HEIF -> if (heifOk)
         "HEVC 编码，体积约为 JPEG 的一半；容器不带 ICC，色彩固定 sRGB。"
-    else "本机没有 HEVC 编码器，这一档不可选。"
+    else "系统低于 Android 9，或本机没有 HEVC 编码器 —— 这一档不可选。"
 }
 
 /** 位深：格式区右上角那句读数（不像"有损/无损"那样和瓦片上的说明重复）。 */
@@ -262,11 +262,11 @@ fun ExportPanel(
     var saveDest by remember { mutableIntStateOf(0) }  // 0=照片 1=文件 2=共享
     var showing by remember { mutableStateOf(false) }
     val heifOk = remember { HeifExport.available }
-    // 诊断：HEIF 这一项到底为什么显示/不显示 —— 用户再反馈"看不到 HEIF"时，
-    // 日志里能直接看到是系统版本、缺 HeifWriter 类，还是没有 HEVC 编码器。
+    // 诊断：HEIF 这一项到底为什么可用/不可用。r24 起走 androidx.heifwriter，
+    // 不再受 hidden-API 影响；这一行留着是为了区分"系统太老"和"真没有 HEVC 编码器"。
     LaunchedEffect(Unit) {
         Diagnostics.log("heif", "available=$heifOk sdk=${Build.VERSION.SDK_INT} " +
-            "quality=${HeifExport.supportsQuality} formats=${ExportFormat.values().size}")
+            "provider=androidx quality=${HeifExport.supportsQuality} formats=${ExportFormat.values().size}")
     }
     // 配方是"格式 + 色彩"的快捷组合；HEIF 不可用时那条配方也不出现（点了会导出失败）
     val recipes = remember { RECIPES.filter { it.format != ExportFormat.HEIF || heifOk } }
