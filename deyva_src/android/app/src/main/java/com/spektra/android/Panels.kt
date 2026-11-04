@@ -73,47 +73,43 @@ fun FilmPaperTab(
             labels = listOf("胶片", "相纸"), index = section,
             onSelect = { onSection(it); series = "全部" },
             reduceMotion = reduceMotion,
+            // [r21] 46 → 34dp。这一行和上面的「胶片 / 调校」原本都是 46dp，两行页签
+            // 就吃掉 92dp；压到 34 之后整块头部让出 20dp 给网格。
+            height = 34.dp, fontSize = 13f,
         )
-        // 品牌系列（第二层）：横向 chip，选中琥珀
-        LazyRow(
-            Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        // 品牌系列（第二层）+ 右端的「校色 / 原色」：两件都是"筛选用哪一格"的开关，
+        // 排在同一行比再单开一行省 30dp —— 这就是第二行缩略图的位置来源。
+        Row(
+            Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            item {
-                DvChip("全部", series == "全部", { series = "全部" })
-            }
-            items(groups, key = { it.name }) { g ->
-                DvChip(g.name, series == g.name, { series = g.name })
-            }
-        }
-
-        // [r20] 「校色 / 原色」回到原来的位置：品牌系列下面、印相网格上面，独立一行。
-        //
-        // 上一版把它挤进「胶片 / 相纸」那一行的右端（r19）：高度确实省了，但两个词贴
-        // 在导航行里，看起来像第三个页签，而且和网格贴得太紧。这里放回原处，只把控件
-        // 本身缩到 26dp / 9sp —— 原来那版是 32dp 两档 + 一整行说明（约 52dp），现在
-        // 整行 26dp、没有说明行（说明在 调校 › 暗房「保留各片本色」），网格能多露大半行。
-        //
-        // 相纸页不显示这一行，但用同高的占位保持网格起点不跳 —— 切页时地格不会上下窜。
-        if (section == 0) {
-            Row(
-                // 30dp 高、上下各留 2dp → 里面正好放得下 26dp 的分段，网格只让出这 30dp。
-                Modifier.fillMaxWidth().height(30.dp)
-                    .padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            LazyRow(
+                Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text("胶片色彩", color = Dv.label3, fontSize = 10.sp, letterSpacing = 0.3.sp)
-                Spacer(Modifier.width(8.dp))
+                item {
+                    DvChip("全部", series == "全部", { series = "全部" }, size = 11, dense = true)
+                }
+                items(groups, key = { it.name }) { g ->
+                    DvChip(g.name, series == g.name, { series = g.name }, size = 11, dense = true)
+                }
+            }
+            if (section == 0) {
+                // 一条竖发丝线把"选系列"和"选色彩"分开：两块挨着但不相干。
+                Box(Modifier.width(1.dp).height(14.dp).background(Dv.separator))
+                Spacer(Modifier.width(7.dp))
+                Text("色彩", color = Dv.label3, fontSize = 9.5f.sp, letterSpacing = 0.3.sp)
+                Spacer(Modifier.width(6.dp))
                 MiniSeg(
                     labels = listOf("校色", "原色"),
                     index = if (filmTrueColor) 1 else 0,
                     onSelect = { i -> if ((i == 1) != filmTrueColor) onFilmTrueColor(i == 1) },
                 )
+                Spacer(Modifier.width(2.dp))
             }
-        } else {
-            Spacer(Modifier.height(30.dp))
         }
+        Spacer(Modifier.height(4.dp))
 
         if (variants.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -140,7 +136,9 @@ fun FilmPaperTab(
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (sel) Dv.accent.copy(alpha = 0.06f) else Color.Transparent)
                             .padding(3.dp)) {
-                            Box(Modifier.fillMaxWidth().aspectRatio(1.15f)
+                            // [r21] 1.15 → 1.28：格子略扁一点，每格少约 10dp。
+                            // 三列一行的高度就是这么挤出来的（名字仍留两行）。
+                            Box(Modifier.fillMaxWidth().aspectRatio(1.28f)
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(borderW, borderC, RoundedCornerShape(8.dp))) {
                                 FilmThumb(
@@ -149,7 +147,7 @@ fun FilmPaperTab(
                                     byFilm = section == 0,
                                 )
                             }
-                            Spacer(Modifier.height(5.dp))
+                            Spacer(Modifier.height(4.dp))
                             Text(
                                 v.label,
                                 color = if (sel) Dv.accent else Dv.label2,
@@ -170,21 +168,25 @@ fun FilmPaperTab(
         }
 
         // 直扫底片（No Print Profile）：只在相纸页出现，点任一相纸即关闭（上游同规则）
+        // [r21] 从两行（标题 + 副标，40dp）压成一行（34dp）：副标并到标题右边，
+        // 相纸页的网格因此多让出 6dp。
         if (section == 1) {
-            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 0.dp, top = 2.dp, bottom = 2.dp)
-                .height(40.dp),
+            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 0.dp, top = 2.dp)
+                .height(34.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("直扫底片", color = Dv.label1, fontSize = 12.sp, letterSpacing = 0.4.sp)
-                    Text(if (scanFilm) "正在看底片本身 · 点任一相纸即关闭" else "跳过相纸，直接看冲好的底片",
-                        color = if (scanFilm) Dv.accent else Dv.label3, fontSize = 9.5f.sp)
-                }
+                Text("直扫底片", color = Dv.label1, fontSize = 11.5f.sp, letterSpacing = 0.4.sp)
+                Spacer(Modifier.width(8.dp))
+                Text(if (scanFilm) "正在看底片本身 · 点任一相纸即关闭" else "跳过相纸，直接看冲好的底片",
+                    color = if (scanFilm) Dv.accent else Dv.label3, fontSize = 9.5f.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
                 DvToggle(checked = scanFilm, onChange = onScanFilm, desc = "直扫底片")
             }
         }
 
         // 曝光补偿：等宽读数 + 刻度滑杆（滑杆自带回位钮）
-        Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
             ParamRow("胶片曝光", "%+.2f EV".format(exposureEv), note = "—3…+3")
             TickerSlider(
                 value = exposureEv, onValueChange = onEvChange, onValueChangeFinished = onEvCommit,

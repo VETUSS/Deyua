@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.os.Build
 import android.view.Surface
@@ -46,13 +47,20 @@ object HeifExport {
         runCatching { Class.forName("android.media.HeifWriter\$Builder") }.getOrNull()
     }
 
-    /** 有没有 HEVC 编码器（有解码器 ≠ 能编码）。 */
+    /**
+     * 有没有 HEVC 编码器（有解码器 ≠ 能编码）。
+     *
+     * 两道判断：先查编解码器清单，再真去要一个编码器实例 —— 有些 ROM 的清单里
+     * 漏报 HEVC 编码（或只把别名注册在 ALL_CODECS 里），只看清单会误伤成"本机不支持"。
+     */
     private val hasHevcEncoder: Boolean by lazy {
-        runCatching {
+        val listed = runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
                 info.isEncoder && info.supportedTypes.any { it.equals("video/hevc", true) }
             }
         }.getOrDefault(false)
+        if (listed) return@lazy true
+        runCatching { MediaCodec.createEncoderByType("video/hevc").release() }.isSuccess
     }
 
     /**

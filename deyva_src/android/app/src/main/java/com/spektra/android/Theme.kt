@@ -152,9 +152,14 @@ fun UnderlineTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     reduceMotion: Boolean = false,
+    // [r21] 高度可调。控制台里连着两行页签（胶片/调校、胶片/相纸），都按 46dp 排的话
+    // 光页签就吃掉 92dp，下面 3 列缩略图只能露一行半 —— 用户反馈原话"显得很局促"。
+    // 这两行都压到 34~38dp，字号跟着降 1sp —— 仍是整行可点（页签很宽，不靠高度兜触控）。
+    height: Dp = 46.dp,
+    fontSize: Float = 14f,
 ) {
     val pos by animateFloatAsState(index.toFloat(), livelySpec(reduceMotion), label = "tabUnderline")
-    Row(modifier.fillMaxWidth().height(46.dp)
+    Row(modifier.fillMaxWidth().height(height)
         .drawBehind {
             if (labels.isEmpty()) return@drawBehind
             val itemW = size.width / labels.size
@@ -169,11 +174,11 @@ fun UnderlineTabs(
         }) {
         labels.forEachIndexed { i, label ->
             val sel = i == index
-            Box(Modifier.weight(1f).height(46.dp)
+            Box(Modifier.weight(1f).height(height)
                 .iosTap(pressDim = 0.5f, haptic = true) { onSelect(i) },
                 contentAlignment = Alignment.Center) {
                 Text(label, color = if (sel) Dv.paper else Dv.label3,
-                    fontSize = 14.sp,
+                    fontSize = fontSize.sp,
                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                     letterSpacing = 1.2.sp)
             }
@@ -223,6 +228,9 @@ fun MiniSeg(
 fun DvChip(
     label: String, selected: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier, size: Int = 12,
+    // [r21] 紧凑档：竖向内边距 9→6、横向 12→10。胶片页的品牌系列那一排用它，
+    // 一行从 ~38dp 收到 ~30dp —— 省下的正是缩略图第二行要的位置。
+    dense: Boolean = false,
 ) {
     val bg by androidx.compose.animation.animateColorAsState(
         if (selected) Dv.accentSoft else Color.Transparent, fluidSpec(false), label = "chipBg")
@@ -233,7 +241,7 @@ fun DvChip(
         .border(1.dp, if (selected) Dv.accent.copy(alpha = 0.55f) else Dv.separator,
             RoundedCornerShape(Dv.rChip))
         .iosTap(pressScale = 0.95f, pressDim = 0.82f, haptic = true, onClick = onClick)
-        .padding(horizontal = 12.dp, vertical = 9.dp)) {
+        .padding(horizontal = if (dense) 10.dp else 12.dp, vertical = if (dense) 6.dp else 9.dp)) {
         Text(label, color = fg, fontSize = size.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
     }

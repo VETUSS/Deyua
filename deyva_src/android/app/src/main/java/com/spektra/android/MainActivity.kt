@@ -1246,7 +1246,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     // 所有状态与回调一字未改，只换了摆放方式。
     var showMore by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
-    val sheetFrac = remember { Animatable(0.58f) }
+    val sheetFrac = remember { Animatable(0.60f) }
+    // [r21] 半开档是按屏宽算出来的，初值只能取个近似 —— 首帧对齐一次，避免一进
+    // App 就歪在半路上（之后用户拖到哪档就停哪档，不再插手）。
+    val sheetAligned = remember { booleanArrayOf(false) }
     // 第一次进来把手是琥珀色的（"这里可以拖"），动过一次就变回普通白
     var sheetHint by remember { mutableStateOf(true) }
     val sheetScope = rememberCoroutineScope()
@@ -1274,8 +1277,18 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             // 三档高度。全开档不是固定的 0.9 —— 屏幕矮的机器上那样会把画面压成一条缝，
             // 所以按"顶栏 56 + 画面至少 150dp"倒算，再夹在 0.62…0.90 之间。
             val peekFrac = 0.16f
-            val halfFrac = 0.58f
+            // [r21] 半开档不写死 0.58，改成按"3 列网格正好露出两整行"倒算：
+            //   固定头部 ≈ 把手 32 + 片名行 46 + 页签 36 + 页签 34 + 品牌行 30 + 间距 4 + 曝光 67
+            //              = 249dp（再留 5dp 余量取 254）
+            //   一格缩略图 = 列宽/1.28 + 名字两行与内边距 ≈ 37dp
+            // 夹在 0.56…0.74：矮屏不至于把画面压没，高屏也不会因为"算出来更小"而只露一行半。
+            val cellW = (maxWidth - 24.dp - 12.dp) / 3   // 页边 12×2 + 列间距 6×2
+            val cellH = cellW / 1.28f + 37.dp
+            val halfFrac = ((254.dp + cellH * 2 + 30.dp) / maxH).coerceIn(0.56f, 0.74f)
             val fullFrac = ((maxH - 56.dp - 150.dp) / maxH).coerceIn(0.62f, 0.90f)
+            LaunchedEffect(halfFrac) {
+                if (!sheetAligned[0]) { sheetAligned[0] = true; sheetFrac.snapTo(halfFrac) }
+            }
             val detents = listOf(peekFrac, halfFrac, fullFrac)
             val springBack = spring<Float>(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
             fun animTo(target: Float) {
@@ -1521,6 +1534,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 UnderlineTabs(
                     labels = listOf("胶片", "调校"), index = tab,
                     onSelect = { tab = it }, reduceMotion = reduceMotion,
+                    // [r21] 46 → 36dp：控制台里上下两行页签原本各 46dp，光页签就吃掉 92dp。
+                    height = 36.dp, fontSize = 13.5f,
                     modifier = Modifier.padding(horizontal = 10.dp),
                 )
 
@@ -1792,7 +1807,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     if (showExport) {
         AlertDialog(onDismissRequest = { if (!exporting) showExport = false }, containerColor = Dv.panelRaised,
             // 导出中不要标题：卡片自己带眉标和读数，再压一行"正在导出"就是同一句话说两遍
-            title = if (exporting) null else ({ Text("导出", color = Color.White, fontSize = 16.sp) }),
+            // [r21] 标题栏交还给面板自己：面板顶栏已经有「导出 + 源片尺寸 + ×」，
+            // 再压一行 Material 的标题就是同一句话说两遍，白占 40dp。
+            title = null,
             text = {
                 if (exporting) {
                     // [r15] 导出进度重做。旧版是 Material 对话框里塞一张玻璃卡片：
