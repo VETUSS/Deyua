@@ -20,9 +20,14 @@ object Ios {
     val glassBar = Color(0x8F1C1C1E)      // 顶部/底部工具栏（56% 不透明，透出下层形成玻璃感）
     val glassHighlight = Color(0x26FFFFFF) // 玻璃上边缘高光
     // 文本 label 灰阶
+    //
+    // [r13] label3 从 #6B6B6F 提到 #8A8A8E。原来的三级灰在 #1C1C1E 面板上对比度只有
+    // 3.2:1（WCAG 正文门槛 4.5:1），11sp 的提示句（"片边开启时画面按片门比例装框"这类）
+    // 在户外或低亮度屏上基本读不出来。改后约 5.0:1，仍在"次级"这一档的观感里，
+    // 但小字能看清了。label4 只做分隔线/占位块，不承载文字，保持不动。
     val label1 = Color(0xFFFFFFFF)        // primary
     val label2 = Color(0xFFB0B0B4)        // secondary
-    val label3 = Color(0xFF6B6B6F)        // tertiary
+    val label3 = Color(0xFF8A8A8E)        // tertiary（原 0xFF6B6B6F，对比度不足）
     val label4 = Color(0xFF3A3A3C)        // quarternary / 分隔
     val separator = Color(0xFF38383A)
     // 功能色（用户要求：蓝色字过于突兀，统一改为次级灰 label2）

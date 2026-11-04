@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -44,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -52,14 +54,22 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.*
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -78,6 +88,11 @@ import kotlinx.coroutines.withContext
 @Volatile private var renderGate = java.util.concurrent.locks.ReentrantLock()
 // 主渲染优先标志：主渲染进行/等待时缩略图让位，避免缩略图占锁饿死主渲染(25s超时)
 @Volatile private var mainRenderPending = false
+// [r9] 上面这个标志什么时候被置起来的。原来看见 true 就永久让位 —— 一旦某次主渲染
+// 超时被打断，那根线程还活着、finally 还没跑到，标志就一直 true，之后**所有**缩略图
+// 都立刻"让位"，用户看到的就是"格子全是空白/全是同一张原片"。现在超过 20 s 的
+// pending 视为陈旧（那次渲染已经被判定卡死并换过闸门了），缩略图照常渲染。
+@Volatile private var mainRenderPendingAt = 0L
 // 本次渲染被判定为引擎卡死（超时）：下一次渲染之前要先重建会话/引擎，
 // 否则会对着一个永远不返回的 session 干等。
 @Volatile private var renderWedged = false
@@ -104,22 +119,50 @@ private fun <T> withEngineGate(timeoutMs: Long, what: String, block: () -> T): T
     return try { block() } finally { gate.unlock() }
 }
 
-// Apple 流体规范：可中断弹簧动画；系统开启"减少动态"时自动降级为瞬时（snap）
-fun <T> fluidSpec(reduce: Boolean): AnimationSpec<T> =
-    if (reduce) snap()
-    else spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
+// [r13] fluidSpec / livelySpec 已抽到 IosUI.kt（连同 iosTap 按压反馈与 Haptics）。
+// 拆两条轨的理由：默认 UI 变化要临界阻尼（不过冲），只有手势/位移动画才允许轻微回弹。
 
 // iOS 分段控制（图二参考）：选中段=白底黑字圆角胶囊，未选中=深色圆角灰字；容器深色圆角承载
+//
+// [r13] 白胶囊改成「滑动」而不是「瞬移」：这是 iOS 分段控制最标志性的一个细节 ——
+// 原实现是每段自己背景变白/变透明，切换时是硬切，看起来像网页 tab。
+// 现在白底由容器统一 drawBehind 画一块，位置用弹簧追 selected 索引，
+// 所以胶囊会从旧段滑到新段（可中断：连点几下会从当前位置继续，不会排队）。
 @Composable
-fun SegmentedControl(selected: Int, options: List<Pair<String, Int>>, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+fun SegmentedControl(
+    selected: Int, options: List<Pair<String, Int>>, onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier, reduceMotion: Boolean = false,
+) {
     // iOS 分段控制标准比例：整高约 32dp，文字 13sp 常规、选中 semibold，胶囊白底/未选中深色灰字
-    Row(modifier.clip(RoundedCornerShape(9.dp)).background(Ios.panelRaised).padding(2.dp), verticalAlignment = Alignment.CenterVertically) {
+    val idx = options.indexOfFirst { it.second == selected }.coerceAtLeast(0)
+    val pos by animateFloatAsState(idx.toFloat(), livelySpec(reduceMotion), label = "segPill")
+    val d = LocalDensity.current
+    val padPx = with(d) { 2.dp.toPx() }
+    val radiusPx = with(d) { 7.dp.toPx() }
+    var boxW by remember { mutableIntStateOf(0) }
+    var boxH by remember { mutableIntStateOf(0) }
+    Row(
+        modifier.clip(RoundedCornerShape(9.dp)).background(Ios.panelRaised)
+            .onSizeChanged { boxW = it.width; boxH = it.height }
+            .drawBehind {
+                if (boxW <= 0 || options.isEmpty()) return@drawBehind
+                val itemW = (boxW - 2 * padPx) / options.size
+                val x = padPx + itemW * pos.coerceIn(0f, options.lastIndex.toFloat())
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(x, padPx),
+                    size = Size(itemW, boxH - 2 * padPx),
+                    cornerRadius = CornerRadius(radiusPx),
+                )
+            }
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         options.forEach { (label, value) ->
             val sel = value == selected
             Box(
                 Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
-                    .background(if (sel) Color.White else Color.Transparent)
-                    .clickable { onSelect(value) }
+                    .iosTap(pressDim = 0.6f, haptic = true) { onSelect(value) }
                     .padding(vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -178,14 +221,14 @@ val FILM_GROUPS = listOf(
 )
 val PRINT_GROUPS = listOf(
     StockGroup("Kodak Endura 相纸", listOf(
-        Variant("kodak_portra_endura", "Porta Endura"),
-        Variant("kodak_supra_endura", "Supera Endura"),
+        Variant("kodak_portra_endura", "Portra Endura"),
+        Variant("kodak_supra_endura", "Supra Endura"),
         Variant("kodak_ultra_endura", "Ultra Endura"),
         Variant("kodak_endura_premier", "Endura Premier"),
         Variant("kodak_ektacolor_edge", "Ektacolor Edge"),
     )),
     StockGroup("Fujifilm 相纸", listOf(
-        Variant("fujifilm_crystal_archive_typeii", "Crystal Archiva II"),
+        Variant("fujifilm_crystal_archive_typeii", "Crystal Archive II"),
     )),
     StockGroup("Kodak Vision 印片", listOf(
         Variant("kodak_2383", "Vision 2383"),
@@ -266,8 +309,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     var preview by remember { mutableStateOf<Bitmap?>(null) }
     var photoBmp by remember { mutableStateOf<Bitmap?>(null) }
     var photoData by remember { mutableStateOf<Triple<FloatArray, Int, Int>?>(null) }
-    var thumbSrc by remember { mutableStateOf<Triple<FloatArray, Int, Int>?>(null) } // 缩略图专用小尺寸源（长边~600），避免每次拿全尺寸 float 渲染
+    var thumbSrc by remember { mutableStateOf<Triple<FloatArray, Int, Int>?>(null) } // 缩略图专用小尺寸源（长边 ThumbStore.SRC_EDGE），避免每次拿全尺寸 float 渲染
     var thumbCache by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
+    // [r9] 当前照片的指纹：磁盘缩略图按它分文件名，换照片即失效，同一张照片重开 App 直接命中
+    var thumbPhotoKey by remember { mutableStateOf("") }
     var session by remember { mutableLongStateOf(0L) }
     var sourceW by remember { mutableIntStateOf(0) }
     var sourceH by remember { mutableIntStateOf(0) }
@@ -275,7 +320,64 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     var tab by remember { mutableIntStateOf(0) }
     var showLog by remember { mutableStateOf(false) }
     var showGallery by remember { mutableStateOf(false) }
-    var savedRecipe by remember { mutableStateOf("") }
+    // ===== 配方持久化（r11，第 0 批）=====
+    // 原来只有一个 savedRecipe 内存字符串（写完无人读、杀进程即失），现在落盘到
+    // filesDir/recipes.json，列表可应用/改名/删除。
+    var recipes by remember { mutableStateOf<List<RecipeStore.Recipe>>(emptyList()) }
+    var showSaveRecipe by remember { mutableStateOf(false) }
+    var showRecipeList by remember { mutableStateOf(false) }
+    var recipeRenameTarget by remember { mutableStateOf<RecipeStore.Recipe?>(null) }
+
+    // ===== 暗房放大机（r11，第 1 批）=====
+    // 真实暗房里，同一张底片用不同相纸、不同放大机滤色片，颜色差很多 —— 这是胶片
+    // 模拟最有质感的一段。这 4 个都是 PRINT 层的 live 字段（params.cpp:36-38 的
+    // 「不需要重建管线」判定），滑杆拖动不会重冲负片，只会重印相纸。
+    // 默认值必须与引擎默认一致（print_exposure=1、滤片=0、预闪=0），否则一进 App
+    // 就把现有出片效果改了。
+    var printExposure by remember { mutableFloatStateOf(1f) }
+    var yFilterShift by remember { mutableFloatStateOf(0f) }
+    var mFilterShift by remember { mutableFloatStateOf(0f) }
+    var preflashExposure by remember { mutableFloatStateOf(0f) }
+    // ===== 相机侧（r11，第 1 批）=====
+    // camera_filter 是 SHOOT 非 live：改一次会重冲负片（慢），所以 UI 用下拉，
+    // 不做滑杆；默认 ""（无滤镜）与引擎一致。
+    var cameraFilter by remember { mutableStateOf("") }
+    var autoExposureMethod by remember { mutableStateOf("center_weighted") }
+    var lensBlurUm by remember { mutableFloatStateOf(0f) }
+    // ===== 胶片细节强度（r11，第 1 批）=====
+    // 引擎默认 dir_couplers.active=true / glare.active=true / 各自 amount=1.0 /
+    // halation.scatter_amount=1.0（params.hpp）。默认取 1.0 与原行为完全一致。
+    var glareAmount by remember { mutableFloatStateOf(1f) }
+    var dirCouplersAmount by remember { mutableFloatStateOf(1f) }
+    var halationScatter by remember { mutableFloatStateOf(1f) }
+    // ===== 几何：旋转 / 90°转 / 翻转 / 裁剪（r11，第 2 批）=====
+    // 片边开启时全部锁住（上游 CropSection / RFC-032 §17.5：画面按片门比例装框，
+    // 裁剪被片边占用）。这样可以保证绝不会破坏 r8 修好的片门画面。
+    var rotationDeg by remember { mutableFloatStateOf(0f) }
+    var quarterTurns by remember { mutableIntStateOf(0) }
+    var flipH by remember { mutableStateOf(false) }
+    var flipV by remember { mutableStateOf(false) }
+    var cropRatioIdx by remember { mutableIntStateOf(0) }   // 0 = 原始（不裁）
+    // ===== 片边 / 日期补全（r11，第 3 批）=====
+    var overscanFNumber by remember { mutableFloatStateOf(0f) }      // 0 = 不印光圈
+    var overscanFrameNumber by remember { mutableIntStateOf(0) }     // 0 = 用随机种子（引擎语义）
+    // 日期距画框边缘的距离（mm，仅 placement=frame 有效）。**默认必须等于引擎默认值**
+    // 3.0 / 2.4（params.hpp:237），否则一传 0 就把日期贴到边角上，等于改变了现有出片。
+    var dateInsetX by remember { mutableFloatStateOf(3f) }
+    var dateInsetY by remember { mutableFloatStateOf(2.4f) }
+    // ===== 输出模式（r11，第 4 批）=====
+    // scan_film = 跳过相纸直接看底片（上游的 No Print Profile，带橙色 mask）。
+    var scanFilm by remember { mutableStateOf(false) }
+    // 导出用的源片信息：命名 token 的「原片名」，以及导出时继承 EXIF 的来源。
+    // 不给源片留下引用就只能瞎编文件名、也拿不到相机/镜头/曝光 —— 这两项都在导入时记一次。
+    var srcName by remember { mutableStateOf("IMG") }
+    var srcUri by remember { mutableStateOf<android.net.Uri?>(null) }
+
+    // [r11·第0批] 上一次成功渲染用的 delta。用它判断「这次是不是只改了 PRINT 层」：
+    // 是则走 spk_reprint 复用负片缓存（免重冲，切相纸从数秒降到毫秒级）。
+    // 用 AtomicReference 而不是 Compose 状态：它由渲染线程写、渲染线程读，
+    // 不该触发重组。
+    val lastRenderedDelta = remember { java.util.concurrent.atomic.AtomicReference<String?>(null) }
     var showExport by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var exportInfo by remember { mutableStateOf("") }
@@ -308,9 +410,24 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         mainHandler.post { progress = progress.mapIndexed { j, s -> if (j == i) s.copy(done = done, active = active) else s.copy(active = false) } }
     }
 
+    // [r9] 缩略图那一支也要的那几行"照片是什么颜色、按什么片幅处理"：和 buildDelta 的一段完全同源，
+    // 否则缩略图会被引擎按默认（线性 ProPhoto）解释 sRGB 照片 —— 全部发灰，看不出各胶片的差别。
+    fun inputDelta(): String {
+        val inCs = if (photoIsRaw) "ProPhoto RGB" else "sRGB"
+        return "\"input_color_space\":\"$inCs\",\"input_cctf_decoding\":${!photoIsRaw}," +
+               "\"output_color_space\":\"sRGB\",\"film_format_mm\":${FORMAT_MM[formatIdx]},"
+    }
     fun buildDelta(): String = buildString {
         append("{\"film_stock\":\"${filmVariant}\",\"print_stock\":\"${printVariant}\",")
         append("\"exposure_compensation_ev\":${exposureEv},")
+        // —— 相机侧（r11 第 1 批）——
+        // camera_filter 为空 = 不装滤色片（引擎认 ""）。它会重塑"照片由什么光组成"，
+        // 但片边/雾/日期后背不过镜头，所以只影响画面。
+        // auto_exposure_method 只影响下面 solve("exposure") 的测光结果；默认值与引擎
+        // 默认一致（center_weighted），不动它时出片不变。
+        append("\"camera_filter\":\"${cameraFilter}\",")
+        append("\"auto_exposure_method\":\"${autoExposureMethod}\",")
+        append("\"lens_blur_um\":${lensBlurUm},")
         append("\"film_format_mm\":${FORMAT_MM[formatIdx]},")
         // 色彩空间匹配：栅格照片是 sRGB 编码值(byte/255f)，引擎 input_cctf_decoding 需开，先线性化再配光，
         // 否则把编码值当线性会整体偏暗；RAW 解码输出已是线性 ProPhoto，input_cctf_decoding 保持 false。
@@ -329,6 +446,17 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         if (filmVariant.startsWith("cinestill_")) append("\"halation_headroom_ev\":0.0,")
         val grainOn = grainAmount > 0f
         append("\"grain_active\":$grainOn,\"grain_amount\":$grainAmount,\"grain_sublayers_active\":$grainOn")
+        // —— 胶片细节强度（r11 第 1 批）——
+        // 这三个在引擎里默认都开着且 amount=1.0（params.hpp：DirCouplers.active=true、
+        // Glare.active=true、Halation.scatter_amount=1.0）。以前宿主一个都没下发，
+        // 等于只能用默认强度；现在显式给值，默认 1.0 时与原来完全一致。
+        // 注意 halation_amount 已有独立滑杆（0…4），这里是**散射**分量，不是同一项。
+        append(",\"glare_active\":true,\"glare_amount\":${glareAmount},")
+        append("\"dir_couplers_active\":true,\"dir_couplers_amount\":${dirCouplersAmount},")
+        // 这一行**不能**以逗号结尾：紧接着的片边分支自己就以逗号开头，
+        // 多一个逗号就成了 `1.0,,"overscan_active"`，引擎解析器读下一个 key 时报
+        // "expected a string at byte N"，整帧渲染失败（r11 初版即此错，画面全黑）。
+        append("\"halation_scatter_amount\":${halationScatter}")
         // 片边（引擎真实 overscan）：开启时把格式/模式/seed/雾/漏光/片门/齿孔/载体交给引擎
         // forceNoOverscan 只由分级自救写入：卡死重试时临时按"无片边"下发，不改用户的开关状态。
         if (overscanActive && !forceNoOverscan) {
@@ -336,6 +464,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             append("\"overscan_camera_seed\":$overscanCameraSeed,\"overscan_frame_seed\":$overscanFrameSeed,")
             append("\"overscan_fog\":$overscanFog,\"overscan_leaks\":$overscanLeaks,")
             append("\"overscan_gate\":\"$overscanGate\",\"overscan_holes\":\"$overscanHoles\",\"overscan_carrier\":\"$overscanCarrier\",")
+            // [r11 第 3 批] 光圈与帧号。
+            // f_number = 0 → 不印光圈（引擎语义）；frame_number = 0 → 仍由随机种子决定
+            // 帧号（overscan_port.cpp:1687「frame_number > 0 才采用」）。所以这两个默认值
+            // 都是 0，不会改变现有片边的输出。
+            append("\"overscan_f_number\":${overscanFNumber},")
+            append("\"overscan_frame_number\":${overscanFrameNumber},")
             // [v0.8.93-r2] 片边上印什么字（RFC-032 的 edge_text）。
             // 引擎侧只认一行文字，位置/字体/字重/截断全由胶片自带的版式决定：
             // edge_look_for(stock) 分出 Kodak、Fujifilm 负片、Fujifilm 反转片、
@@ -386,6 +520,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 "fog=$overscanFog leaks=$overscanLeaks src=${sourceW}x$sourceH crop=${"%.4f".format(cw)}x${"%.4f".format(ch)} " +
                 "origin=${"%.4f".format(cx)},${"%.4f".format(cy)}")
             append(",\"geometry_crop_x\":$cx,\"geometry_crop_y\":$cy,\"geometry_crop_w\":$cw,\"geometry_crop_h\":$ch")
+            // [r11 第 2 批] 片边锁住画框：旋转 / 转向 / 翻转全部复位为 identity。
+            // 门槛比例是引擎按 crop 推出来的，插入旋转会让"先裁到片门"的前提失效 ——
+            // 正是 r1 那次画面破损的同一雷区。上游 CropSection 也这么锁
+            // （RFC-032 §17.5：片边开启时裁剪被占用，关掉才恢复用户的裁剪值）。
+            append(",\"geometry_rotation_deg\":0.0,\"geometry_quarter_turns\":0,")
+            append("\"geometry_flip_h\":false,\"geometry_flip_v\":false")
         } else {
             // [FIX 0.8.93-r1] 片边开不回去的**唯一**原因在这里。
             // 引擎的 apply_delta() 只写 delta 里**出现过**的字段（params.cpp 里
@@ -396,8 +536,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             // overscan_active 是非 live 的 SHOOT 字段，传 false 会让引擎重建管线
             // （canvas 回落到源图尺寸）并丢弃负片缓存重渲，正是关掉片边该做的事。
             append(",\"overscan_active\":false,")
-            // 非片边：显式复位裁切，避免上次片边留下的 gate crop 残留（geometry_crop 是粘性的）
-            append("\"geometry_crop_x\":0,\"geometry_crop_y\":0,\"geometry_crop_w\":1,\"geometry_crop_h\":1")
+            // [r11 第 2 批] 片边关闭时几何交给用户：裁剪比例 + 拉直（带 refit）+ 90° 转 + 翻转。
+            // computeCrop 处理了「左上角 vs 中心」这个 r1 的坑，以及拉直后的自动收缩。
+            val c = computeCrop(sourceW.toDouble(), sourceH.toDouble(), cropRatioIdx, rotationDeg.toDouble())
+            append("\"geometry_crop_x\":${c[0]},\"geometry_crop_y\":${c[1]},")
+            append("\"geometry_crop_w\":${c[2]},\"geometry_crop_h\":${c[3]},")
+            append("\"geometry_rotation_deg\":${rotationDeg},")
+            append("\"geometry_quarter_turns\":${quarterTurns},")
+            append("\"geometry_flip_h\":${flipH},\"geometry_flip_v\":${flipV}")
         }
         // ---- 日期后背（RFC-031）----
         // 与片边一样是粘性字段：active 必须**每帧**显式下发，否则关不掉
@@ -421,11 +567,156 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             append("\"date_imprint_placement\":\"${dateBack.placement}\",")
             append("\"date_imprint_corner\":\"${dateBack.corner}\",")
             append("\"date_imprint_size\":${dateBack.size},\"date_imprint_ev\":${dateBack.ev},")
+            // [r11 第 3 批] 日期距画框边缘的距离（mm，仅 placement=frame 有效）。
+            // 默认 3.0 / 2.4 与引擎默认一致；只有用户拖过滑杆才不同。
+            append("\"date_imprint_inset_x\":${dateInsetX},\"date_imprint_inset_y\":${dateInsetY},")
             // 数据行：仅当日期面额外带数据时空着（保持与开源同为一次曝光）
             append("\"date_imprint_data_text\":\"${jsonEsc(photoDataLine)}\"")
         }
+        // —— 暗房放大机（r11 第 1 批）——
+        // 这 4 个都是 PRINT 层中「改了不需要重建管线」的字段（params.cpp:36-38），
+        // 所以拖滑杆只重印相纸，不重冲负片。
+        // 引擎的 print_exposure 是**反**的：数值越小印得越亮，UI 里已经翻成正向（见 FormatTab）。
+        // 默认值 1 / 0 / 0 / 0 与引擎默认完全一致。
+        append(",\"print_exposure\":${printExposure},")
+        append("\"y_filter_shift\":${yFilterShift},\"m_filter_shift\":${mFilterShift},")
+        append("\"preflash_exposure\":${preflashExposure}")
+        // —— 直扫底片（r11 第 4 批）——
+        // 上游的 No Print Profile：不走印相纸那一段，直接把冲好的底片当被摄物看
+        // （负片带橙色片基 mask，反转片就是正像）。引擎里 print_stock 照旧保留有效值
+        // —— 它只是被跳过，不是被清空，所以关掉开关立刻回到原来那张相纸。
+        // 必须每帧显式下发：apply_delta 只写出现过的键（同 overscan / date_imprint）。
+        append(",\"scan_film\":$scanFilm")
         append("}")
     }
+
+    // [FIX 0.8.93-r11.1] delta 发出前的 JSON 自检。
+    // 这段 JSON 是手工拼字符串拼出来的，最容易犯且最难查的错就是逗号（多一个 / 少一个）。
+    // 引擎只会回一句 "params_delta: expected a string at byte 572" —— 既不说哪个字段，
+    // 也不说多了还是少了，而结果是**整帧渲染全部失败**（r11 初版就是这个毛病）。
+    // 这里用 org.json 先过一遍：合法就原样返回，不合法就把出错字节附近 100 字符
+    // 打进诊断日志，一眼能看出坏在哪个键上。开销是解析 1.6 KB，可忽略。
+    fun deltaSelfCheck(d: String): String {
+        try {
+            org.json.JSONObject(d)
+        } catch (e: Exception) {
+            val msg = (e.message ?: "").take(200)
+            val at = Regex("character (\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            val win = if (at >= 0 && at <= d.length)
+                d.substring(maxOf(0, at - 50), minOf(d.length, at + 50)) else ""
+            Diagnostics.log("render", "DELTA 非法 len=${d.length} err=$msg" +
+                if (win.isNotEmpty()) " 附近=\"$win\"" else "")
+        }
+        return d
+    }
+
+    // ===== 配方快照（r11 第 0 批）=====
+    // 存**完整**快照，不是差异。引擎 apply_delta 只写「出现过」的键，若只存用户
+    // 改过的字段，应用配方时上一套的片边 / 日期会残留下来 —— r1 那个「片边关不掉、
+    // 必须杀进程」就是同一机制。所以这里把全部状态都写进去，应用时全量下发。
+    fun recipeSnapshot(): String {
+        val o = org.json.JSONObject()
+        // 片基与配光
+        o.put("film", filmVariant); o.put("print", printVariant)
+        o.put("formatIdx", formatIdx); o.put("ev", exposureEv.toDouble())
+        o.put("halation", halationAmount.toDouble()); o.put("grain", grainAmount.toDouble())
+        o.put("antihalation", antihalationRemoved)
+        // 胶片细节强度
+        o.put("glareAmount", glareAmount.toDouble())
+        o.put("dirCouplersAmount", dirCouplersAmount.toDouble())
+        o.put("halationScatter", halationScatter.toDouble())
+        // 暗房放大机
+        o.put("printExposure", printExposure.toDouble())
+        o.put("yShift", yFilterShift.toDouble()); o.put("mShift", mFilterShift.toDouble())
+        o.put("preflash", preflashExposure.toDouble())
+        // 相机侧
+        o.put("cameraFilter", cameraFilter); o.put("aeMethod", autoExposureMethod)
+        o.put("lensBlur", lensBlurUm.toDouble())
+        // 几何
+        o.put("rotation", rotationDeg.toDouble()); o.put("turns", quarterTurns)
+        o.put("flipH", flipH); o.put("flipV", flipV); o.put("cropRatio", cropRatioIdx)
+        // 片边
+        o.put("osActive", overscanActive); o.put("osFormat", overscanFormat)
+        o.put("osMode", overscanMode); o.put("osFog", overscanFog.toDouble())
+        o.put("osLeaks", overscanLeaks.toDouble()); o.put("osGate", overscanGate)
+        o.put("osHoles", overscanHoles); o.put("osCarrier", overscanCarrier)
+        o.put("osEdgeText", overscanEdgeText)
+        o.put("osCameraSeed", overscanCameraSeed); o.put("osFrameSeed", overscanFrameSeed)
+        o.put("osFNumber", overscanFNumber.toDouble()); o.put("osFrameNumber", overscanFrameNumber)
+        // 日期后背
+        o.put("dateActive", dateBack.active); o.put("dateStyle", dateBack.style)
+        o.put("datePlacement", dateBack.placement); o.put("dateCorner", dateBack.corner)
+        o.put("dateSize", dateBack.size.toDouble()); o.put("dateEv", dateBack.ev.toDouble())
+        o.put("dateInsetX", dateInsetX.toDouble()); o.put("dateInsetY", dateInsetY.toDouble())
+        // 输出模式
+        o.put("scanFilm", scanFilm)
+        return o.toString()
+    }
+
+    /** 应用快照。缺的键保持当前值（旧配方向前兼容），改完触发一次渲染。 */
+    fun applyRecipe(json: String): Boolean {
+        val o = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return false
+        filmVariant = o.optString("film", filmVariant)
+        printVariant = o.optString("print", printVariant)
+        formatIdx = o.optInt("formatIdx", formatIdx).coerceIn(0, FORMATS.lastIndex)
+        exposureEv = o.optDouble("ev", exposureEv.toDouble()).toFloat()
+        halationAmount = o.optDouble("halation", halationAmount.toDouble()).toFloat()
+        grainAmount = o.optDouble("grain", grainAmount.toDouble()).toFloat()
+        antihalationRemoved = o.optBoolean("antihalation", antihalationRemoved)
+
+        glareAmount = o.optDouble("glareAmount", glareAmount.toDouble()).toFloat()
+        dirCouplersAmount = o.optDouble("dirCouplersAmount", dirCouplersAmount.toDouble()).toFloat()
+        halationScatter = o.optDouble("halationScatter", halationScatter.toDouble()).toFloat()
+
+        printExposure = o.optDouble("printExposure", printExposure.toDouble()).toFloat()
+        yFilterShift = o.optDouble("yShift", yFilterShift.toDouble()).toFloat()
+        mFilterShift = o.optDouble("mShift", mFilterShift.toDouble()).toFloat()
+        preflashExposure = o.optDouble("preflash", preflashExposure.toDouble()).toFloat()
+
+        cameraFilter = o.optString("cameraFilter", cameraFilter)
+        autoExposureMethod = o.optString("aeMethod", autoExposureMethod)
+        lensBlurUm = o.optDouble("lensBlur", lensBlurUm.toDouble()).toFloat()
+
+        rotationDeg = o.optDouble("rotation", rotationDeg.toDouble()).toFloat()
+        quarterTurns = o.optInt("turns", quarterTurns)
+        flipH = o.optBoolean("flipH", flipH); flipV = o.optBoolean("flipV", flipV)
+        cropRatioIdx = o.optInt("cropRatio", cropRatioIdx)
+
+        overscanActive = o.optBoolean("osActive", overscanActive)
+        overscanFormat = o.optString("osFormat", overscanFormat)
+        overscanMode = o.optString("osMode", overscanMode)
+        overscanFog = o.optDouble("osFog", overscanFog.toDouble()).toFloat()
+        overscanLeaks = o.optDouble("osLeaks", overscanLeaks.toDouble()).toFloat()
+        overscanGate = o.optString("osGate", overscanGate)
+        overscanHoles = o.optString("osHoles", overscanHoles)
+        overscanCarrier = o.optString("osCarrier", overscanCarrier)
+        overscanEdgeText = o.optBoolean("osEdgeText", overscanEdgeText)
+        overscanCameraSeed = o.optInt("osCameraSeed", overscanCameraSeed)
+        overscanFrameSeed = o.optInt("osFrameSeed", overscanFrameSeed)
+        overscanFNumber = o.optDouble("osFNumber", overscanFNumber.toDouble()).toFloat()
+        overscanFrameNumber = o.optInt("osFrameNumber", overscanFrameNumber)
+
+        dateBack = dateBack.copy(
+            active = o.optBoolean("dateActive", dateBack.active),
+            style = o.optString("dateStyle", dateBack.style),
+            placement = o.optString("datePlacement", dateBack.placement),
+            corner = o.optString("dateCorner", dateBack.corner),
+            size = o.optDouble("dateSize", dateBack.size.toDouble()).toFloat(),
+            ev = o.optDouble("dateEv", dateBack.ev.toDouble()).toFloat(),
+        )
+        dateInsetX = o.optDouble("dateInsetX", dateInsetX.toDouble()).toFloat()
+        dateInsetY = o.optDouble("dateInsetY", dateInsetY.toDouble()).toFloat()
+        scanFilm = o.optBoolean("scanFilm", scanFilm)
+
+        // 新配方不继承"分级自救"留下的临时省略状态
+        forceNoOverscan = false; forceNoEdgeText = false
+        renderTick++
+        thumbReq++
+        return true
+    }
+
+    // 冷启动读一次配方列表（文件不存在就是空表）
+    LaunchedEffect(Unit) { recipes = RecipeStore.load(ctx) }
 
     fun doRender(eng: SpektraEngine, sess: Long, reason: String, timeoutMs: Long = 25000L): Bitmap? {
         Diagnostics.log("render", "[$reason] ${filmVariant}/${printVariant}")
@@ -439,9 +730,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         val t = Thread {
             try {
                 mainRenderPending = true
+                mainRenderPendingAt = System.currentTimeMillis()
                 setStep(1, false, true)
                 stage.set("buildDelta")
-                val delta = buildDelta()
+                val delta = deltaSelfCheck(buildDelta())
                 if (overscanActive) Diagnostics.log("render", "delta=${delta.take(600)}")
                 // 串行化：与缩略图渲染互斥，避免并发抢占 Vulkan GPU
                 if (!gate.tryLock(20, java.util.concurrent.TimeUnit.SECONDS)) {
@@ -468,8 +760,28 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         st = System.currentTimeMillis()
                         stage.set("renderToBitmap")
                         setStep(1, true, false); setStep(2, false, true)
-                        val b = eng.renderToBitmap(sess, "live")
+                        // [r11·第0批] 只改了 PRINT 层（相纸 / 放大机 / 光泽）时走 spk_reprint：
+                        // 复用已缓存的负片直接重印相纸，跳过重冲 —— 这是"切相纸慢"的根因解。
+                        // 首次渲染没有负片缓存会失败，此时自动回退到完整渲染，行为不变。
+                        var b: Bitmap? = null
+                        val prevDelta = lastRenderedDelta.get()
+                        if (prevDelta != null && onlyPrintLayerChanged(prevDelta, delta)) {
+                            stage.set("reprint")
+                            val tRp = System.currentTimeMillis()
+                            b = eng.reprintToBitmap(sess, "live")
+                            if (b != null) {
+                                Diagnostics.log("render", "  reprint 命中（只改 PRINT 层，免重冲）${System.currentTimeMillis() - tRp}ms")
+                            } else {
+                                Diagnostics.log("render", "  reprint 未命中，回退完整渲染")
+                            }
+                        }
+                        if (b == null) {
+                            stage.set("renderToBitmap")
+                            b = eng.renderToBitmap(sess, "live")
+                        }
                         result = b
+                        // 只有渲染真的成功才记快照，否则下一次仍会走完整渲染
+                        if (b != null) lastRenderedDelta.set(delta)
                         Diagnostics.log("render", "  render ${System.currentTimeMillis() - st}ms")
                     } finally {
                         gate.unlock()
@@ -480,6 +792,14 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         try {
                             val ovs = eng.overscanLayout(sess)
                             Diagnostics.log("render", "OVSLAYOUT $ovs")
+                            // [r7] 边码审计单独摘成一行一条：布局 JSON 有两三 KB，
+                            // 眼睛找不到 "imp:" 那几个字段。这里把它们拎出来：
+                            //   imp:text=..  宿主实际下发的边码字数（0 = 没给文字）
+                            //   imp0:WxH+X+Y ink=..  这一组的遮罩矩形与"墨量"
+                            //   imp1:DROP   这一组整个落在画布外，被丢了
+                            for (m in Regex("imp[^;\"{}]*;").findAll(ovs)) {
+                                Diagnostics.log("render", "IMPRINT ${m.value}")
+                            }
                         } catch (e: Exception) { /* 诊断失败不影响渲染 */ }
                     }
                     setStep(2, true, false); setStep(3, true, false)
@@ -512,10 +832,26 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             }
         }
         if (t.isAlive) {
-            Diagnostics.log("render", "[$reason] 渲染超时(${timeoutMs / 1000}s)，卡在 stage=${stage.get()}")
+            Diagnostics.log("render", "[$reason] 渲染超时(${timeoutMs / 1000}s)，卡在 stage=${stage.get()}，先请求取消")
+            // [r11·第0批] 先让引擎在下一个节点边界退出（spk_cancel 不拿 session 锁，
+            // 允许渲染进行中从别的线程调）。取消成功的话线程自己会跑完 finally 并解锁，
+            // 闸门保持干净 —— 比原来"直接换一把新锁、让旧线程烂着"好得多。
+            runCatching { eng.cancel(sess) }
+            t.join(1500L)
+            if (!t.isAlive) {
+                Diagnostics.log("render", "[$reason] 取消生效，线程已退出，闸门未被污染")
+                renderWedged = false
+                mainRenderPending = false
+                return result
+            }
+            Diagnostics.log("render", "[$reason] 取消未生效（卡在不可中断的位置），换闸门")
             // 换闸门：卡死线程仍握着旧锁，新渲染立刻可用（不换的话整机渲染就此报废）
             renderGate = java.util.concurrent.locks.ReentrantLock()
             renderWedged = true
+            // [r9] 那根线程还活着，它自己的 finally 一时半会儿跑不到；这个标志若悬着，
+            // 缩略图会被永久判定为"该让位主渲染"而集体不渲（格子全空）。这里直接放掉 ——
+            // 真有一次主渲染在跑，它下一帧会重新置起来。
+            mainRenderPending = false
             return null
         }
         renderWedged = false
@@ -605,56 +941,103 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     // 按需渲染一组型号的缩略图，复用同一 session，缩略图不做曝光求解以提速。
     // key = "film@print"（双维度）：胶片区渲染「各胶片 × 当前相纸」，相纸区渲染「当前胶片 × 各相纸」，
     // 因此切胶片/切相纸都会让对应组合 key 变化 → 缺失 → 重渲，缩略图色调始终反映当前胶片×相纸。
-    // 缩略图用 thumbSrc(小源) 渲染、关闭颗粒/光晕/卤化/眩光等细节层、preview_long_edge=800——只反映色调。
-    fun renderThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, filmId: String, printId: String,
+    //
+    // [r9] 尺寸从"引擎 preview tier(=3400，小源夹回 600px)"改成 live tier + 会话设置
+    // `preview_long_edge`（下限 800，实际由 384 px 的缩略图源夹住）：像素降一个数量级，
+    // 内存从 28 MB 降到 11 MB —— 这就是"缩略图要小、别吃内存和 CPU"。
+    // 渲染结果按 照片指纹×胶片×相纸 落到 cacheDir（ThumbStore），重进 App 先命中磁盘，不重算。
+    fun renderThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, photoKey: String,
+                     filmId: String, printId: String,
                      ids: List<Variant>, section: Int, shouldCancel: () -> Boolean): Map<String, Bitmap> {
         val out = mutableMapOf<String, Bitmap>()
         val t0 = System.currentTimeMillis()
-        Diagnostics.log("thumb", "渲染 ${ids.size} 张缩略图 (section=$section film=$filmId print=$printId)")
+        Diagnostics.log("thumb", "渲染 ${ids.size} 张缩略图 (section=$section film=$filmId print=$printId edge=${ThumbStore.EDGE})")
         // 与主渲染共用同一把（可替换的）闸门；抢不到就让位，绝不阻塞主渲染。
         // open/release 也必须在闸门里（r5）：它们和渲染共用引擎的 Vulkan 缓冲池。
         val gate = renderGate
         val locked = try {
-            gate.tryLock(8, java.util.concurrent.TimeUnit.SECONDS)
+            gate.tryLock(12, java.util.concurrent.TimeUnit.SECONDS)
         } catch (e: InterruptedException) { Thread.currentThread().interrupt(); false }
-        if (!locked) { Diagnostics.log("thumb", "闸门被占用，跳过本次缩略图"); return out }
+        if (!locked) { Diagnostics.log("thumb", "闸门被占用 12s，跳过本次缩略图"); return out }
         var s = 0L
+        var gatePreempt = false
+        var fail = 0
+        var staleFlag = false
+        // 每张缩略图的平均色：一行就能看出"到底渲没渲出不同的色调"（都相同 = 没生效）
+        val avgs = ArrayList<String>(ids.size)
         try {
-            s = eng.open(ts.first, ts.second, ts.third, 3, "{\"preview_long_edge\":800}")
+            // 一组缩略图的输入侧参数是同一份（同一张照片、同一个片幅），循环外算一次
+            val inDelta = inputDelta()
+            s = eng.open(ts.first, ts.second, ts.third, 3, "{\"preview_long_edge\":${ThumbStore.EDGE}}")
             if (s == 0L) { Diagnostics.log("thumb", "open 失败 ${eng.lastError()}"); return out }
             for (v in ids) {
-                // 主渲染优先：用户切胶片/相纸触发主渲染时，缩略图立即让位，避免饿死主渲染(25s超时)
-                if (mainRenderPending) { Diagnostics.log("thumb", "让位主渲染，中断缩略图"); break }
-                if (shouldCancel()) { Diagnostics.log("thumb", "取消渲染"); break }
+                // 主渲染优先：用户切胶片/相纸触发主渲染时，缩略图立即让位，避免饿死主渲染。
+                // 但**陈旧**的 pending（那次渲染已超时）不算——否则一次卡死会让缩略图永久罢工。
+                val pendingFresh = mainRenderPending &&
+                    System.currentTimeMillis() - mainRenderPendingAt < 20_000L
+                if (pendingFresh) { gatePreempt = true; Diagnostics.log("thumb", "让位主渲染，中断缩略图"); break }
+                if (shouldCancel()) { staleFlag = true; Diagnostics.log("thumb", "取消渲染（切了 tab/换了胶片）"); break }
                 try {
                     // 胶片区：film_stock=各胶片, print_stock=当前相纸；相纸区：film_stock=当前胶片, print_stock=各相纸
                     val fs = if (section == 0) v.id else filmId
                     val ps = if (section == 0) printId else v.id
                     // 去碳层(CineStill)缩略图同样需 headroom_ev=0 跳过未移植的 spk_highlight_headroom kernel
                     val hs = if (fs.startsWith("cinestill_")) ",\"halation_headroom_ev\":0.0" else ""
-                    // 相纸真实外观靠「表面光泽(glare)+纸基颗粒(grain)」体现：相纸区(8 张)保留这两层以真实显现各相纸差异；
-                    // 胶片区(26 张)仍关细节层提速。卤化/定向成色是胶片侧，缩略图统一关闭。
+                    // 相纸差异（表面光泽 glare）在 52 dp 上仍看得出来，保留；颗粒在 256 px 上
+                    // 只有一两个像素一颗，印出来是脏点而不是颗粒感，缩略图统一关掉。
                     val keepGlare = section == 1
-                    val keepGrain = section == 1
+                    // [r9] 输入色彩空间必须和主渲染一致（buildDelta 里那三行）。原来缩略图没带这几项，
+                    // 引擎就按默认（线性 ProPhoto）去解释 sRGB 编码的照片 —— 结果是所有缩略图都发灰发白、
+                    // 彼此差别被压平，看起来不像"各胶片的颜色"。缩略图和主图是同一份 float，处理必须同源。
                     eng.setParams(s, "{\"film_stock\":\"$fs\",\"print_stock\":\"$ps\"$hs,"
+                        + inDelta
                         + "\"auto_exposure\":false,\"exposure_compensation_ev\":0.0,"
-                        + "\"grain_active\":$keepGrain,\"halation_active\":false,\"dir_couplers_active\":false,\"glare_active\":$keepGlare}")
-                    val b = eng.renderToBitmap(s, "preview")
-                    if (b != null) out["$fs@$ps"] = b
-                } catch (e: Exception) { Diagnostics.log("thumb", "${v.id} 失败: ${e.message}") }
+                        // 片边/日期背印在 52 dp 上完全看不见，却是整个流水线里最贵的一步（CPU 光栅化 + GPU 合成），
+                        // 26 张里白白多花一倍时间。显式关掉，别依赖粘性 delta 的默认值。
+                        + "\"overscan_active\":false,\"date_imprint_active\":false,"
+                        + "\"grain_active\":false,\"halation_active\":false,\"dir_couplers_active\":false,\"glare_active\":$keepGlare}")
+                    val b = eng.renderToBitmap(s, "live", quiet = true)
+                    if (b != null) {
+                        out["$fs@$ps"] = b
+                        ThumbStore.save(ctx, photoKey, fs, ps, b)
+                        avgs.add(avgHex(b))
+                    } else { fail++ }
+                } catch (e: Exception) { fail++; Diagnostics.log("thumb", "${v.id} 失败: ${e.message}") }
             }
         } finally {
             // 释放也在闸门里：它把缓冲池的引用还给引擎，与渲染同一份内存账本
             if (s != 0L) runCatching { eng.sessionRelease(s) }
             gate.unlock()
         }
-        Diagnostics.log("thumb", "缩略图完成 ${out.size} 张 ${System.currentTimeMillis() - t0}ms")
+        // 一行说清这次到底成了几张、为什么没成 —— 用户日志里一眼能定位。
+        // 每张的平均色也打出来：全部相同就说明色调没跟着胶片变（stock 没生效或尺寸设置被拒）。
+        Diagnostics.log("thumb", "缩略图完成 ${out.size}/${ids.size} 张 ${System.currentTimeMillis() - t0}ms" +
+            (if (avgs.isNotEmpty()) " 色=[${avgs.joinToString(",")}] distinct=${avgs.distinct().size}" else "") +
+            (if (fail > 0) " 渲染失败=$fail" else "") +
+            (if (gatePreempt) " 让位主渲染" else "") +
+            (if (staleFlag) " 已过期" else ""))
         return out
     }
 
-    // 主渲染优先补渲：只渲当前组缺失的缩略图；主渲染进行时 renderThumbs 内部会让位
-    fun renderMissingThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, section: Int, filmId: String, printId: String) {
+    // 主渲染优先补渲：先吃磁盘缓存，再只渲当前组真正缺的那几张。
+    fun renderMissingThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, photoKey: String,
+                            section: Int, filmId: String, printId: String) {
         val need = if (section == 1) PRINT_VARIANTS else FILM_VARIANTS
+        // 1) 磁盘命中：同一张照片＋同一组胶片/相纸，颜色不会变，没必要重算
+        val fromDisk = HashMap<String, Bitmap>()
+        if (photoKey.isNotEmpty()) {
+            for (v in need) {
+                val k = if (section == 0) "${v.id}@$printId" else "$filmId@${v.id}"
+                if (thumbCache[k] != null) continue
+                val fs = if (section == 0) v.id else filmId
+                val ps = if (section == 0) printId else v.id
+                ThumbStore.load(ctx, photoKey, fs, ps)?.let { fromDisk[k] = it }
+            }
+            if (fromDisk.isNotEmpty()) {
+                thumbCache = thumbCache + fromDisk
+                Diagnostics.log("thumb", "磁盘命中 ${fromDisk.size} 张（section=$section）")
+            }
+        }
         val missing = need.filter {
             val k = if (section == 0) "${it.id}@$printId" else "$filmId@${it.id}"
             thumbCache[k] == null
@@ -662,8 +1045,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         if (missing.isEmpty()) return
         val myReq = thumbReq
         runCatching {
-            val add = renderThumbs(eng, ts, filmId, printId, missing, section) { thumbReq != myReq }
-            thumbCache = thumbCache + add
+            val add = renderThumbs(eng, ts, photoKey, filmId, printId, missing, section) { thumbReq != myReq }
+            // 合并时以"渲染结果 + 已命中"为准；期间若被清空（换照片）就不再写回旧图
+            if (thumbReq == myReq) thumbCache = thumbCache + add
         }
     }
 
@@ -680,7 +1064,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     session = s
                     val b = doRender(e, s, "init")
                     preview = b
-                    // 缩略图不在此渲染：用测试帧渲的会在导入后被真实照片覆盖，属无用功，交给下方懒加载
+                    // [r9] 没导入照片时，网格里也先给出「每种胶片/相纸 × 内置测试图」的缩略图 ——
+                    // 256 px 一套只要几百毫秒，而且写在磁盘缓存里（key=builtin-test），
+                    // 之后每次冷启动直接命中。否则用户先看到的是 26 个空格子，会以为缩略图坏了。
+                    val ts0 = downsampleFloat(testPx, 960, 720, ThumbStore.SRC_EDGE)
+                    thumbSrc = ts0
+                    thumbPhotoKey = ThumbStore.BUILTIN_KEY
                 }
             } catch (t: Throwable) { engineError = t.stackTraceToString().take(1500); Diagnostics.log("init", "异常: ${t.message}") }
         }
@@ -704,6 +1093,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     // RAW 检测：photopicker 的 Uri 尾段只有数字无扩展名，用 DISPLAY_NAME 拿真实文件名
                     val seg = rawDisplayName(ctx, pending)
                     photoIsRaw = RAW_EXTS.any { seg.endsWith(".$it") }
+                    // [r11 第 4 批] 记下源片：导出命名 token 的「原片名」+ 继承 EXIF 的来源
+                    srcUri = pending
+                    srcName = displayStemName(ctx, pending)
+                    Diagnostics.log("import", "源片名=$srcName")
                     val decoded = if (photoIsRaw) {
                         decodeRawPhoto(ctx, pending, eng)?.also { Diagnostics.log("import", "RAW 解码成功(引擎 LibRaw)") }
                             ?: decodePhotoToFloat(ctx, pending)?.also { photoIsRaw = false }
@@ -718,8 +1111,19 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         photoDate = d; photoDataLine = line
                         Diagnostics.log("import", "EXIF 拍摄日=${d?.joinToString("-") ?: "无"} 数据=\"$line\"")
                     }
-                    // 生成缩略图专用小源（长边~600）：缩略图渲染用它，避免每次拿全尺寸 float open，显著降低内存与耗时
-                    thumbSrc = downsampleFloat(decoded.first, decoded.second, decoded.third, 600)
+                    // [r11 第 3 批] 把 EXIF 光圈交给片边 —— 真实胶片边上印着拍摄光圈。
+                    // 读不到就归零（= 不印），不编造；换照片时总是以新照片为准。
+                    overscanFNumber = runCatching { readExifAperture(ctx, pending) }.getOrDefault(0f)
+                    Diagnostics.log("import", "EXIF 光圈=${if (overscanFNumber > 0f) "f/$overscanFNumber" else "无"}")
+                    // 生成缩略图专用小源（长边 384）：缩略图渲染用它，避免每次拿全尺寸 float open，
+                    // 显著降低内存与耗时；384 对 256 px 的输出还留着裁切余量。
+                    val small = downsampleFloat(decoded.first, decoded.second, decoded.third, ThumbStore.SRC_EDGE)
+                    thumbSrc = small
+                    // [r9] 指纹只取小源的稀疏采样，成本是微秒级；换照片 → 指纹变 → 磁盘缓存自动失效
+                    thumbPhotoKey = photoFingerprint(small.first, small.second, small.third)
+                    Diagnostics.log("import", "缩略图源 ${small.second}x${small.third} key=$thumbPhotoKey")
+                    // 清掉别的照片留下的缩略图文件（缓存目录不该无限长）
+                    runCatching { ThumbStore.prune(ctx, thumbPhotoKey) }
                     // release + open 都要在闸门里（r5）：与正在跑的渲染串行，避免同池并发
                     val s = withEngineGate(30000L, "import open") {
                         if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
@@ -741,10 +1145,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     }
     // 缩略图懒加载：依赖 section + 当前胶片/相纸，切胶片/切相纸都会让组合 key 失效而重渲（色调反映 胶片×相纸）。
     // 只渲当前 tab 对应组，用版本号让切 tab 取消过期渲染；importBusy 期间让位主渲染，避免抢锁饿死。
-    LaunchedEffect(section, thumbSrc, importBusy, filmVariant, printVariant) {
-        val ts = thumbSrc; val eng = engine
+    LaunchedEffect(section, thumbSrc, thumbPhotoKey, importBusy, filmVariant, printVariant) {
+        val ts = thumbSrc; val eng = engine; val pk = thumbPhotoKey
         if (ts != null && eng != null && !importBusy) {
-            withContext(Dispatchers.Default) { runCatching { renderMissingThumbs(eng, ts, section, filmVariant, printVariant) } }
+            withContext(Dispatchers.Default) {
+                runCatching { renderMissingThumbs(eng, ts, pk, section, filmVariant, printVariant) }
+            }
         }
     }
 
@@ -759,7 +1165,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 val b = renderWithHeal(eng, session, "change")
                 if (b != null) preview = b
                 // 主渲染完成后补渲被让位中断的缩略图
-                thumbSrc?.let { ts -> renderMissingThumbs(engine ?: eng, ts, section, filmVariant, printVariant) }
+                thumbSrc?.let { ts -> renderMissingThumbs(engine ?: eng, ts, thumbPhotoKey, section, filmVariant, printVariant) }
             }
         }
     }
@@ -821,9 +1227,25 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     engineError != null -> Text(engineError ?: "", color = Ios.red, fontSize = 11.sp, modifier = Modifier.padding(16.dp))
                     else -> CircularProgressIndicator(color = Orange)
                 }
+                // [r13] 长按看原图：原来按下去画面直接换成原图，没有任何提示 ——
+                // 手指挡住的地方看不出变化时，用户会以为是没反应/卡了。
+                // 左上角给一枚玻璃小标签，90ms 淡入（抬手 140ms 淡出，出得比进得快是 iOS 惯例）。
+                // 用全限定名调用：这里同时有 BoxScope 和 ColumnScope 两个隐式接收者，
+                // 裸写 AnimatedVisibility 会被解析成 ColumnScope 的那个扩展。
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showOriginal && photoBmp != null,
+                    modifier = Modifier.align(Alignment.TopStart).padding(10.dp),
+                    enter = fadeIn(tween(90)), exit = fadeOut(tween(140)),
+                ) {
+                    Box(Modifier.clip(RoundedCornerShape(16.dp)).background(Ios.glassBar)
+                        .padding(horizontal = 11.dp, vertical = 5.dp)) {
+                        Text("原图 · 松手返回成片", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
                 // 预览 HDR 开关（iOS 玻璃胶囊，默认关）
                 Box(Modifier.align(Alignment.TopEnd).padding(10.dp).clip(RoundedCornerShape(16.dp))
-                    .background(Ios.glassBar).clickable { previewHdr = !previewHdr }
+                    .background(Ios.glassBar)
+                    .iosTap(pressScale = 0.94f, pressDim = 0.8f, haptic = true) { previewHdr = !previewHdr }
                     .padding(horizontal = 12.dp, vertical = 6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(if (previewHdr) "● HDR" else "○ HDR", color = if (previewHdr) Orange else Ios.label2, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -831,17 +1253,30 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 }
             }
             if (progress.any { it.active } || progress.any { !it.done } && session != 0L) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    progress.forEach { s ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(if (s.done) "●" else if (s.active) "◐" else "○", color = if (s.done) Orange else if (s.active) Ios.orangeLight else Ios.label4, fontSize = 12.sp)
-                            Text(s.label, color = if (s.done) Ios.blue else if (s.active) Ios.orangeLight else Ios.label4, fontSize = 8.sp)
-                        }
+                // [r13] 原来这里是 5 组「●/◐/○ + 8sp 小字」，横向 SpaceEvenly 摊满一行 ——
+                // 8sp 的汉字几乎读不出来，而且 5 列文字宽度不一，整行是"抖"的。
+                // 改成 Apple 常用的做法：一行状态文字（当前阶段 + 进度计数）+ 一条 2dp 细进度条，
+                // 信息量不减（还多了当前在做哪一步），占的高度反而更小，也不再左右跳。
+                val doneN = progress.count { it.done }
+                val activeLabel = progress.firstOrNull { it.active }?.label
+                    ?: progress.firstOrNull { !it.done }?.label ?: ""
+                val frac by animateFloatAsState(
+                    if (progress.isEmpty()) 0f else doneN.toFloat() / progress.size,
+                    fluidSpec(reduceMotion), label = "washFrac")
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("冲洗中 · $activeLabel", color = Ios.orangeLight, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.weight(1f))
+                        Text("$doneN/${progress.size}", color = Ios.label2, fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Box(Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(1.dp)).background(Ios.label4)) {
+                        Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(Orange))
                     }
                 }
             }
-            status?.let { Text(it, color = Ios.blue, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
-            Text("${labelOf(filmVariant)} · ${labelOf(printVariant)}", color = Ios.label2, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
+            status?.let { Text(it, color = Ios.label2, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
+            Text("${labelOf(filmVariant)} · ${if (scanFilm) "直扫底片" else labelOf(printVariant)}", color = Ios.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
             // 下半部分大框 = 内容区（胶片/相纸 + 格式/配光），统一圆角普通表面卡片
             Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp).clip(RoundedCornerShape(18.dp)).background(Ios.panel)) {
                 // iOS 分段控制（图二参考）：选中=白底黑字圆角胶囊，未选中=深色圆角灰字
@@ -858,7 +1293,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             thumbCache = thumbCache, fallbackBmp = photoBmp,
                             section = section, onSection = { section = it; thumbReq++ },
                             filmVariant = filmVariant, onFilmVariant = { filmVariant = it; renderTick++ },
-                            printVariant = printVariant, onPrintVariant = { printVariant = it; renderTick++ },
+                            printVariant = printVariant,
+                            // 点相纸 = 明确要印这张相纸，于是关掉直扫底片（上游同规则）
+                            onPrintVariant = { printVariant = it; if (scanFilm) scanFilm = false; renderTick++ },
+                            scanFilm = scanFilm, onScanFilm = { scanFilm = it; renderTick++ },
                             exposureEv = exposureEv, onEvChange = { exposureEv = it }, onEvCommit = { renderTick++ },
                             reduceMotion = reduceMotion,
                         )
@@ -886,6 +1324,43 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             onOverscanEdgeText = { if (it) forceNoEdgeText = false; overscanEdgeText = it; renderTick++ },
                             onReseed = { overscanCameraSeed = 1 + (Math.random() * 1e6).toInt(); overscanFrameSeed = 1 + (Math.random() * 1e6).toInt(); renderTick++ },
                             dateBack = dateBack, onDateBack = { dateBack = it }, onDateBackCommit = { renderTick++ },
+                            // [r11 第 3 批] 片边/日期补充
+                            edgeExtra = EdgeExtraCfg(
+                                fNumber = overscanFNumber, frameNumber = overscanFrameNumber,
+                                insetX = dateInsetX, insetY = dateInsetY,
+                            ),
+                            onEdgeExtra = { e ->
+                                overscanFNumber = e.fNumber; overscanFrameNumber = e.frameNumber
+                                dateInsetX = e.insetX; dateInsetY = e.insetY
+                            },
+                            onEdgeExtraCommit = { renderTick++ },
+                            // [r11 第 2 批] 几何。滑杆拖动只改值，松手才渲染。
+                            cropRatioIdx = cropRatioIdx, onCropRatio = { cropRatioIdx = it; renderTick++ },
+                            rotationDeg = rotationDeg, onRotation = { rotationDeg = it },
+                            onRotationCommit = { renderTick++ },
+                            quarterTurns = quarterTurns, onQuarterTurns = { quarterTurns = it; renderTick++ },
+                            flipH = flipH, onFlipH = { flipH = it; renderTick++ },
+                            flipV = flipV, onFlipV = { flipV = it; renderTick++ },
+                            // [r11 第 1 批] 暗房 / 相机：状态仍是各自独立的 var，这里组装成
+                            // Cfg 传进去，回调再写回 —— 不重构成大对象，避免动到已有渲染逻辑。
+                            darkroom = DarkroomCfg(
+                                exposure = printExposure, yShift = yFilterShift, mShift = mFilterShift,
+                                preflash = preflashExposure, glare = glareAmount,
+                                dirCouplers = dirCouplersAmount, halationScatter = halationScatter,
+                            ),
+                            onDarkroom = { d ->
+                                printExposure = d.exposure; yFilterShift = d.yShift; mFilterShift = d.mShift
+                                preflashExposure = d.preflash; glareAmount = d.glare
+                                dirCouplersAmount = d.dirCouplers; halationScatter = d.halationScatter
+                            },
+                            onDarkroomCommit = { renderTick++ },
+                            camera = CameraCfg(
+                                filter = cameraFilter, aeMethod = autoExposureMethod, lensBlur = lensBlurUm,
+                            ),
+                            onCamera = { c ->
+                                cameraFilter = c.filter; autoExposureMethod = c.aeMethod; lensBlurUm = c.lensBlur
+                            },
+                            onCameraCommit = { renderTick++ },
                             reduceMotion = reduceMotion,
                         )
                     }
@@ -893,26 +1368,29 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             }
             var showMore by remember { mutableStateOf(false) }
             // 底部工具栏 = 控制层，圆角毛玻璃卡片（与顶栏/按钮统一圆角语言）
+            //
+            // [r13] 三个工具从文字字形换成矢量图标 + 44dp 触控区；「导出」按钮加按下微缩。
+            // 原来「↺」离左边缘只有 16dp、图标本身可点面积 20dp 见方，是全界面最难点中的地方。
             Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp)) {
-                Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("↺", color = Color.White, fontSize = 20.sp, modifier = Modifier.clickable {
+                Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(start = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                ToolButton(Glyph.Undo, label = "重置参数") {
                     exposureEv = 0f; halationAmount = 1f; grainAmount = 1f; antihalationRemoved = false; formatIdx = 2
                     renderTick++
                     // 缩放/平移归位（流体）
                     animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
-                })
-                Spacer(Modifier.width(24.dp))
-                Text("…", color = Color.White, fontSize = 20.sp, modifier = Modifier.clickable { showMore = true })
-                Spacer(Modifier.width(24.dp))
-                Text("⧉", color = Color.White, fontSize = 20.sp, modifier = Modifier.clickable {
+                }
+                ToolButton(Glyph.More, label = "更多") { showMore = true }
+                ToolButton(Glyph.Copy, label = "复制成片") {
                     val bmp = preview
                     if (bmp != null) {
                         val r = Exporter.encodeAndSave(ctx, bmp, ExportFormat.PNG, "sRGB", 100, true, "copy", "Deyva 复制")
                         status = if (r.first) "已复制一份到相册" else "复制失败"
                     } else status = "暂无成片可复制"
-                })
+                }
                 Spacer(Modifier.weight(1f))
-                Box(Modifier.background(Orange, RoundedCornerShape(14.dp)).clickable { if (session != 0L) showExport = true }.padding(horizontal = 28.dp, vertical = 12.dp)) {
+                Box(Modifier.clip(RoundedCornerShape(14.dp)).background(if (session != 0L) Orange else Orange.copy(alpha = 0.35f))
+                    .iosTap(pressScale = 0.96f, pressDim = 0.88f) { if (session != 0L) showExport = true }
+                    .padding(horizontal = 28.dp, vertical = 12.dp)) {
                     Text("导出", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 }
                 }
@@ -923,10 +1401,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     text = {
                         Column {
                             // 分享当前成片（把预览编码为 JPEG 走系统分享）
-                            Text("分享当前成片", color = Ios.blue, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp).clickable {
+                            // [r13] 四个菜单项改成 46dp 整行、左对齐、发丝分隔线（iOS 动作表的样子）。
+                            // 原来是一串 13sp 的裸文字，行高只有 ~32dp、左侧缩进也不一致。
+                            MenuRow("分享当前成片") {
                                 showMore = false
                                 val p = preview
-                                if (p == null) { status = "还没有可分享的成片，请先冲洗照片"; return@clickable }
+                                if (p == null) { status = "还没有可分享的成片，请先冲洗照片"; return@MenuRow }
                                 Thread {
                                     runCatching {
                                         val f = File(ctx.cacheDir, "share_${System.currentTimeMillis()}.jpg")
@@ -942,24 +1422,72 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                     }.onFailure { e -> Diagnostics.log("share", "分享编码失败: ${e.message}") }
                                 }.start()
                                 status = "正在准备分享成片…"
-                            })
-                            Spacer(Modifier.height(2.dp))
-                            // 保存配方：记录当前胶片+相纸到"最近配方"
-                            Text("保存配方：${labelOf(filmVariant)} + ${labelOf(printVariant)}", color = Ios.blue, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp).clickable {
+                            }
+                            MenuDivider()
+                            // [r11] 配方落盘：起名 → 存 filesDir/recipes.json（原来只写内存字符串）
+                            MenuRow("保存配方…") {
                                 showMore = false
-                                savedRecipe = "已保存：${labelOf(filmVariant)} + ${labelOf(printVariant)}"
-                                status = "已保存配方：${labelOf(filmVariant)} + ${labelOf(printVariant)}"
-                            })
-                            Spacer(Modifier.height(2.dp))
-                            Text("关于 Deyva", color = Ios.blue, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp).clickable {
+                                showSaveRecipe = true
+                            }
+                            MenuDivider()
+                            // [r11] 我的配方：应用 / 改名 / 删除；进入前重读一次，避免多入口时列表陈旧
+                            MenuRow("我的配方（${recipes.size}）") {
                                 showMore = false
-                                status = "Deyva v0.8.89 · 移植自开源 spektrafilm 光谱物理引擎 · GPL-3.0"
-                            })
+                                recipes = RecipeStore.load(ctx)
+                                showRecipeList = true
+                            }
+                            MenuDivider()
+                            MenuRow("关于 Deyva") {
+                                showMore = false
+                                status = "Deyva v0.8.93 · 移植自开源 spektrafilm 光谱物理引擎 · GPL-3.0"
+                            }
                         }
                     },
                     confirmButton = { TextButton({ showMore = false }) { Text("关闭", color = Orange) } })
             }
         }
+    }
+
+    // ===== 配方对话框（r11 第 0 批）=====
+    if (showSaveRecipe) {
+        SaveRecipeDialog(
+            defaultName = "${labelOf(filmVariant)} + ${labelOf(printVariant)}",
+            onDismiss = { showSaveRecipe = false },
+            onSave = { name ->
+                val rec = RecipeStore.add(ctx, name, recipeSnapshot())
+                recipes = RecipeStore.load(ctx)
+                showSaveRecipe = false
+                status = if (rec != null) "已保存配方「${rec.name}」" else "保存配方失败（详见日志）"
+            },
+        )
+    }
+    if (showRecipeList) {
+        RecipeListDialog(
+            recipes = recipes,
+            onDismiss = { showRecipeList = false },
+            onApply = { r ->
+                status = if (applyRecipe(r.snapshot)) "已应用配方「${r.name}」" else "配方数据损坏，未应用"
+                showRecipeList = false
+            },
+            onRename = { r -> recipeRenameTarget = r },
+            onDelete = { r ->
+                RecipeStore.remove(ctx, r.id)
+                recipes = RecipeStore.load(ctx)
+                status = "已删除配方「${r.name}」"
+            },
+        )
+    }
+    recipeRenameTarget?.let { r ->
+        RenameRecipeDialog(
+            current = r.name,
+            onDismiss = { recipeRenameTarget = null },
+            onRename = { nn ->
+                RecipeStore.rename(ctx, r.id, nn)
+                recipes = RecipeStore.load(ctx)
+                recipeRenameTarget = null
+                status = "配方已改名为「$nn」"
+            },
+        )
     }
 
     if (showExport) {
@@ -1009,14 +1537,18 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     Column {
                         ExportPanel(
                             imgName = "IMG_${System.currentTimeMillis() / 1000 % 100000}", sourceW = sourceW, sourceH = sourceH,
-                            onExport = { fmt, color, sizeL, q, saveDest, onDone ->
+                            // [r11 第 4 批] 命名 token 的三份取值。直扫底片时相纸位写 film-scan：
+                            // 那份文件确实没有经过相纸，名字里不该出现纸名。
+                            srcName = srcName, filmName = labelOf(filmVariant),
+                            printName = if (scanFilm) "film-scan" else labelOf(printVariant),
+                            onExport = { fmt, color, sizeL, q, saveDest, stem, onDone ->
                                 val eng = engine; val sess = session
                                 if (eng == null || sess == 0L) { status = "引擎未就绪，无法导出"; onDone(); return@ExportPanel }
                                 exporting = true; exportOk = null
-                                exportInfo = "IMG_${System.currentTimeMillis() / 1000 % 100000}.${fmt.ext}"
+                                exportInfo = "$stem.${fmt.ext}"
                                 Thread {
                                     try {
-                                        Diagnostics.log("export", "开始导出 fmt=${fmt.label} color=$color size=$sizeL q=$q dest=$saveDest")
+                                        Diagnostics.log("export", "开始导出 fmt=${fmt.label} color=$color size=$sizeL q=$q dest=$saveDest stem=$stem")
                                         // [r5] 导出原来在裸线程里直接用主会话渲染，与预览渲染并发跑在
                                         // 同一个 VkDevice 上（GPU 挂起的一个来源）。收进闸门串行执行。
                                         val full = withEngineGate(60000L, "export full") {
@@ -1047,21 +1579,35 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                             }
                                         }
                                         setStep(3, true, false); setStep(4, false, true)
-                                        val name = "IMG_${System.currentTimeMillis() / 1000 % 100000}"
+                                        // [r11 第 4 批] 文件名由命名 token 拼出来（原片名/胶片/相纸/日期），
+                                        // 不再是 "IMG_秒数"。重名时 Exporter 会在文件目录里自动加 _2，
+                                        // 相册那边由 MediaStore 自己去重 —— 都不会静默覆盖上一张。
+                                        val name = stem
+                                        // [r11 第 4 批] 配方详情 + 继承的拍摄信息，两条保存路径共用
+                                        // （共享出去的也是成片，凭什么不带 EXIF）。EXIF 是旁路信息，
+                                        // 永远不进引擎；读不到源片就退回"只写成片标签"的老行为。
+                                        val nowS = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date())
+                                        val meta = buildString {
+                                            append("胶片: ${labelOf(filmVariant)}")
+                                            append(if (scanFilm) " · 直扫底片（未经相纸）" else " · 相纸: ${labelOf(printVariant)}")
+                                            append("\n曝光: ${"%.1f".format(exposureEv)} EV")
+                                            append("\n颗粒: ${"%.2f".format(grainAmount)}×")
+                                            append("\n光晕: ${"%.2f".format(halationAmount)}×")
+                                            append("\n移除防光晕层: ${if (antihalationRemoved) "是" else "否"}")
+                                            append("\n色彩: $color")
+                                            append("\n尺寸: ${out.width}×${out.height}")
+                                            append("\n冲洗于: $nowS")
+                                        }
+                                        val srcExif = ExifInherit.read(ctx, srcUri)
+                                        Diagnostics.log("export", "继承源片 EXIF ${srcExif.size} 条 ${srcExif.keys.take(6)}")
                                         if (saveDest == 2) {
                                             // 共享：编码到缓存文件后调系统分享，不落相册/文件
                                             val f = File(ctx.cacheDir, "$name.${fmt.ext}")
                                             val hb = hdrBytes
                                             val ok = runCatching {
-                                                val bos = ByteArrayOutputStream()
-                                                if (hb != null) bos.write(hb)
-                                                else when (fmt) {
-                                                    ExportFormat.JPEG -> out.compress(Bitmap.CompressFormat.JPEG, q, bos)
-                                                    ExportFormat.PNG -> out.compress(Bitmap.CompressFormat.PNG, 100, bos)
-                                                    ExportFormat.TIFF -> { bos.write(Exporter.tiffBytes(out, 16)); true }
-                                                    ExportFormat.UHDR_JPEG -> true
-                                                }
-                                                FileOutputStream(f).use { it.write(bos.toByteArray()) }
+                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, color, q, meta, srcExif)
+                                                    ?: error("编码失败"))
+                                                FileOutputStream(f).use { it.write(bytes) }
                                             }.isSuccess
                                             setStep(4, true, false)
                                             Diagnostics.log("export", "共享编码 ok=$ok 实际格式=${fmt.ext} ${out.width}x${out.height}")
@@ -1088,9 +1634,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                                 exportOk = ok
                                                 status = if (ok) "已导出 HDR JPEG（${out.width}×${out.height}）" else "导出失败"
                                             } else {
-                                                val nowS = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date())
-                                                val meta = "胶片: ${labelOf(filmVariant)} · 相纸: ${labelOf(printVariant)}\n曝光: ${"%.1f".format(exposureEv)} EV\n颗粒: ${"%.2f".format(grainAmount)}×\n光晕: ${"%.2f".format(halationAmount)}×\n移除防光晕层: ${if (antihalationRemoved) "是" else "否"}\n色彩: $color\n尺寸: ${out.width}×${out.height}\n冲洗于: $nowS"
-                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, color, q, saveDest == 0, name, meta)
+                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, color, q, saveDest == 0, name, meta, srcExif)
                                                 setStep(4, true, false)
                                                 Diagnostics.log("export", "保存 ok=$ok 实际格式=$actualExt ${out.width}x${out.height}")
                                                 val dest = if (saveDest == 0) "照片" else "文件"
@@ -1144,17 +1688,76 @@ fun labelOf(variantId: String): String =
 @Composable
 fun TopNav(tab: Int, onPickPhoto: () -> Unit, onDevelop: () -> Unit, onEdit: () -> Unit, onDiagnose: () -> Unit, onGallery: () -> Unit) {
     // 顶部导航 = 控制层，圆角毛玻璃卡片（与内部圆角按钮统一圆角语言，符合 iOS 悬浮玻璃栏）
+    //
+    // [r13] 三处手感问题一次修掉：
+    //  1. 触控区：原来是 13~16sp 的裸 Text 直接 clickable，实际可点高度只有 ~20dp，
+    //     Apple 最小 44dp —— 拇指点"编辑"经常点到预览图上。现在每个入口包一层 44dp 高的
+    //     Box（宽度按文字自然宽度 + 水平内边距），视觉位置不变、可点面积翻倍。
+    //  2. 按下反馈：改成 iOS 导航栏那种"整块变暗"，没有 Material 涟漪。
+    //  3. 主/次分层：照片·冲洗·编辑是主操作（16sp），相册·诊断是次操作（13sp），
+    //     组间距由 12dp 收到 6dp + 组间 16dp，右手拇指不用横跨整条栏。
     Column(Modifier.fillMaxWidth().padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 4.dp)) {
-        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("照片", color = Color.White, fontSize = 16.sp, modifier = Modifier.clickable { onPickPhoto() })
-            Spacer(Modifier.width(24.dp))
-            Text("冲洗", color = if (tab == 0) Orange else Color.White, fontSize = 16.sp, fontWeight = if (tab == 0) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.clickable { onDevelop() })
-            Text("编辑", color = if (tab == 1) Orange else Color.White, fontSize = 16.sp, fontWeight = if (tab == 1) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.padding(start = 20.dp).clickable { onEdit() })
+        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            NavText("照片", Color.White, 16.sp, FontWeight.Normal) { onPickPhoto() }
+            Spacer(Modifier.width(2.dp))
+            NavText("冲洗", if (tab == 0) Orange else Color.White, 16.sp,
+                if (tab == 0) FontWeight.Bold else FontWeight.Normal) { onDevelop() }
+            NavText("编辑", if (tab == 1) Orange else Color.White, 16.sp,
+                if (tab == 1) FontWeight.Bold else FontWeight.Normal) { onEdit() }
             Spacer(Modifier.weight(1f))
-            Text("相册", color = Orange, fontSize = 13.sp, modifier = Modifier.clickable { onGallery() })
-            Text(" 诊断", color = Ios.blue, fontSize = 13.sp, modifier = Modifier.clickable { onDiagnose() })
+            NavText("相册", Orange, 13.sp, FontWeight.Medium) { onGallery() }
+            NavText("诊断", Ios.label2, 13.sp, FontWeight.Normal) { onDiagnose() }
         }
     }
+}
+
+// 顶栏里的一个文字入口：44dp 高触控区 + 按下变暗（不缩，和 iOS 导航栏文字按钮一致）
+@Composable
+private fun NavText(
+    label: String, color: Color, size: androidx.compose.ui.unit.TextUnit, weight: FontWeight,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.height(44.dp).clip(RoundedCornerShape(10.dp))
+            .iosTap(pressDim = 0.45f) { onClick() }
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = color, fontSize = size, fontWeight = weight)
+    }
+}
+
+// 底栏里的一个图标按钮：44×44 触控区 + 按下微缩 + 无障碍标签
+// （图标是 Canvas 画的，读屏软件拿不到名字，所以必须显式给 contentDescription）
+@Composable
+private fun ToolButton(glyph: Glyph, label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(44.dp).clip(CircleShape)
+            .iosTap(pressScale = 0.92f, pressDim = 0.55f) { onClick() }
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        GlyphIcon(glyph, Color.White, 22.dp)
+    }
+}
+
+// 「更多」菜单里的一行（r13）：46dp 整行、左对齐、按下整行变暗 —— iOS 动作表的标准形态
+@Composable
+private fun MenuRow(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth().height(46.dp)
+            .iosTap(pressDim = 0.5f) { onClick() }
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(label, color = Ios.label1, fontSize = 15.sp)
+    }
+}
+
+// 菜单行之间的发丝线（8% 白，和 iOS 分隔线强度接近；两端留 4dp 缩进）
+@Composable
+private fun MenuDivider() {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 4.dp).height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 }
 
 @Composable
@@ -1163,6 +1766,7 @@ fun FilmPaperTab(
     section: Int, onSection: (Int) -> Unit,
     filmVariant: String, onFilmVariant: (String) -> Unit,
     printVariant: String, onPrintVariant: (String) -> Unit,
+    scanFilm: Boolean, onScanFilm: (Boolean) -> Unit,
     exposureEv: Float, onEvChange: (Float) -> Unit, onEvCommit: () -> Unit,
     reduceMotion: Boolean,
 ) {
@@ -1178,22 +1782,26 @@ fun FilmPaperTab(
             selected = section,
             options = listOf("胶片·全部" to 0, "相纸·全部" to 1),
             onSelect = { onSection(it); series = "全部" },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+            reduceMotion = reduceMotion,
         )
         // 品牌系列 chips（第三层分组）——胶囊式，字号加大、点按区加大，避免误触
+        // [r13] 加按下反馈 + 轻触觉：此前点 chip 毫无反馈，只有画面变化，很容易重复点。
         LazyRow(Modifier.padding(top = 6.dp), contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
-                Box(Modifier.clip(RoundedCornerShape(18.dp))
+                Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { series = "全部" }
+                    .clip(RoundedCornerShape(18.dp))
                     .background(if (series == "全部") Orange else Ios.panel)
-                    .clickable { series = "全部" }.padding(horizontal = 16.dp, vertical = 9.dp)) {
+                    .padding(horizontal = 16.dp, vertical = 9.dp)) {
                     Text("全部", color = if (series == "全部") Color.White else Ios.label2, fontSize = 13.sp,
                          fontWeight = if (series == "全部") androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
                 }
             }
             items(groups, key = { it.name }) { g ->
-                Box(Modifier.clip(RoundedCornerShape(18.dp))
+                Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { series = g.name }
+                    .clip(RoundedCornerShape(18.dp))
                     .background(if (series == g.name) Orange else Ios.panel)
-                    .clickable { series = g.name }.padding(horizontal = 16.dp, vertical = 9.dp)) {
+                    .padding(horizontal = 16.dp, vertical = 9.dp)) {
                     Text(g.name, color = if (series == g.name) Color.White else Ios.label2, fontSize = 13.sp,
                          fontWeight = if (series == g.name) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
                 }
@@ -1202,7 +1810,7 @@ fun FilmPaperTab(
         // 型号网格缩略图（厚片 + 型号名）—— weight 占满剩余空间，给预览框更多位置；滑杆固定在底部
         if (variants.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("该系列暂无型号", color = Ios.label3, fontSize = 11.sp)
+                Text("该系列暂无型号", color = Ios.label2, fontSize = 12.sp)
             }
         } else {
             Box(Modifier.weight(1f)) {
@@ -1219,18 +1827,24 @@ fun FilmPaperTab(
                     val bg by animateColorAsState(if (sel) Ios.panelRaised else Ios.panel, fluidSpec(reduceMotion))
                     val borderW by animateDpAsState(if (sel) 1.5.dp else 0.dp, fluidSpec(reduceMotion))
                     val borderC by animateColorAsState(if (sel) Orange else Color.Transparent, fluidSpec(reduceMotion))
-                    val cardScale by animateFloatAsState(if (sel) 1.06f else 1f, fluidSpec(reduceMotion))
+                    // 选中"弹起"是位移动画，用带一点过冲的 livelySpec；描边/底色用临界阻尼，不能抖
+                    val cardScale by animateFloatAsState(if (sel) 1.06f else 1f, livelySpec(reduceMotion))
                     Column(
-                        Modifier.padding(3.dp).clip(RoundedCornerShape(12.dp)).graphicsLayer { scaleX = cardScale; scaleY = cardScale }
+                        Modifier.padding(3.dp)
+                            // [r13] 按压层放在最外层：这样整张卡（含底色/描边）一起被按下去，而不是只有缩略图缩
+                            .iosTap(pressScale = 0.95f, pressDim = 0.9f, haptic = true, onClick = onClick)
+                            .clip(RoundedCornerShape(12.dp)).graphicsLayer { scaleX = cardScale; scaleY = cardScale }
                             .background(bg)
                             .border(borderW, borderC, RoundedCornerShape(12.dp))
-                            .clickable(onClick = onClick).padding(5.dp),
+                            .padding(5.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         // key 与渲染一致：胶片区=「胶片@当前相纸」，相纸区=「当前胶片@相纸」，保证缩略图反映当前组合
                         Thumb(thumbCache, fallbackBmp, if (section == 0) "${v.id}@$printVariant" else "$filmVariant@${v.id}", 52)
                         Spacer(Modifier.height(3.dp))
-                        Text(v.label, color = if (sel) Orange else Color.White, fontSize = 9.sp, maxLines = 1, textAlign = TextAlign.Center)
+                        // [r13] 9sp → 10sp：9sp 的汉字在 4 列网格里几乎只能靠猜，10.5sp 是下限
+                        Text(v.label, color = if (sel) Orange else Color.White, fontSize = 10.sp, lineHeight = 12.sp,
+                             maxLines = 1, textAlign = TextAlign.Center)
                     }
                 }
             }
@@ -1239,6 +1853,20 @@ fun FilmPaperTab(
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Ios.panel))))
         }
         }
+        // [r11 第 4 批] 直扫底片（上游「No Print Profile」）：跳过印相纸，直接看冲好的
+        // 底片（负片带橙色片基 mask，反转片是正像）。只在相纸页给入口 —— 它替代的正是
+        // 相纸这一格；点任一相纸即自动关闭（上游 selectPrintStock 里也是 p.scanFilm=false），
+        // 所以它不构成独立于「胶片 × 相纸」之外的第五层状态。
+        if (section == 1) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("直扫底片 No Print", color = Color.White, fontSize = 12.sp)
+                    Text(if (scanFilm) "正在看底片本身 · 点任一相纸即关闭" else "跳过相纸，直接看冲好的底片",
+                        color = if (scanFilm) Orange else Ios.label2, fontSize = 10.sp)
+                }
+                Switch(checked = scanFilm, onCheckedChange = onScanFilm)
+            }
+        }
         // 胶片曝光滑杆 —— 固定贴在底部，缩略图网格用尽上方空间（苹果式刻度条：当前刻度上浮 + 跨刻度震动）
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 0.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("胶片曝光", color = Color.White, fontSize = 12.sp)
@@ -1246,6 +1874,7 @@ fun FilmPaperTab(
         }
         TickerSlider(value = exposureEv, onValueChange = onEvChange, onValueChangeFinished = onEvCommit,
             valueRange = -3f..3f, snapStep = 0.25f, majorStep = 1f, reduceMotion = reduceMotion,
+            default = 0f,
             modifier = Modifier.padding(horizontal = 14.dp))
     }
 }
@@ -1276,6 +1905,17 @@ fun FormatTab(
     overscanCarrier: String, onOverscanCarrier: (String) -> Unit,
     overscanEdgeText: Boolean, onOverscanEdgeText: (Boolean) -> Unit,
     dateBack: DateBackCfg, onDateBack: (DateBackCfg) -> Unit, onDateBackCommit: () -> Unit,
+    // [r11 第 3 批] 片边/日期补充：光圈、帧号、日期内缩
+    edgeExtra: EdgeExtraCfg, onEdgeExtra: (EdgeExtraCfg) -> Unit, onEdgeExtraCommit: () -> Unit,
+    // [r11 第 2 批] 几何：裁剪 / 拉直 / 转向 / 翻转（片边开启时整体锁住）
+    cropRatioIdx: Int, onCropRatio: (Int) -> Unit,
+    rotationDeg: Float, onRotation: (Float) -> Unit, onRotationCommit: () -> Unit,
+    quarterTurns: Int, onQuarterTurns: (Int) -> Unit,
+    flipH: Boolean, onFlipH: (Boolean) -> Unit,
+    flipV: Boolean, onFlipV: (Boolean) -> Unit,
+    // [r11 第 1 批] 暗房放大机 + 相机侧 + 胶片细节强度
+    darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
+    camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
     onReseed: () -> Unit,
     reduceMotion: Boolean,
 ) {
@@ -1283,10 +1923,75 @@ fun FormatTab(
         Row(Modifier.padding(horizontal = 12.dp)) {
             FORMATS.forEachIndexed { i, f ->
                 val active = i == formatIdx
-                Column(Modifier.padding(end = 8.dp).border(if (active) 2.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(12.dp))
-                    .clickable { onFormat(i) }.padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(Modifier.padding(end = 8.dp)
+                    .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onFormat(i) }
+                    .border(if (active) 2.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(f, color = if (active) Orange else Color.White, fontSize = 11.sp, textAlign = TextAlign.Center)
                 }
+            }
+        }
+
+        // ---- 画幅：裁剪 / 拉直 / 转向 / 翻转（r11 第 2 批）----
+        // 片边开启时整段锁住：画框由片门比例决定，插入裁剪/旋转会让"先裁到片门"
+        // 的前提失效（r1 画面破损的同一雷区）。上游 CropSection 也是这么锁的。
+        HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Ios.label4)
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("画幅", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.weight(1f))
+            if (overscanActive) Text("片边锁定中", color = Ios.label3, fontSize = 11.sp)
+        }
+        if (overscanActive) {
+            Text("片边开启时画面按片门比例装框；关掉片边才能裁剪与拉直",
+                color = Ios.label3, fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+        } else {
+            // 裁剪比例
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+                CROP_RATIOS.forEachIndexed { i, (label, _) ->
+                    val active = cropRatioIdx == i
+                    Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
+                        modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
+                            .background(if (active) Ios.panelRaised else Color.Transparent)
+                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
+                            .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onCropRatio(i) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp))
+                }
+            }
+            // 拉直：±15° 够手机拍照用；computeCrop 会随角度自动收缩，四角不会拉伸
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("拉直", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Text("%+.1f°".format(rotationDeg), color = Color.White, fontSize = 13.sp)
+            }
+            TickerSlider(
+                value = rotationDeg, onValueChange = onRotation, onValueChangeFinished = onRotationCommit,
+                valueRange = -15f..15f, snapStep = 0.5f, majorStep = 5f, reduceMotion = reduceMotion,
+                default = 0f,
+                modifier = Modifier.padding(horizontal = 12.dp))
+            // 90° 转向
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("转向", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.width(12.dp))
+                listOf(0 to "0°", 1 to "90°", 2 to "180°", 3 to "270°").forEach { (turns, label) ->
+                    val active = quarterTurns == turns
+                    Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
+                        modifier = Modifier.padding(end = 6.dp).clip(RoundedCornerShape(9.dp))
+                            .background(if (active) Ios.panelRaised else Color.Transparent)
+                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(9.dp))
+                            .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onQuarterTurns(turns) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp))
+                }
+            }
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("水平翻转", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Switch(checked = flipH, onCheckedChange = onFlipH)
+            }
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("垂直翻转", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Switch(checked = flipV, onCheckedChange = onFlipV)
             }
         }
         Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1300,6 +2005,7 @@ fun FormatTab(
         }
         TickerSlider(value = grain, onValueChange = onGrainChange, onValueChangeFinished = onGrainCommit,
             valueRange = 0f..2f, snapStep = 0.1f, majorStep = 0.5f, reduceMotion = reduceMotion,
+            default = 1f,
             modifier = Modifier.padding(horizontal = 12.dp))
         Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("光晕", color = Color.White, fontSize = 13.sp)
@@ -1307,6 +2013,7 @@ fun FormatTab(
         }
         TickerSlider(value = halation, onValueChange = onHalationChange, onValueChangeFinished = onHalationCommit,
             valueRange = 0f..4f, snapStep = 0.2f, majorStep = 1f, reduceMotion = reduceMotion,
+            default = 1f,
             modifier = Modifier.padding(horizontal = 12.dp))
 
         // ---- 片边（Overscan，引擎真实实现）----
@@ -1317,8 +2024,13 @@ fun FormatTab(
             Switch(checked = overscanActive, onCheckedChange = onOverscanActive)
         }
         if (overscanActive) {
-            // 格式（开源 kFormats 的常用子集，完整标识、不缩写）
-            val osFormats = listOf("135", "135 Half", "120 6×6", "120 6×7", "120 6×9", "120 6×12")
+            // [r11 第 3 批] 从 6 种补到引擎全部 10 种（kFormats）。少了 4 种时，
+            // osBestFormat 自动匹配可能选中 UI 上根本没有的格式，胶囊整排没有高亮项。
+            // 比例都已在 osGateRatio / osFormatAspect 里写好，这里只是把入口放出来。
+            val osFormats = listOf(
+                "135", "135 Half", "135 宽幅",
+                "120 6×4.5", "120 6×6", "120 6×7", "120 6×8", "120 6×9", "120 6×12", "120 6×17",
+            )
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
                 osFormats.forEach { f ->
                     val active = overscanFormat == osFormatKey(f)
@@ -1326,7 +2038,8 @@ fun FormatTab(
                         modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
                             .background(if (active) Ios.panelRaised else Color.Transparent)
                             .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
-                            .clickable { onOverscanFormat(osFormatKey(f)) }.padding(horizontal = 12.dp, vertical = 7.dp))
+                            .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onOverscanFormat(osFormatKey(f)) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp))
                 }
             }
             // 片边雾（卷筒边缘的雾化曝光）
@@ -1336,6 +2049,7 @@ fun FormatTab(
             }
             TickerSlider(value = overscanFog, onValueChange = onOverscanFog, onValueChangeFinished = onOverscanFogCommit,
                 valueRange = 0f..4f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+                default = 1f,
                 modifier = Modifier.padding(horizontal = 12.dp))
             // 漏光（卷筒漏光）
             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1344,6 +2058,7 @@ fun FormatTab(
             }
             TickerSlider(value = overscanLeaks, onValueChange = onOverscanLeaks, onValueChangeFinished = onOverscanLeaksCommit,
                 valueRange = 0f..4f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+                default = 0f,
                 modifier = Modifier.padding(horizontal = 12.dp))
             // 片门 / 齿孔 / 载体（开源 gate 族 / holes / carrier 枚举）
             OverscanSegRow("片门 Gate", listOf("auto", "square", "rounded", "eared", "shouldered", "kicked"),
@@ -1359,6 +2074,36 @@ fun FormatTab(
                 Spacer(Modifier.weight(1f))
                 Switch(checked = overscanEdgeText, onCheckedChange = onOverscanEdgeText)
             }
+            // [r11 第 3 批] 光圈：印在边码里（真实胶片边上有镜头光圈记录）。
+            // 用胶囊因为光圈是离散档位；最左「不印」= 0，与引擎语义一致。
+            Text("光圈", color = Ios.label2, fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+                F_STOPS.forEach { f ->
+                    val active = kotlin.math.abs(edgeExtra.fNumber - f) < 0.05f
+                    Text(if (f == 0f) "不印" else "f/${if (f % 1f == 0f) f.toInt().toString() else f.toString()}",
+                        color = if (active) Orange else Color.White, fontSize = 12.sp,
+                        modifier = Modifier.padding(end = 6.dp).clip(RoundedCornerShape(9.dp))
+                            .background(if (active) Ios.panelRaised else Color.Transparent)
+                            .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(9.dp))
+                            .clickable { onEdgeExtra(edgeExtra.copy(fNumber = f)); onEdgeExtraCommit() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp))
+                }
+            }
+            // 帧号：0 = 继续用随机种子（每次「换卷」自动变），指定后固定印这一格
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("起始帧号", color = Color.White, fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Text(if (edgeExtra.frameNumber <= 0) "随机" else "${edgeExtra.frameNumber}",
+                    color = Color.White, fontSize = 13.sp)
+            }
+            TickerSlider(
+                value = edgeExtra.frameNumber.toFloat(),
+                onValueChange = { onEdgeExtra(edgeExtra.copy(frameNumber = it.toInt())) },
+                onValueChangeFinished = onEdgeExtraCommit,
+                valueRange = 0f..40f, snapStep = 1f, majorStep = 5f, reduceMotion = reduceMotion,
+                default = 0f,
+                modifier = Modifier.padding(horizontal = 12.dp))
             Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("随机种子 Reseed", color = Color.White, fontSize = 13.sp)
                 Spacer(Modifier.weight(1f))
@@ -1397,25 +2142,203 @@ fun FormatTab(
             }
             TickerSlider(value = dateBack.size, onValueChange = { onDateBack(dateBack.copy(size = it)) },
                 onValueChangeFinished = onDateBackCommit, valueRange = 0.4f..3f, snapStep = 0.1f, majorStep = 1f,
-                reduceMotion = reduceMotion, modifier = Modifier.padding(horizontal = 12.dp))
+                reduceMotion = reduceMotion, default = 1f, modifier = Modifier.padding(horizontal = 12.dp))
             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("浓度 EV", color = Color.White, fontSize = 13.sp)
                 Spacer(Modifier.weight(1f)); Text("%+.1f".format(dateBack.ev), color = Color.White, fontSize = 13.sp)
             }
             TickerSlider(value = dateBack.ev, onValueChange = { onDateBack(dateBack.copy(ev = it)) },
                 onValueChangeFinished = onDateBackCommit, valueRange = -2f..8f, snapStep = 0.5f, majorStep = 2f,
-                reduceMotion = reduceMotion, modifier = Modifier.padding(horizontal = 12.dp))
+                reduceMotion = reduceMotion, default = 3.5f, modifier = Modifier.padding(horizontal = 12.dp))
+            // [r11 第 3 批] 印字距画框边缘的距离（仅「画面内」位置有效；齿孔间由版面排）。
+            // 引擎默认 3.0 / 2.4 mm，滑到 0 就贴边。
+            if (dateBack.placement == "frame") {
+                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("距边·横", color = Color.White, fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("%.1f mm".format(edgeExtra.insetX), color = Color.White, fontSize = 13.sp)
+                }
+                TickerSlider(
+                    value = edgeExtra.insetX,
+                    onValueChange = { onEdgeExtra(edgeExtra.copy(insetX = it)) },
+                    onValueChangeFinished = onEdgeExtraCommit,
+                    valueRange = 0f..15f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+                    default = 3f,
+                    modifier = Modifier.padding(horizontal = 12.dp))
+                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("距边·纵", color = Color.White, fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("%.1f mm".format(edgeExtra.insetY), color = Color.White, fontSize = 13.sp)
+                }
+                TickerSlider(
+                    value = edgeExtra.insetY,
+                    onValueChange = { onEdgeExtra(edgeExtra.copy(insetY = it)) },
+                    onValueChangeFinished = onEdgeExtraCommit,
+                    valueRange = 0f..15f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+                    default = 2.4f,
+                    modifier = Modifier.padding(horizontal = 12.dp))
+            }
         }
+
+        // ---- 暗房放大机（r11 第 1 批）----
+        // 真实暗房：同一张底片，换相纸、拨放大机滤色片，颜色差很多 —— 这是胶片模拟
+        // 最有质感的一段，比再多几种胶片更有用。
+        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
+        Text("暗房放大机", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+        Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
+            color = Ios.label2, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp))
+        // 亮度：引擎的 print_exposure 是「少曝光更亮」，这里换算成摄影习惯的「档」，
+        // 往右更亮。+1 档 = 印相曝光减半（2^-1）。
+        val brightStops = (-Math.log(darkroom.exposure.toDouble()) / Math.log(2.0)).toFloat()
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("亮度", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%+.1f 档".format(brightStops), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = brightStops.coerceIn(-2f, 2f),
+            onValueChange = { onDarkroom(darkroom.copy(exposure = Math.pow(2.0, -it.toDouble()).toFloat())) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = -2f..2f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+            default = 0f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+        // 黄 / 品红：二色性放大机头的两根轴。加黄 → 相更蓝，加品红 → 相更绿（引擎实测）。
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("黄滤片", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%+.2f → 更蓝".format(darkroom.yShift), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = darkroom.yShift,
+            onValueChange = { onDarkroom(darkroom.copy(yShift = it)) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = -1f..1f, snapStep = 0.05f, majorStep = 0.5f, reduceMotion = reduceMotion,
+            default = 0f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("品红滤片", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%+.2f → 更绿".format(darkroom.mShift), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = darkroom.mShift,
+            onValueChange = { onDarkroom(darkroom.copy(mShift = it)) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = -1f..1f, snapStep = 0.05f, majorStep = 0.5f, reduceMotion = reduceMotion,
+            default = 0f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+        // 预闪：印画面前先给相纸一次均匀曝光，抬暗部。有用区间只有 0…0.03，
+        // 所以显示成 ×100（0…3），否则滑杆前 3% 就走完了全部有用范围。
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("预闪", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%.2f".format(darkroom.preflash * 100f), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = (darkroom.preflash * 100f).coerceIn(0f, 3f),
+            onValueChange = { onDarkroom(darkroom.copy(preflash = it / 100f)) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = 0f..3f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+            default = 0f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+
+        // ---- 胶片细节强度（r11 第 1 批）----
+        // 引擎里这三项默认都是开的、强度 1.0；以前宿主一个都没下发，只能用默认值。
+        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
+        Text("胶片细节", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("相纸光泽", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%.2f×".format(darkroom.glare), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = darkroom.glare, onValueChange = { onDarkroom(darkroom.copy(glare = it)) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = 0f..3f, snapStep = 0.05f, majorStep = 1f, reduceMotion = reduceMotion,
+            default = 1f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("定向成色耦合", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%.2f×".format(darkroom.dirCouplers), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = darkroom.dirCouplers, onValueChange = { onDarkroom(darkroom.copy(dirCouplers = it)) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = 0f..4f, snapStep = 0.1f, majorStep = 1f, reduceMotion = reduceMotion,
+            default = 1f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("光晕散射", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%.2f×".format(darkroom.halationScatter), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = darkroom.halationScatter, onValueChange = { onDarkroom(darkroom.copy(halationScatter = it)) },
+            onValueChangeFinished = onDarkroomCommit,
+            valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f, reduceMotion = reduceMotion,
+            default = 1f,
+            modifier = Modifier.padding(horizontal = 12.dp))
+
+        // ---- 相机（r11 第 1 批）----
+        // 这三项都是「拍照时」的设定：滤色片改变进入镜头的光谱，测光决定自动曝光的
+        // 算法，镜头虚化模拟老镜头的像差。改它们要重冲负片（比改暗房慢）。
+        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Ios.label4)
+        Text("相机", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+        Text("镜头滤色片", color = Ios.label2, fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+            CAMERA_FILTERS.forEach { (id, label) ->
+                val active = camera.filter == id
+                Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
+                    modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
+                        .background(if (active) Ios.panelRaised else Color.Transparent)
+                        .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
+                        .clickable { onCamera(camera.copy(filter = id)); onCameraCommit() }
+                        .padding(horizontal = 12.dp, vertical = 7.dp))
+            }
+        }
+        Text("测光方式", color = Ios.label2, fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+            AE_METHODS.forEach { (id, label) ->
+                val active = camera.aeMethod == id
+                Text(label, color = if (active) Orange else Color.White, fontSize = 12.sp,
+                    modifier = Modifier.padding(end = 8.dp).clip(RoundedCornerShape(10.dp))
+                        .background(if (active) Ios.panelRaised else Color.Transparent)
+                        .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(10.dp))
+                        .clickable { onCamera(camera.copy(aeMethod = id)); onCameraCommit() }
+                        .padding(horizontal = 12.dp, vertical = 7.dp))
+            }
+        }
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("镜头虚化", color = Color.White, fontSize = 13.sp)
+            Spacer(Modifier.weight(1f))
+            Text("%.0f µm".format(camera.lensBlur), color = Color.White, fontSize = 13.sp)
+        }
+        TickerSlider(
+            value = camera.lensBlur, onValueChange = { onCamera(camera.copy(lensBlur = it)) },
+            onValueChangeFinished = onCameraCommit,
+            valueRange = 0f..200f, snapStep = 5f, majorStep = 50f, reduceMotion = reduceMotion,
+            default = 0f,
+            modifier = Modifier.padding(horizontal = 12.dp))
     }
 }
 
 // 片边格式显示名 -> 引擎 kFormats 键
 private fun osFormatKey(label: String): String = when (label) {
     "135 Half" -> "135_half"
+    "135 宽幅" -> "135_xpan"
+    "120 6×4.5" -> "120_645"
     "120 6×6" -> "120_6x6"
     "120 6×7" -> "120_6x7"
+    "120 6×8" -> "120_6x8"
     "120 6×9" -> "120_6x9"
     "120 6×12" -> "120_6x12"
+    "120 6×17" -> "120_6x17"
     else -> label.lowercase()
 }
 
@@ -1457,6 +2380,74 @@ data class DateBackCfg(
     val size: Float = 1f,             // 0.4…3，相对基准字号
     val ev: Float = 3.5f,             // −2…8，印字的曝光量（浓淡）
 )
+
+/**
+ * 暗房（放大机 + 胶片细节强度）。r11 第 1 批。
+ *
+ * 默认值全部与引擎默认一致（print_exposure=1、滤片=0、预闪=0、
+ * glare/dir_couplers/scatter=1.0），所以「一进 App 不动它」的出片与 r10 完全相同。
+ *
+ * 前 4 项是 PRINT 层里**不需要重建管线**的字段（params.cpp:36-38 的判定函数），
+ * 滑杆拖动只会重印相纸；后 3 项分别是 PRINT 的 glare 与 SHOOT 的 dir_couplers /
+ * halation.scatter，改后 2 项仍要重冲（但滑杆松手才提交，可接受）。
+ */
+data class DarkroomCfg(
+    val exposure: Float = 1f,        // print_exposure 0.05…20（引擎是反的：少曝光更亮）
+    val yShift: Float = 0f,          // y_filter_shift −1…1（黄滤片 → 更蓝的相）
+    val mShift: Float = 0f,          // m_filter_shift −1…1（品红滤片 → 更绿的相）
+    val preflash: Float = 0f,        // preflash_exposure 0…1，有用区间 0…0.03，UI 用 ×100
+    val glare: Float = 1f,           // glare_amount 1…30 的「倍数」语义：这里 0…3
+    val dirCouplers: Float = 1f,     // dir_couplers_amount 0…4
+    val halationScatter: Float = 1f, // halation_scatter_amount 0…1
+)
+
+/** 相机侧（r11 第 1 批）。滤片与测光都是 SHOOT 非 live：改一次要重冲负片。 */
+data class CameraCfg(
+    val filter: String = "",              // "" = 无；w8…w58 见 CAMERA_FILTERS
+    // 必须是引擎默认值 "center_weighted"（params.hpp:325）：换成别的会让 solve()
+    // 的测光结果变化，等于一进 App 就改掉了现有出片的曝光。
+    val aeMethod: String = "center_weighted",
+    val lensBlur: Float = 0f,             // lens_blur_um 0…200
+)
+
+// Kodak Wratten 相机滤色片（engine/src/core/camera_filters.hpp 的实际光谱表）
+val CAMERA_FILTERS: List<Pair<String, String>> = listOf(
+    "" to "无",
+    "w8" to "黄 No.8",
+    "w11" to "黄绿 No.11",
+    "w12" to "深黄 No.12",
+    "w15" to "深橙 No.15",
+    "w21" to "橙 No.21",
+    "w25" to "红 No.25",
+    "w47" to "蓝 No.47",
+    "w58" to "绿 No.58",
+)
+
+// 测光方式（params.cpp:361-366 的合法值）。第一个是引擎默认，保持现状用。
+val AE_METHODS: List<Pair<String, String>> = listOf(
+    "center_weighted" to "平均·加权（默认）",
+    "balanced" to "均衡",
+    "center" to "中央重点",
+    "average" to "平均",
+    "median" to "中值",
+    "protect_highlights" to "保高光",
+    "protect_shadows" to "保暗部",
+)
+
+/**
+ * 片边 / 日期的补充参数（r11 第 3 批）。默认值全部与引擎默认一致，
+ * 所以「一进 App 不动它」的片边输出与 r8 修好的版本完全相同。
+ */
+data class EdgeExtraCfg(
+    val fNumber: Float = 0f,       // overscan_f_number：0 = 不印（引擎语义 >0 才印）
+    val frameNumber: Int = 0,      // overscan_frame_number：0 = 由随机种子决定帧号
+    val insetX: Float = 3f,        // date_imprint_inset_x，mm（引擎默认 3.0）
+    val insetY: Float = 2.4f,      // date_imprint_inset_y，mm（引擎默认 2.4）
+)
+
+// 常见光圈档位（0 = 不印）。用胶囊而不是滑杆：光圈是离散档位，
+// 拖滑杆永远停不到 f/5.6。
+val F_STOPS: List<Float> = listOf(0f, 1.4f, 2f, 2.8f, 4f, 5.6f, 8f, 11f, 16f, 22f)
 
 // 片幅 -> 胶片规格。同一卷胶片在 135 与 120 上印的字并不一样，边码表按规格分两列。
 private fun edgeGauge(format: String): String =
@@ -1507,6 +2498,100 @@ private fun edgeTextFor(filmId: String, gauge: String): String {
 }
 
 // JSON 字符串转义（片边名与日期都在 JSON 里，引号/反斜杠必须转义）
+// [r11·第0批] PRINT 层的参数字段（对应 params.cpp 里 LAYER == PRINT 的那些）。
+// 只改这些时负片完全不变，可以用 spk_reprint 跳过重冲。
+private val PRINT_LAYER_KEYS = setOf(
+    "print_stock", "print_exposure", "m_filter_shift", "y_filter_shift",
+    "c_filter_neutral", "m_filter_neutral", "y_filter_neutral",
+    "preflash_exposure", "enlarger_illuminant", "glare_active", "glare_amount",
+    "scanner_white_correction", "scanner_black_correction", "scanner_lens_blur",
+    "output_color_space", "output_cctf_encoding", "extended_dynamic_range",
+    "filter_shift_scale", "preview_long_edge",
+)
+// 注意：`scan_film` **故意不在这张表里**。它虽然也是 PRINT 层字段，但引擎在
+// overscan 的布局计算里按它选「被扫描的是胶片还是相纸」（overscan.cpp:767
+// `params_.io.scan_film ? params_.film : params_.print`）—— 那是负片阶段产出的
+// 片边缓存。若走 reprint（复用缓存负片）就沿用了旧布局，片基颜色会错。
+// 所以切换直扫底片一律走完整渲染：一个罕见开关，不值得为它冒缓存不一致的险。
+
+/**
+ * 两个 delta 之间是否「只有 PRINT 层变化」。
+ *
+ * PRINT 层是配光之后印相纸那一段：换相纸、拨放大机滤片、改光泽强度，负片一个
+ * 像素都不变，所以能 reprint 而不是重冲。这是"切相纸慢"的根因解。
+ *
+ * 返回 true 的条件：所有非 PRINT 字段完全相同，且至少有一个 PRINT 字段不同
+ * （完全相同就没必要渲染，返回 false 让上层走正常路径）。
+ */
+private fun onlyPrintLayerChanged(prevJson: String, curJson: String): Boolean {
+    val a = runCatching { org.json.JSONObject(prevJson) }.getOrNull() ?: return false
+    val b = runCatching { org.json.JSONObject(curJson) }.getOrNull() ?: return false
+    val keys = a.keys().asSequence().toSet() + b.keys().asSequence().toSet()
+    var printDiff = false
+    for (k in keys) {
+        val same = (a.opt(k)?.toString() ?: "") == (b.opt(k)?.toString() ?: "")
+        if (k in PRINT_LAYER_KEYS) {
+            if (!same) printDiff = true
+        } else if (!same) {
+            return false          // 非 PRINT 字段变了 → 必须重冲
+        }
+    }
+    return printDiff
+}
+
+// [r11·第2批] 裁剪比例：值是「目标宽 / 高」，0 = 不裁（原始构图）。
+val CROP_RATIOS: List<Pair<String, Double>> = listOf(
+    "原始" to 0.0,
+    "1:1" to 1.0,
+    "4:5" to 4.0 / 5.0,
+    "3:4" to 3.0 / 4.0,
+    "2:3" to 2.0 / 3.0,
+    "16:9" to 16.0 / 9.0,
+    "9:16" to 9.0 / 16.0,
+    "65:24" to 65.0 / 24.0,
+)
+
+/**
+ * 算出居中裁剪窗（左上角 + 宽高，都是 0…1 归一化），并针对拉直做 refit。
+ *
+ * 引擎的 `geometry_crop_x/y` 是裁剪窗**左上角**（pipeline.cpp 用 crop_x + crop_w/2
+ * 求中心），不是中心点 —— 这点写错就是 r1 那次「片门画面破损」。
+ *
+ * refit 的必要性：引擎先裁再按中心旋转，输出尺寸 = 裁剪尺寸。若旋转后源坐标
+ * 落到裁剪窗之外，会取到窗外内容或被钳位，四角就出现拉伸。收缩到「旋转后仍能
+ * 覆盖输出框」的最大内接矩形，就没有这个现象 —— 与上游 Geometry 的 fit 行为一致
+ * （拖到 45° 时画面自动缩小到还放得下的部分）。
+ */
+private fun computeCrop(w: Double, h: Double, ratioIdx: Int, rotDeg: Double): DoubleArray {
+    var cw = 1.0
+    var ch = 1.0
+    val ratio = CROP_RATIOS.getOrNull(ratioIdx)?.second ?: 0.0
+    if (ratio > 0.0 && w > 0.0 && h > 0.0) {
+        val srcR = w / h
+        if (srcR > ratio) cw = (ratio * h) / w      // 源更宽 → 左右裁
+        else ch = w / (ratio * h)                   // 源更高 → 上下裁
+        cw = cw.coerceIn(0.05, 1.0)
+        ch = ch.coerceIn(0.05, 1.0)
+    }
+    // 拉直 refit
+    if (rotDeg != 0.0 && cw > 0.0 && ch > 0.0) {
+        val th = Math.abs(rotDeg) * Math.PI / 180.0
+        val cs = Math.cos(th); val sn = Math.sin(th)
+        val cwPx = cw * w; val chPx = ch * h
+        if (cwPx > 1e-6 && chPx > 1e-6) {
+            // 旋转矩形覆盖轴对齐框 (W*s, H*s) 的条件：
+            //   W*s*cos + H*s*sin <= W  且  W*s*sin + H*s*cos <= H
+            val k1 = cs + sn * (chPx / cwPx)
+            val k2 = sn * (cwPx / chPx) + cs
+            val s = 1.0 / maxOf(k1, k2)
+            if (s > 0.0 && s < 1.0) { cw *= s; ch *= s }
+        }
+    }
+    val cx = (1.0 - cw) / 2.0
+    val cy = (1.0 - ch) / 2.0
+    return doubleArrayOf(cx, cy, cw, ch)
+}
+
 private fun jsonEsc(s: String): String =
     s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
 
@@ -1518,8 +2603,7 @@ private fun trimNum(v: Double): String {
 
 // 读照片的拍摄日与拍摄数据（RFC-031/033）。RAW 与栅格都由 ExifInterface 覆盖；
 // 读不到就返回 null/空，界面会退回当天日期、并且不印数据行。
-private fun readExifShooting(ctx: Context, uri: Uri): Pair<IntArray?, String> {
-    var day: IntArray? = null
+private fun readExifShooting(ctx: Context, uri: Uri): Pair<IntArray?, String> {    var day: IntArray? = null
     var line = ""
     runCatching {
         ctx.contentResolver.openInputStream(uri)?.use { ins ->
@@ -1557,6 +2641,18 @@ private fun readExifShooting(ctx: Context, uri: Uri): Pair<IntArray?, String> {
     return day to line
 }
 
+/**
+ * [r11 第 3 批] 读 EXIF 光圈。读不到返回 0（= 片边不印光圈），不编造。
+ * 只在导入时调一次，重复开一次流换取"不改动已有 readExifShooting 的签名"。
+ */
+private fun readExifAperture(ctx: Context, uri: Uri): Float = runCatching {
+    ctx.contentResolver.openInputStream(uri)?.use { ins ->
+        val ex = ExifInterface(ins)
+        val f = ex.getAttribute(ExifInterface.TAG_F_NUMBER)?.toDoubleOrNull()
+        if (f != null && f > 0.0) f.toFloat() else 0f
+    } ?: 0f
+}.getOrDefault(0f)
+
 // 一个带左标签的分段胶囊行（片边枚举选择）
 @Composable
 fun OverscanSegRow(title: String, options: List<String>, current: String, onSelect: (String) -> Unit,
@@ -1572,7 +2668,8 @@ fun OverscanSegRow(title: String, options: List<String>, current: String, onSele
                     modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(9.dp))
                         .background(if (active) Ios.panelRaised else Color.Transparent)
                         .border(if (active) 1.dp else 0.dp, if (active) Orange else Color.Transparent, RoundedCornerShape(9.dp))
-                        .clickable { onSelect(o) }.padding(horizontal = 10.dp, vertical = 6.dp))
+                        .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onSelect(o) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp))
             }
         }
     }
@@ -1590,6 +2687,21 @@ private fun rawDisplayName(ctx: Context, uri: Uri): String {
         }
     }
     return name
+}
+
+// [r11 第 4 批] 源文件名（不含扩展名，保留原始大小写）——导出命名 token「原片名」用。
+// 与 rawDisplayName 的区别：那个为了判扩展名统一转了小写，直接拿来当文件名不好看。
+private fun displayStemName(ctx: Context, uri: Uri): String {
+    var name = uri.lastPathSegment ?: "IMG"
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (i >= 0) c.getString(i)?.let { if (it.isNotBlank()) name = it }
+            }
+        }
+    }
+    return name.substringBeforeLast('.').ifEmpty { "IMG" }
 }
 
 // RAW 解码：content Uri 拷贝到缓存文件，走引擎 LibRaw 解码（decodeRawPhoto）→ packed RGB float(线性 ProPhoto)
@@ -1626,6 +2738,24 @@ private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, 
     for (p in px) { f[i++] = ((p shr 16) and 0xFF) / 255f; f[i++] = ((p shr 8) and 0xFF) / 255f; f[i++] = (p and 0xFF) / 255f }
     if (!bmp.isRecycled) bmp.recycle()
     return Triple(f, fw, fh)
+}
+
+/** 采样平均色（16×16 网格）：只用于日志里判"缩略图是不是真的被印上了、有没有跟着胶片变"。 */
+private fun avgHex(b: Bitmap): String {
+    val stepX = (b.width / 16).coerceAtLeast(1); val stepY = (b.height / 16).coerceAtLeast(1)
+    var r = 0L; var g = 0L; var bl = 0L; var n = 0
+    var y = 0
+    while (y < b.height) {
+        var x = 0
+        while (x < b.width) {
+            val c = b.getPixel(x, y)
+            r += (c shr 16) and 0xFF; g += (c shr 8) and 0xFF; bl += c and 0xFF; n++
+            x += stepX
+        }
+        y += stepY
+    }
+    if (n == 0) return "?"
+    return "%02x%02x%02x".format(r / n, g / n, bl / n)
 }
 
 private fun makeThumb(f: FloatArray, w: Int, h: Int, edge: Int): Bitmap {

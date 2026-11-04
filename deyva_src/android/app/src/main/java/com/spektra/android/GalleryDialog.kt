@@ -131,12 +131,17 @@ private fun dayLabel(ts: Long): String {
 @Composable
 private fun GalleryTopBar(title: String, subtitle: String?, onBack: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 4.dp)) {
-        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("‹ 返回", color = Ios.blue, fontSize = 16.sp, modifier = Modifier.clickable { onBack() })
-            Spacer(Modifier.width(8.dp))
+        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            // [r13] 返回键 44dp 触控区 + 按下变暗（原来 16sp 裸文字，可点高度约 20dp）
+            Box(Modifier.height(44.dp).clip(RoundedCornerShape(10.dp))
+                .iosTap(pressDim = 0.45f) { onBack() }
+                .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                Text("‹ 返回", color = Ios.blue, fontSize = 16.sp)
+            }
+            Spacer(Modifier.width(4.dp))
             Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.weight(1f))
-            if (subtitle != null) Text(subtitle, color = Ios.label2, fontSize = 12.sp)
+            if (subtitle != null) Text(subtitle, color = Ios.label2, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
         }
     }
 }
@@ -181,10 +186,23 @@ fun GalleryPage(onClose: () -> Unit) {
                         else CircularProgressIndicator(color = Orange)
                     }
                     Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp)) {
-                        Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (hdrOn) "● HDR" else "○ HDR", color = if (hdrOn) Orange else Ios.label2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).clickable { hdrOn = !hdrOn })
-                            Text("分享", color = Orange, fontSize = 15.sp, modifier = Modifier.weight(1f).clickable { sharePhoto(ctx, ph.uri) })
-                            Text("删除", color = Ios.red, fontSize = 15.sp, modifier = Modifier.weight(1f).clickable { confirmDelete = ph })
+                        Row(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(18.dp)).background(Ios.glassBar).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            // [r13] 三个动作各占 1/3 宽、留出 44dp 高的触控区；删除给略重的触觉（warn）
+                            Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
+                                .iosTap(pressDim = 0.5f, haptic = true) { hdrOn = !hdrOn },
+                                contentAlignment = Alignment.Center) {
+                                Text(if (hdrOn) "● HDR" else "○ HDR", color = if (hdrOn) Orange else Ios.label2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
+                                .iosTap(pressDim = 0.5f) { sharePhoto(ctx, ph.uri) },
+                                contentAlignment = Alignment.Center) {
+                                Text("分享", color = Orange, fontSize = 15.sp)
+                            }
+                            Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
+                                .iosTap(pressDim = 0.5f) { confirmDelete = ph },
+                                contentAlignment = Alignment.Center) {
+                                Text("删除", color = Ios.red, fontSize = 15.sp)
+                            }
                         }
                     }
                 } else {
@@ -214,7 +232,7 @@ fun GalleryPage(onClose: () -> Unit) {
                                         val bmp by produceState<Bitmap?>(null, p.uri) { value = loadScaled(ctx, p.uri, 256) }
                                         Box(
                                             Modifier.padding(3.dp).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).background(Ios.panel)
-                                                .clickable { selected = p }
+                                                .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { selected = p }
                                         ) {
                                             val b = bmp
                                             if (b != null) Image(b.asImageBitmap(), "成片缩略图", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)

@@ -10,9 +10,16 @@ import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,14 +27,21 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.exp
@@ -60,6 +74,10 @@ fun TickerSlider(
     snapStep: Float,    // 吸附粒度 = 每个刻度的间隔（值档位 + 震动 + 次刻度）
     majorStep: Float,   // 主刻度间隔（视觉较亮，层级更强）
     reduceMotion: Boolean,
+    // [r12] 该滑杆的「默认值」（引擎默认 / 出厂值）。给了就在右侧画一个小小的
+    // 回位按钮；点一下 = 立刻回到这个值并提交。它必须是**滑杆自己的值域**里的数
+    // （比如预闪那根杆传 0，亮度的杆传 0 档，不是 print_exposure 的 1.0）。
+    default: Float,
     modifier: Modifier = Modifier,
 ) {
     val ctx = LocalContext.current
@@ -108,10 +126,13 @@ fun TickerSlider(
 
     var lastTick by remember { mutableIntStateOf(Int.MIN_VALUE) }
 
+    // 是否已经不在默认值上（按钮的亮/暗就按这个来）
+    val dirty = abs(value - default) > (snapStep * 0.5f)
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
     Canvas(
-        modifier
+        Modifier
+            .weight(1f)
             .height(48.dp)
-            .fillMaxWidth()
             .pointerInput(valueRange, snapStep) {
                 val trackW = size.width.toFloat()                 // 手势回调无 PointerInputScope，提前捕获
                 val fracOf = { px: Float -> ((px - edgePad) / (trackW - 2 * edgePad)).coerceIn(0f, 1f) }
@@ -177,5 +198,82 @@ fun TickerSlider(
                 drawLine(Color.White.copy(alpha = 0.13f), top, bottom, strokeWidth = 1.4f, cap = StrokeCap.Round)
             }
         }
+    }
+        ResetDot(
+            enabled = dirty,
+            onClick = {
+                // 与手动拖到该档位走同一条路径：先改值，再提交（提交才会触发渲染）
+                onValueChange(default)
+                onValueChangeFinished()
+            },
+        )
+    }
+}
+
+/**
+ * 滑杆右侧那颗小小的「回位」按钮（r12 / r13 打磨）。
+ *
+ * 一个圆底 + 一圈带箭头的开口圆弧（↺）。**始终占位**，只是不在默认值上时才亮起来 ——
+ * 这样外观不会因为值变化而左右跳动，滑杆宽度也不会变。
+ * 已经等于默认值时按钮变暗且不可点，避免"点了没反应"的手感。
+ *
+ * [r13] 两处手感修正：
+ *  - 触控区：视觉还是 26dp，但外面套一层 34×44dp 的可点区域（滑杆本体高 48dp，
+ *    所以这层是"免费"的纵向空间）。原来 26dp 的小圆点是要瞄准才点得中的。
+ *  - 无障碍：Canvas 画的图标读屏拿不到名字，补 contentDescription = "回到默认值"。
+ */
+@Composable
+private fun ResetDot(enabled: Boolean, onClick: () -> Unit) {
+    val alpha = if (enabled) 1f else 0.28f
+    Box(
+        Modifier
+            .size(width = 34.dp, height = 44.dp)
+            .semantics { contentDescription = "回到默认值" }
+            .then(
+                if (enabled) Modifier.iosTap(pressScale = 0.9f, pressDim = 0.7f, haptic = true) { onClick() }
+                else Modifier
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+    Box(
+        Modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = if (enabled) 0.10f else 0.045f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(13.dp)) {
+            val stroke = 1.5.dp.toPx()
+            // 半径要给箭头留出位置：箭头是横跨圆弧的三角形，一半会露在弧外面，
+            // 半径按「画布半径 - 1.5dp」取，三角外缘正好落在画布内，不会被裁掉。
+            val r = size.minDimension / 2f - 1.5.dp.toPx()
+            val a0 = -40.0
+            // 开口圆弧：从右上角 40° 前开始，顺时针画 285°，缺口留在右上
+            drawArc(
+                color = Color.White.copy(alpha = 0.92f * alpha),
+                startAngle = a0.toFloat(), sweepAngle = 285f, useCenter = false,
+                style = Stroke(width = stroke, cap = StrokeCap.Round),
+                topLeft = Offset(center.x - r, center.y - r),
+                size = Size(r * 2f, r * 2f),
+            )
+            // 箭头画在弧的起点，沿「回转方向」（逆着画弧的方向）指出去：
+            // t = 反向切线，n = 径向。这样无论半径多大，箭头都贴着弧走，不会歪。
+            val th = Math.toRadians(a0)
+            val cosT = kotlin.math.cos(th).toFloat()
+            val sinT = kotlin.math.sin(th).toFloat()
+            val p = Offset(center.x + r * cosT, center.y + r * sinT)
+            val t = Offset(sinT, -cosT)     // 反向切线（箭头指向）
+            val n = Offset(cosT, sinT)      // 径向
+            val apex = 2.2.dp.toPx()
+            val half = 1.3.dp.toPx()
+            val path = Path().apply {
+                moveTo(p.x + t.x * apex, p.y + t.y * apex)
+                lineTo(p.x + n.x * half, p.y + n.y * half)
+                lineTo(p.x - n.x * half, p.y - n.y * half)
+                close()
+            }
+            drawPath(path, Color.White.copy(alpha = 0.92f * alpha))
+        }
+    }
     }
 }

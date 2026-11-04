@@ -86,26 +86,75 @@ class SpektraEngine(private val context: Context) {
     fun render(session: Long, tier: String, outWH: IntArray): ShortArray =
         nativeRender(session, tier, outWH)
 
-    /** 渲染结果转 Bitmap（RGBA8）。 */
-    fun renderToBitmap(session: Long, tier: String): Bitmap? {
+    /** 渲染结果转 Bitmap（RGBA8）。quiet=true 时不打渲染日志（缩略图逐张渲染，26 张会刷满日志）。 */
+    fun renderToBitmap(session: Long, tier: String, quiet: Boolean = false): Bitmap? {
         val wh = IntArray(2)
         // 三段计时：native 不返回 / ShortArray 回传 / 转 Bitmap，卡死时能一眼分清
         val t0 = System.currentTimeMillis()
         val rgba16 = render(session, tier, wh) ?: return null
         val t1 = System.currentTimeMillis()
-        Diagnostics.log("render", "    native ${t1 - t0}ms ${wh[0]}x${wh[1]}")
-        val w = wh[0]; val h = wh[1]
+        if (!quiet) Diagnostics.log("render", "    native ${t1 - t0}ms ${wh[0]}x${wh[1]}")
+        val bmp = toBitmap(rgba16, wh[0], wh[1])
+        if (!quiet) Diagnostics.log("render", "    bitmap ${System.currentTimeMillis() - t1}ms")
+        return bmp
+    }
+
+    /**
+     * [r11] PRINT 层重印：复用缓存的负片，只重新印相纸。
+     *
+     * 用于「只改了相纸 / 放大机 / 光泽」的情形 —— 跳过重冲负片，这是切相纸慢的根因解。
+     * 第一次渲染前没有负片缓存，native 会抛错；这里返回 null，调用方回退到完整渲染。
+     */
+    fun reprintToBitmap(session: Long, tier: String, quiet: Boolean = false): Bitmap? {
+        val wh = IntArray(2)
+        val t0 = System.currentTimeMillis()
+        val rgba16 = try {
+            nativeReprint(session, tier, wh)
+        } catch (e: Throwable) {
+            if (!quiet) Diagnostics.log("render", "    reprint 不可用：${e.message}")
+            return null
+        } ?: return null
+        val t1 = System.currentTimeMillis()
+        if (!quiet) Diagnostics.log("render", "    reprint native ${t1 - t0}ms ${wh[0]}x${wh[1]}")
+        val bmp = toBitmap(rgba16, wh[0], wh[1])
+        if (!quiet) Diagnostics.log("render", "    reprint bitmap ${System.currentTimeMillis() - t1}ms")
+        return bmp
+    }
+
+    /**
+     * [r11] 取消正在进行的渲染。spk_cancel 不拿 session 锁，可以从另一个线程在
+     * 渲染中调用；渲染会在下一个节点边界退出（比干等 25 s 超时好得多）。
+     */
+    fun cancel(session: Long) {
+        if (session == 0L) return
+        runCatching { nativeCancel(session, null) }
+    }
+
+    /**
+     * [r11] 相纸 LUT 预览（近似）。**不用于主渲染路径** —— LUT 是烘焙的近似表，
+     * 与精确渲染有可见色差；主路径用 reprintToBitmap（精确）。留给以后的"快速比对"。
+     */
+    fun previewStockLutToBitmap(session: Long, printStock: String, tier: String): Bitmap? {
+        val wh = IntArray(2)
+        val rgba16 = runCatching { nativePreviewStockLut(session, printStock, tier, wh) }.getOrNull() ?: return null
+        return toBitmap(rgba16, wh[0], wh[1])
+    }
+
+    /** 哪些相纸有随包烘焙的 LUT（JSON）。 */
+    fun printLutCatalog(): String = nativePrintLutCatalog(enginePtr)
+
+    /** rgba16（每通道 u16）→ ARGB_8888。 */
+    private fun toBitmap(rgba16: ShortArray, w: Int, h: Int): Bitmap? {
+        if (w <= 0 || h <= 0) return null
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val px = IntArray(w * h)
         for (i in px.indices) {
             val r = rgba16[i * 4].toInt() and 0xFFFF
             val g = rgba16[i * 4 + 1].toInt() and 0xFFFF
             val b = rgba16[i * 4 + 2].toInt() and 0xFFFF
-            val a = rgba16[i * 4 + 3].toInt() and 0xFFFF
             px[i] = (0xFF shl 24) or ((r shr 8) shl 16) or ((g shr 8) shl 8) or (b shr 8)
         }
         bmp.setPixels(px, 0, w, 0, 0, w, h)
-        Diagnostics.log("render", "    bitmap ${System.currentTimeMillis() - t1}ms")
         return bmp
     }
 
@@ -131,6 +180,12 @@ class SpektraEngine(private val context: Context) {
     private external fun nativeOverscanLayout(sessionPtr: Long): String
     private external fun nativeProgress(sessionPtr: Long): String
     private external fun nativeRender(sessionPtr: Long, tier: String?, outWH: IntArray): ShortArray
+    // [r11·第0批] PRINT 层重印 / 取消 / 相纸 LUT
+    private external fun nativeReprint(sessionPtr: Long, tier: String?, outWH: IntArray): ShortArray?
+    private external fun nativeCancel(sessionPtr: Long, progressId: String?)
+    private external fun nativePreviewStockLut(sessionPtr: Long, printStock: String?, tier: String?,
+                                               outWH: IntArray): ShortArray?
+    private external fun nativePrintLutCatalog(enginePtr: Long): String
     private external fun nativeWarmUp(enginePtr: Long, filmStock: String?, printStock: String?): String
     private external fun nativeMemoryReport(enginePtr: Long): String
 

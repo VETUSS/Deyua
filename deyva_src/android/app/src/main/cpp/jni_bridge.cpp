@@ -199,6 +199,87 @@ Java_com_spektra_android_SpektraEngine_nativeRender(JNIEnv* env, jobject, jlong 
 }
 
 // ---------------------------------------------------------------------------
+// 渲染结果 -> jshortArray（rgba16）。nativeRender / nativeReprint /
+// nativePreviewStockLut 共用；失败时抛 RuntimeException 并返回 nullptr。
+// ---------------------------------------------------------------------------
+static jshortArray result_to_shorts(JNIEnv* env, spk_status st, spk_result& res, jintArray outWH) {
+    jshortArray arr = nullptr;
+    if (st == SPK_OK && res.rgba16 && res.width && res.height) {
+        size_t n = (size_t)res.width * res.height * 4;
+        arr = env->NewShortArray((jsize)n);
+        if (arr) env->SetShortArrayRegion(arr, 0, (jsize)n,
+                                          reinterpret_cast<const jshort*>(res.rgba16));
+        if (outWH) {
+            jint wh[2] = {(jint)res.width, (jint)res.height};
+            env->SetIntArrayRegion(outWH, 0, 2, wh);
+        }
+        spk_result_free(&res);
+    } else {
+        env->ThrowNew(env->FindClass("java/lang/RuntimeException"),
+                      spk_last_error(nullptr));
+    }
+    return arr;
+}
+
+// [r11 · 第 0 批] PRINT 层重印：只改了相纸 / 放大机 / 光泽时，复用缓存的负片
+// 直接重新印相纸，跳过重冲（把"切相纸慢"的根因解掉）。
+// 第一次渲染之前没有负片缓存，会返回失败 —— 调用方回退到 spk_render。
+extern "C" JNIEXPORT jshortArray JNICALL
+Java_com_spektra_android_SpektraEngine_nativeReprint(JNIEnv* env, jobject, jlong sessionPtr,
+                                                     jstring tier, jintArray outWH) {
+    if (!sessionPtr) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "session is null");
+        return nullptr;
+    }
+    const char* t = from_jstring(env, tier);
+    spk_result res{};
+    spk_status st = spk_reprint(sess(sessionPtr), t ? t : "live", &res);
+    release_jstring(env, tier, t);
+    return result_to_shorts(env, st, res, outWH);
+}
+
+// [r11 · 第 0 批] 取消渲染：spk_cancel 不拿 session 锁，允许在渲染进行中从另一
+// 个线程调用；渲染会在下一个节点边界退出并返回 SPK_ERR_CANCELLED。
+// 这是"卡死只能等 25 秒超时"的正解 —— 超时时先取消，再换闸门。
+extern "C" JNIEXPORT void JNICALL
+Java_com_spektra_android_SpektraEngine_nativeCancel(JNIEnv* env, jobject, jlong sessionPtr,
+                                                    jstring progressId) {
+    if (!sessionPtr) return;
+    const char* pid = from_jstring(env, progressId);
+    spk_cancel(sess(sessionPtr), pid);
+    release_jstring(env, progressId, pid);
+}
+
+// [r11 · 第 0 批] 相纸 LUT 预览：把烘焙好的 8 个相纸预览表套在缓存的负片上。
+// **不在主渲染路径里用**（LUT 是近似预览，和精确渲染会有可见色差），只作为
+// 能力预留 / 诊断入口：Kotlin 侧当前只在需要快速比对时可选调用。
+extern "C" JNIEXPORT jshortArray JNICALL
+Java_com_spektra_android_SpektraEngine_nativePreviewStockLut(JNIEnv* env, jobject, jlong sessionPtr,
+                                                             jstring printStock, jstring tier,
+                                                             jintArray outWH) {
+    if (!sessionPtr) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "session is null");
+        return nullptr;
+    }
+    const char* ps = from_jstring(env, printStock);
+    const char* t = from_jstring(env, tier);
+    spk_result res{};
+    char* info = nullptr;
+    spk_status st = spk_preview_stock_lut(sess(sessionPtr), ps ? ps : "", t ? t : "live", &res, &info);
+    release_jstring(env, printStock, ps);
+    release_jstring(env, tier, t);
+    if (info) spk_string_free(info);
+    return result_to_shorts(env, st, res, outWH);
+}
+
+// 哪些相纸有随包烘焙的 LUT（print_luts.json 原样）。没有 LUT 的相纸不能走上面那条。
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_spektra_android_SpektraEngine_nativePrintLutCatalog(JNIEnv* env, jobject, jlong enginePtr) {
+    CHECK_NULL_ENGINE(env, enginePtr, nullptr)
+    return to_jstring(env, spk_print_lut_catalog(eng(enginePtr)));
+}
+
+// ---------------------------------------------------------------------------
 // 配光预热 / 内存报告
 // ---------------------------------------------------------------------------
 extern "C" JNIEXPORT jstring JNICALL

@@ -12,7 +12,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.ByteArrayInputStream
@@ -53,6 +58,36 @@ val RECIPES = listOf(
     Recipe("TIFF 16位 · sRGB", ExportFormat.TIFF, "sRGB", true),
 )
 
+// ===== 导出文件名规则（r11 第 4 批）=====
+// 与上游 ExportRecipe.swift::NameToken 完全同一组四项：原片名 / 胶片 / 相纸 / 日期。
+// 上游 notes.md 的原话是「Four Naming options … user can only choose between these
+// four」，并且刻意**不用** printf 式格式串（格式串错了是静默出错）；这里照做：
+// 四项开关 + 固定 "_" 连接，至少留一项。
+enum class NameToken(val label: String, val hint: String) {
+    ORIGINAL("原片名", "源文件名，不含扩展名"),
+    FILM("胶片", "当前胶片型号"),
+    PRINT("相纸", "当前相纸；直扫底片时为 film-scan"),
+    DATE("日期", "冲洗日期 yyyyMMdd"),
+}
+
+/**
+ * 拼文件名主干（不含扩展名、不含目录）。
+ *
+ * 某个 token 取值为空就跳过；四项全空则回落原片名 —— 空 stem 会导致反复覆盖
+ * 同一个文件，上游同样以原片名为兜底。`/` 与 `:` 一律换成 `-`：文件名不能带
+ * 路径分隔符，不管型号名里恰好出现了什么。
+ */
+fun buildNameStem(tokens: Set<NameToken>, srcName: String, film: String, print: String, date: String): String {
+    val parts = listOf(
+        NameToken.ORIGINAL to srcName,
+        NameToken.FILM to film,
+        NameToken.PRINT to print,
+        NameToken.DATE to date,
+    ).filter { it.first in tokens }.map { it.second.trim() }.filter { it.isNotEmpty() }
+    val joined = if (parts.isEmpty()) srcName else parts.joinToString("_")
+    return joined.replace("/", "-").replace(":", "-").trim().ifEmpty { "Deyva" }
+}
+
 // ===== 冲洗/导出进度 =====
 data class ProgressStep(val label: String, var done: Boolean = false, var active: Boolean = false)
 
@@ -60,8 +95,9 @@ data class ProgressStep(val label: String, var done: Boolean = false, var active
 // iOS 分段胶囊：父级用 panel 分组背景，选中项橙色填充（选中态不单靠颜色，仍保留文字与字重）
 @Composable
 fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
-    Box(Modifier.clip(RoundedCornerShape(10.dp)).background(if (sel) Orange else Color.Transparent)
-        .clickable { onClick() }.padding(horizontal = 14.dp, vertical = 7.dp)) {
+    Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onClick() }
+        .clip(RoundedCornerShape(10.dp)).background(if (sel) Orange else Color.Transparent)
+        .padding(horizontal = 14.dp, vertical = 7.dp)) {
         Text(label, color = if (sel) Color.White else Ios.label2, fontSize = 12.sp, maxLines = 1,
              overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
              fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
@@ -71,7 +107,11 @@ fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
 @Composable
 fun ExportPanel(
     imgName: String, sourceW: Int, sourceH: Int,
-    onExport: (ExportFormat, String, String, Int, Int, () -> Unit) -> Unit,  // saveDest: 0=照片 1=文件 2=共享
+    // [r11 第 4 批] 命名 token 的三份取值：原片名 / 当前胶片 / 当前相纸。
+    // 日期在面板里取"此刻"（= 冲洗日），所以不放参数。
+    srcName: String, filmName: String, printName: String,
+    // saveDest: 0=照片 1=文件 2=共享；stem = 命名 token 拼出来的文件名主干
+    onExport: (ExportFormat, String, String, Int, Int, String, () -> Unit) -> Unit,
     onClose: () -> Unit,
 ) {
     var format by remember { mutableStateOf(ExportFormat.JPEG) }
@@ -80,14 +120,30 @@ fun ExportPanel(
     var quality by remember { mutableStateOf(100) }
     var saveDest by remember { mutableIntStateOf(0) }  // 0=照片 1=文件 2=共享
     var showing by remember { mutableStateOf(false) }
+    // 默认开三项（原片名 + 胶片 + 相纸），日期默认关 —— 与上游 [.originalName,
+    // .filmStock, .printStock] 的默认完全一致，不跟着日期把文件名拉长。
+    var tokens by remember { mutableStateOf(setOf(NameToken.ORIGINAL, NameToken.FILM, NameToken.PRINT)) }
+    val dateStr = remember { SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) }
+    val stem = buildNameStem(tokens, srcName, filmName, printName, dateStr)
 
-    Column(Modifier.fillMaxWidth().background(Ios.panelRaised).padding(vertical = 10.dp)) {
+    // r11 第 4 批加了「文件名」那一行后，面板比原来高两行；小屏上会顶到对话框
+    // 上沿。给它一个上限 + 可滚动，比让 Compose 把内容裁掉好 —— 导出按钮始终
+    // 能滚到（并且没有任何一项设置会因此消失）。
+    Column(Modifier.fillMaxWidth().heightIn(max = 540.dp)
+        .verticalScroll(rememberScrollState())
+        .background(Ios.panelRaised).padding(vertical = 10.dp)) {
         Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("导出", color = Color.White, fontSize = 17.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             Spacer(Modifier.weight(1f))
             Text("$imgName · 1张", color = Ios.label2, fontSize = 13.sp)
             Spacer(Modifier.width(12.dp))
-            Text("×", color = Ios.label2, fontSize = 18.sp, modifier = Modifier.clickable { onClose() })
+            // [r13] 关闭键原来是个 18sp 的「×」裸文字（可点面积 ~20dp），换成 44dp 触控区
+            Box(Modifier.size(44.dp).clip(CircleShape)
+                .iosTap(pressDim = 0.5f) { onClose() }
+                .semantics { contentDescription = "关闭" },
+                contentAlignment = Alignment.Center) {
+                Text("×", color = Ios.label2, fontSize = 18.sp)
+            }
         }
         // 配方（分组胶囊底 2×2，与格式/尺寸/色彩统一：选中橙色填充）
         Text("配方", color = Ios.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
@@ -101,7 +157,7 @@ fun ExportPanel(
                                 Modifier.weight(1f).padding(end = if (row.indexOf(r) < row.lastIndex) 4.dp else 0.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(if (sel) Orange else Color.Transparent)
-                                    .clickable { format = r.format; color = r.color; quality = if (r.format == ExportFormat.PNG || r.format == ExportFormat.TIFF) 100 else quality }
+                                    .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true) { format = r.format; color = r.color; quality = if (r.format == ExportFormat.PNG || r.format == ExportFormat.TIFF) 100 else quality }
                                     .padding(horizontal = 6.dp, vertical = 10.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -124,7 +180,7 @@ fun ExportPanel(
                     Box(
                         Modifier.padding(start = if (i == 0) 0.dp else 4.dp).clip(RoundedCornerShape(10.dp))
                             .background(if (sel) Orange else Color.Transparent)
-                            .clickable { format = f }.padding(horizontal = 12.dp, vertical = 8.dp),
+                            .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true) { format = f }.padding(horizontal = 12.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(f.label, color = if (sel) Color.White else Ios.label2, fontSize = 12.sp, maxLines = 1,
@@ -165,6 +221,32 @@ fun ExportPanel(
         }
         Slider(value = quality.toFloat(), onValueChange = { quality = it.toInt() }, valueRange = 1f..100f,
                modifier = Modifier.padding(horizontal = 14.dp))
+        // 文件名（命名 token）：四项开关，至少留一项。点亮的项按「原片名_胶片_相纸_日期」
+        // 的固定顺序拼（顺序与上游 order 默认一致），下面实时给出样例，不需要猜。
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("文件名", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                NameToken.values().forEach { t ->
+                    val on = t in tokens
+                    Box(
+                        Modifier.padding(start = 4.dp).clip(RoundedCornerShape(10.dp))
+                            .background(if (on) Orange else Ios.panel)
+                            .clickable {
+                                // 至少留一项：关到最后一个时不动（与上游 NamingRule.toggle 同规则）
+                                tokens = if (on) { if (tokens.size > 1) tokens - t else tokens }
+                                         else tokens + t
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(t.label, color = if (on) Color.White else Ios.label2, fontSize = 11.sp, maxLines = 1,
+                             fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
+                    }
+                }
+            }
+        }
+        Text("$stem.${format.ext}", color = Ios.label3, fontSize = 10.sp,
+             maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+             modifier = Modifier.padding(horizontal = 14.dp, vertical = 1.dp))
         // 存储到
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("存储到", color = Ios.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
@@ -174,19 +256,75 @@ fun ExportPanel(
                 SegChip("共享", saveDest == 2) { saveDest = 2 }
             }
         }
-        Text("每种尺寸都从原件重新冲洗。冲洗期间请保持 Deyva 打开。", color = Ios.label3, fontSize = 10.sp,
+        Text("每种尺寸都从原件重新冲洗。冲洗期间请保持 Deyva 打开。", color = Ios.label3, fontSize = 11.sp,
              modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.Center) {
-            Box(Modifier.clip(RoundedCornerShape(16.dp)).background(Orange).clickable {
+            Box(Modifier.iosTap(pressScale = 0.97f, pressDim = 0.9f, haptic = true) {
                 showing = true
-                onExport(format, color, EXPORT_SIZES[size], quality, saveDest) { showing = false }
-            }.padding(horizontal = 64.dp, vertical = 14.dp)) {
+                onExport(format, color, EXPORT_SIZES[size], quality, saveDest, stem) { showing = false }
+            }.clip(RoundedCornerShape(16.dp)).background(Orange).padding(horizontal = 64.dp, vertical = 14.dp)) {
                 Text(if (saveDest == 2) "导出并共享" else "导出", color = Color.White, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
             }
         }
     }
     if (showing) {
         Text("正在导出…", color = Ios.blue, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+    }
+}
+
+// ===== 源片 EXIF 继承（r11 第 4 批）=====
+/**
+ * 从导入的源照片读一份拍摄信息，导出时贴到成片上。
+ *
+ * **白名单，不整段搬 APP1**：源图的 MakerNote / 内嵌缩略图存的是相对原文件的
+ * 偏移，搬进重新编码过的 JPEG 会失效（相册读缩略图花屏）。这里只取那些
+ * "相机写了什么"的标签，它们都是自包含值。
+ *
+ * 读不到就返回空表：`applyExif` 会退回原来的行为（只写成片配方 + 当前时间），
+ * 不会因为源文件没有 EXIF（截图、导出的 PNG）而丢导出。
+ */
+object ExifInherit {
+    private val TAGS = listOf(
+        // 机身与镜头
+        ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL,
+        // 镜头型号与 ISO 类型在 android.media.ExifInterface 里没有常量（那是
+        // androidx.exifinterface 才有的），用标准 EXIF 标签名直接写：能识别就写进
+        // 文件，识别不了就被它自己跳过 —— 都是旁路信息，不写也不会让导出失败。
+        "LensMake", "LensModel",
+        // 曝光三元组与光学
+        ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_APERTURE_VALUE,
+        ExifInterface.TAG_MAX_APERTURE_VALUE,
+        ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_SHUTTER_SPEED_VALUE,
+        ExifInterface.TAG_EXPOSURE_PROGRAM, ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+        "PhotographicSensitivity", "SensitivityType",
+        // 老文件的 ISO 存在 ISO tag（37）里；新标叫 PhotographicSensitivity（34855）。
+        // 两条都读，写出去哪条能被识别就写哪条 —— 不丢 ISO 就够了。
+        ExifInterface.TAG_ISO_SPEED_RATINGS,
+        ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_FLASH, ExifInterface.TAG_METERING_MODE,
+        ExifInterface.TAG_WHITE_BALANCE, ExifInterface.TAG_LIGHT_SOURCE,
+        ExifInterface.TAG_SCENE_CAPTURE_TYPE,
+        // 拍摄时刻（含时区偏移）
+        ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+        // GPS
+        ExifInterface.TAG_GPS_LATITUDE, ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE, ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE, ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_TIMESTAMP, ExifInterface.TAG_GPS_DATESTAMP,
+        ExifInterface.TAG_GPS_PROCESSING_METHOD,
+    )
+
+    fun read(ctx: Context, uri: Uri?): Map<String, String> {
+        if (uri == null) return emptyMap()
+        return runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                val e = ExifInterface(ins)
+                TAGS.mapNotNull { t ->
+                    e.getAttribute(t)?.takeIf { it.isNotBlank() }?.let { t to it }
+                }.toMap()
+            } ?: emptyMap()
+        }.getOrDefault(emptyMap())
     }
 }
 
@@ -338,10 +476,12 @@ object Exporter {
 
     // 渲染全尺寸结果 -> 编码(带配方元数据) -> 保存。quality 仅 JPEG 有效；PNG/TIFF 无损。
     // metadata：胶片/相纸/曝光/颗粒/光晕/防光晕/冲洗日期 等成片配方详情
+    // sourceExif：源照片继承下来的拍摄信息（相机/镜头/曝光/GPS），见 ExifInherit
     // 返回 Pair(是否成功, 实际扩展名)。
     fun encodeAndSave(
         ctx: Context, bmp: Bitmap, format: ExportFormat, colorSpace: String, quality: Int,
-        saveToPhotos: Boolean, imgName: String, metadata: String
+        saveToPhotos: Boolean, imgName: String, metadata: String,
+        sourceExif: Map<String, String> = emptyMap(),
     ): Pair<Boolean, String> {
         var ext = format.ext
         try {
@@ -352,7 +492,7 @@ object Exporter {
                     bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
                     var j = bos.toByteArray()
                     iccFor(colorSpace)?.let { j = embedIccJpeg(j, it) }
-                    bytes = applyExif(j, metadata)
+                    bytes = applyExif(j, metadata, sourceExif, bmp.width, bmp.height)
                 }
                 ExportFormat.PNG -> {
                     val bos = ByteArrayOutputStream()
@@ -389,7 +529,7 @@ object Exporter {
             } else {
                 val dir = ctx.getExternalFilesDir(null)?.let { File(it, "SpektraLab") } ?: return false to ext
                 dir.mkdirs()
-                FileOutputStream(File(dir, name)).use { it.write(bytes) }
+                FileOutputStream(uniqueFile(dir, name, ext)).use { it.write(bytes) }
             }
             return true to ext
         } catch (e: Exception) {
@@ -398,8 +538,53 @@ object Exporter {
         }
     }
 
+    /**
+     * 「文件」目录里不静默覆盖同名文件。
+     *
+     * 命名 token 上线后，同一张照片用同一套设置导出两次会得到同一个名字 ——
+     * 直接写就等于把上一张吃掉。有重名就加 _2、_3（上限 999，之后交给系统报错）。
+     * 相册那条路由 MediaStore 自己去重，这里不管。
+     */
+    private fun uniqueFile(dir: File, name: String, ext: String): File {
+        var f = File(dir, "$name.$ext")
+        var i = 2
+        while (f.exists() && i <= 999) { f = File(dir, "${name}_$i.$ext"); i++ }
+        return f
+    }
+
     // 供共享导出调用的 TIFF 字节编码（公开包装）
     fun tiffBytes(bmp: Bitmap, bits: Int): ByteArray = tiffEncode(bmp, bits)
+
+    /**
+     * 编码成字节、不落盘 —— 「共享」那条路用它。
+     *
+     * 原来共享分支自己 `bmp.compress` 一遍，于是分享出去的成片既没有 ICC 也没有
+     * 任何配方信息：同一个文件走「文件」有、走「共享」没有，纯属两套代码各写一遍。
+     * 现在两条路都从这个函数拿字节（HDR JPEG 除外，它的字节由 libultrahdr 生成）。
+     */
+    fun encodeBytes(
+        bmp: Bitmap, format: ExportFormat, colorSpace: String, quality: Int,
+        metadata: String, sourceExif: Map<String, String>,
+    ): ByteArray? = runCatching {
+        when (format) {
+            ExportFormat.JPEG -> {
+                val bos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                var j = bos.toByteArray()
+                iccFor(colorSpace)?.let { j = embedIccJpeg(j, it) }
+                applyExif(j, metadata, sourceExif, bmp.width, bmp.height)
+            }
+            ExportFormat.PNG -> {
+                val bos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                var p = bos.toByteArray()
+                iccFor(colorSpace)?.let { p = embedIccPng(p, it) }
+                applyPngText(p, "Deyva", metadata)
+            }
+            ExportFormat.TIFF -> tiffEncode(bmp, 16, iccFor(colorSpace))
+            ExportFormat.UHDR_JPEG -> null      // HDR 的字节不是这里产生的
+        }
+    }.getOrNull()
 
     /** 保存任意字节流（如 Ultra HDR JPEG）到照片或文件。 */
     fun saveBytes(ctx: Context, bytes: ByteArray, ext: String, saveToPhotos: Boolean, name: String): Boolean {
@@ -430,7 +615,7 @@ object Exporter {
             } else {
                 val dir = ctx.getExternalFilesDir(null)?.let { File(it, "SpektraLab") } ?: return false
                 dir.mkdirs()
-                FileOutputStream(File(dir, fname)).use { it.write(bytes) }
+                FileOutputStream(uniqueFile(dir, name, ext)).use { it.write(bytes) }
                 true
             }
         } catch (e: Exception) {
@@ -439,20 +624,42 @@ object Exporter {
         }
     }
 
-    // 给 JPEG 写入成片元数据（胶片/相纸/参数/冲洗日期）——通过 ExifInterface 追加到 EXIF
-    private fun applyExif(jpeg: ByteArray, metadata: String): ByteArray {
+    // 给 JPEG 写入成片元数据（配方详情）+ 继承源片的拍摄信息。
+    //
+    // 上游的做法是整段 sourceEXIF 交给 ImageIO（`props.exif = sourceEXIF`），
+    // EXIF 只是旁路信息，永远不进引擎。Android 这边不能整段搬 APP1：源图的
+    // MakerNote 与内嵌缩略图里存的是**相对原文件**的偏移，搬到一个重新编码过的
+    // JPEG 里全部失效（相册读缩略图会花屏）。所以按白名单逐条搬标签。
+    //
+    // 三件事必须按成片改写，不能照抄源片：
+    //   Orientation —— 旋转已经在解码时烤进像素（applyExifRotation），再带原值会被转第二次；
+    //   PixelX/YDimension —— 成片尺寸可能已缩放；
+    //   DateTime —— 文件的写入时间 = 冲洗时间（拍摄时间仍沿用 DateTimeOriginal）。
+    private fun applyExif(
+        jpeg: ByteArray, metadata: String, source: Map<String, String>, w: Int, h: Int,
+    ): ByteArray {
         return runCatching {
             val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.CHINA).format(Date())
             val tmp = File.createTempFile("spektra_exif", ".jpg")
             try {
                 tmp.writeBytes(jpeg)
                 val exif = ExifInterface(tmp)
-                exif.setAttribute(ExifInterface.TAG_MAKE, "Deyva")
-                exif.setAttribute(ExifInterface.TAG_MODEL, "胶片模拟冲洗")
+                // 1) 先继承源片的拍摄信息（相机 / 镜头 / 快门 / 光圈 / ISO / GPS …）
+                for ((k, v) in source) runCatching { exif.setAttribute(k, v) }
+                // 2) 再写"这张成片是什么"——同名标签以成片为准
                 exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Deyva")
-                exif.setAttribute(ExifInterface.TAG_DATETIME, now)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
                 exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, metadata)
+                // 源片没有相机信息时才把宿主填进去；有就保留拍摄它的那台相机
+                if (source[ExifInterface.TAG_MAKE].isNullOrBlank()) exif.setAttribute(ExifInterface.TAG_MAKE, "Deyva")
+                if (source[ExifInterface.TAG_MODEL].isNullOrBlank()) exif.setAttribute(ExifInterface.TAG_MODEL, "胶片模拟冲洗")
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, "1")
+                exif.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION, w.toString())
+                exif.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, h.toString())
+                if (source[ExifInterface.TAG_DATETIME_ORIGINAL].isNullOrBlank()) {
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, now)
+                }
+                exif.setAttribute(ExifInterface.TAG_DATETIME, now)
                 exif.saveAttributes()
                 tmp.readBytes()
             } finally { tmp.delete() }
