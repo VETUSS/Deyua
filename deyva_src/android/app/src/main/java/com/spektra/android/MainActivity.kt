@@ -1892,11 +1892,15 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 exportInfo = "$stem.${fmt.ext}"
                                 Thread {
                                     try {
-                                        Diagnostics.log("export", "开始导出 fmt=${fmt.label} color=$color size=$sizeL q=$q dest=$saveDest stem=$stem")
+                                        // [r20] HEIF 容器里没有 ICC 的位置，像素只能按 sRGB 解释：
+                                        // 这一项固定用 sRGB 渲染（面板里也把"色彩"藏了），
+                                        // 否则 P3 的像素会被相册当 sRGB 显示，整体偏灰。
+                                        val renderColor = if (fmt == ExportFormat.HEIF) "sRGB" else color
+                                        Diagnostics.log("export", "开始导出 fmt=${fmt.label} color=$renderColor size=$sizeL q=$q dest=$saveDest stem=$stem")
                                         // [r5] 导出原来在裸线程里直接用主会话渲染，与预览渲染并发跑在
                                         // 同一个 VkDevice 上（GPU 挂起的一个来源）。收进闸门串行执行。
                                         val full = withEngineGate(60000L, "export full") {
-                                            eng.setParams(sess, "{\"output_color_space\":\"$color\",\"output_cctf_encoding\":true}")
+                                            eng.setParams(sess, "{\"output_color_space\":\"$renderColor\",\"output_cctf_encoding\":true}")
                                             setStep(1, true, false); setStep(2, false, true)
                                             eng.renderToBitmap(sess, "full")
                                         }
@@ -1905,17 +1909,20 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                         Diagnostics.log("export", "full 渲染 ${full.width}x${full.height}")
                                         var out = full
                                         // ---- Ultra HDR JPEG：全尺寸，主图=SDR 渲染（Lightroom 高光恢复派生 gain map，无需 EDR 双渲染）----
-                                        var hdrBytes: ByteArray? = null
+                                        // [r20] 这里从"只装 HDR 字节"改成"装任何已经在别处编好的字节"：
+                                        // HDR JPEG（libultrahdr）和 HEIF（HeifWriter）都是这样，后面
+                                        // 保存/分享两条路共用同一份，不需要再各写一遍分支。
+                                        var preEncoded: ByteArray? = null
                                         if (fmt == ExportFormat.UHDR_JPEG) {
                                             Diagnostics.log("export", "HDR JPEG: libultrahdr 兼容 gain map 次图内嵌 XMP 元数据（无 EDR 双渲染）peak=4.0 knee=0.5 recTop=0.85")
                                             runCatching {
                                                 val hb = UltraHdrJpeg.encode(full, full.width, full.height, q)
-                                                hdrBytes = hb
+                                                preEncoded = hb
                                                 Diagnostics.log("export", "HDR JPEG 封装 ${full.width}x${full.height} bytes=${hb.size}")
                                             }.onFailure { e -> Diagnostics.log("export", "HDR JPEG 编码异常 ${e.message}") }
-                                            if (hdrBytes == null) { exportOk = false; status = "导出失败：HDR 数据获取失败"; onDone(); return@Thread }
+                                            if (preEncoded == null) { exportOk = false; status = "导出失败：HDR 数据获取失败"; onDone(); return@Thread }
                                         }
-                                        if (sizeL != "全尺寸" && hdrBytes == null) {
+                                        if (sizeL != "全尺寸" && preEncoded == null) {
                                             val targetEdge = sizeL.toInt()
                                             if (maxOf(out.width, out.height) > targetEdge) {
                                                 val s = targetEdge.toFloat() / maxOf(out.width, out.height)
@@ -1938,18 +1945,32 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                             append("\n颗粒: ${"%.2f".format(grainAmount)}×")
                                             append("\n光晕: ${"%.2f".format(halationAmount)}×")
                                             append("\n移除防光晕层: ${if (antihalationRemoved) "是" else "否"}")
-                                            append("\n色彩: $color")
+                                            append("\n色彩: $renderColor")
                                             append("\n尺寸: ${out.width}×${out.height}")
                                             append("\n冲洗于: $nowS")
                                         }
                                         val srcExif = ExifInherit.read(ctx, srcUri)
                                         Diagnostics.log("export", "继承源片 EXIF ${srcExif.size} 条 ${srcExif.keys.take(6)}")
+                                        // [r20] HEIF 必须缩放之后再编码（HeifWriter 的花费跟像素数成正比，
+                                        // 先编全尺寸再缩等于白算一遍）；也不能走 Exporter.encodeBytes ——
+                                        // 那条路只有一条 JPEG 编解码链，没有 HEVC。
+                                        if (fmt == ExportFormat.HEIF) {
+                                            val hb = HeifExport.encode(ctx, out, q, meta, srcExif)
+                                            if (hb == null) {
+                                                exportOk = false
+                                                status = if (HeifExport.available) "导出失败：HEIF 编码失败"
+                                                         else "此设备不支持 HEIF 编码（缺 HEVC 编码器）"
+                                                onDone(); return@Thread
+                                            }
+                                            preEncoded = hb
+                                            Diagnostics.log("export", "HEIF 编码 ${out.width}x${out.height} bytes=${hb.size}")
+                                        }
                                         if (saveDest == 2) {
                                             // 共享：编码到缓存文件后调系统分享，不落相册/文件
                                             val f = File(ctx.cacheDir, "$name.${fmt.ext}")
-                                            val hb = hdrBytes
+                                            val hb = preEncoded
                                             val ok = runCatching {
-                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, color, q, meta, srcExif)
+                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, renderColor, q, meta, srcExif)
                                                     ?: error("编码失败"))
                                                 FileOutputStream(f).use { it.write(bytes) }
                                             }.isSuccess
@@ -1958,31 +1979,38 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                             if (ok) {
                                                 val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
                                                 val itn = Intent(Intent.ACTION_SEND).apply {
-                                                    type = if (fmt == ExportFormat.JPEG || fmt == ExportFormat.UHDR_JPEG) "image/jpeg" else if (fmt == ExportFormat.PNG) "image/png" else "image/tiff"
+                                                    // [r20] 别再靠三元表达式数格式：ext 已经是权威的
+                                                    // 扩展名，heic 之前就是在这条 if 链里被漏成 tiff 的。
+                                                    type = when (fmt) {
+                                                        ExportFormat.PNG -> "image/png"
+                                                        ExportFormat.TIFF -> "image/tiff"
+                                                        ExportFormat.HEIF -> "image/heic"
+                                                        else -> "image/jpeg"
+                                                    }
                                                     putExtra(Intent.EXTRA_STREAM, uri)
                                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                 }
                                                 runCatching { ctx.startActivity(Intent.createChooser(itn, "分享成片")) }
                                                     .onFailure { e -> Diagnostics.log("export", "分享启动失败: ${e.message}") }
-                                                exportInfo = "$name.${fmt.ext} · ${out.width}×${out.height} · $color · 已打开分享"
+                                                exportInfo = "$name.${fmt.ext} · ${out.width}×${out.height} · $renderColor · 已打开分享"
                                             }
                                             exportOk = ok
                                             status = if (ok) "已导出成片（${fmt.label}·${out.width}×${out.height}）" else "导出失败"
                                         } else {
-                                            val hb2 = hdrBytes
+                                            val hb2 = preEncoded
                                             if (hb2 != null) {
                                                 val ok = Exporter.saveBytes(ctx, hb2, fmt.ext, saveDest == 0, name)
                                                 setStep(4, true, false)
-                                                Diagnostics.log("export", "保存(HDR) ok=$ok ${out.width}x${out.height}")
-                                                exportInfo = "$name.${fmt.ext} · ${out.width}×${out.height} · HDR JPEG · 已存入${if (saveDest == 0) "“照片”" else "“文件”"}"
+                                                Diagnostics.log("export", "保存(预编码) ok=$ok ${fmt.label} ${out.width}x${out.height}")
+                                                exportInfo = "$name.${fmt.ext} · ${out.width}×${out.height} · ${fmt.label} · 已存入${if (saveDest == 0) "“照片”" else "“文件”"}"
                                                 exportOk = ok
-                                                status = if (ok) "已导出 HDR JPEG（${out.width}×${out.height}）" else "导出失败"
+                                                status = if (ok) "已导出 ${fmt.label}（${out.width}×${out.height}）" else "导出失败"
                                             } else {
-                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, color, q, saveDest == 0, name, meta, srcExif)
+                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, renderColor, q, saveDest == 0, name, meta, srcExif)
                                                 setStep(4, true, false)
                                                 Diagnostics.log("export", "保存 ok=$ok 实际格式=$actualExt ${out.width}x${out.height}")
                                                 val dest = if (saveDest == 0) "照片" else "文件"
-                                                exportInfo = "$name.$actualExt · ${out.width}×${out.height} · $color · 已存入“$dest”"
+                                                exportInfo = "$name.$actualExt · ${out.width}×${out.height} · $renderColor · 已存入“$dest”"
                                                 exportOk = ok
                                                 status = if (ok) "已导出成片（${fmt.label}→${actualExt}·${out.width}×${out.height}）" else "导出失败"
                                             }

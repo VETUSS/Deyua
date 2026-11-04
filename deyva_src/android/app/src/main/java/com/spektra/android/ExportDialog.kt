@@ -43,7 +43,10 @@ val Orange = Dv.accent
 
 // ===== 导出选项 =====
 enum class ExportFormat(val label: String, val ext: String) {
-    JPEG("JPEG", "jpg"), PNG("PNG", "png"), TIFF("TIFF", "tiff"), UHDR_JPEG("HDR JPEG", "jpg")
+    JPEG("JPEG", "jpg"), PNG("PNG", "png"), TIFF("TIFF", "tiff"), UHDR_JPEG("HDR JPEG", "jpg"),
+    // [r20] HEIF/HEIC（HEVC 编码）。设备没有 HEVC 编码器时整个选项不出现，
+    // 见 HeifExport.available —— 免得点了之后导不出来。
+    HEIF("HEIF", "heic"),
 }
 val EXPORT_COLOR_SPACES = listOf("sRGB", "Display P3")  // Display P3 导出会嵌入 ICC，相册按 P3 正确显示
 val EXPORT_SIZES = listOf("全尺寸", "2048", "1600", "1280")
@@ -56,6 +59,7 @@ val RECIPES = listOf(
     Recipe("JPEG · Display P3", ExportFormat.JPEG, "Display P3", true),
     Recipe("PNG · sRGB", ExportFormat.PNG, "sRGB", true),
     Recipe("TIFF 16位 · sRGB", ExportFormat.TIFF, "sRGB", true),
+    Recipe("HEIF · sRGB", ExportFormat.HEIF, "sRGB", true),
 )
 
 // ===== 导出文件名规则（r11 第 4 批）=====
@@ -120,6 +124,10 @@ fun ExportPanel(
     var quality by remember { mutableStateOf(100) }
     var saveDest by remember { mutableIntStateOf(0) }  // 0=照片 1=文件 2=共享
     var showing by remember { mutableStateOf(false) }
+    // [r20] 设备没有 HEVC 编码器时，HEIF 相关的配方/格式整项不出现（不是灰掉点不动，
+    // 而是根本不给这个选项 —— 摆设控件一个都不能留）。
+    val formats = remember { ExportFormat.values().filter { it != ExportFormat.HEIF || HeifExport.available } }
+    val recipes = remember { RECIPES.filter { it.format != ExportFormat.HEIF || HeifExport.available } }
     // 默认开三项（原片名 + 胶片 + 相纸），日期默认关 —— 与上游 [.originalName,
     // .filmStock, .printStock] 的默认完全一致，不跟着日期把文件名拉长。
     var tokens by remember { mutableStateOf(setOf(NameToken.ORIGINAL, NameToken.FILM, NameToken.PRINT)) }
@@ -149,7 +157,7 @@ fun ExportPanel(
         Text("配方", color = Dv.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
         Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
             Column(Modifier.padding(4.dp)) {
-                RECIPES.chunked(2).forEachIndexed { ri, row ->
+                recipes.chunked(2).forEachIndexed { ri, row ->
                     Row(Modifier.fillMaxWidth().padding(top = if (ri > 0) 4.dp else 0.dp)) {
                         row.forEach { r ->
                             val sel = format == r.format && color == r.color
@@ -173,14 +181,23 @@ fun ExportPanel(
         }
         // 格式（分段胶囊：自适应宽度完整显示英文全称，不挤压、不截断；空间充足时舒展排开）
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("格式", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-            Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
-                ExportFormat.values().forEachIndexed { i, f ->
+            Text("格式", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.width(10.dp))
+            // [r20] 加了 HEIF 之后是 5 档，窄屏（360dp 以下）一行排不满 —— 改成可横向滚动，
+            // 不再靠压缩 padding 硬塞（挤到连 "HDR JPEG" 都读不全）。轨道底色沿用其它行。
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(Dv.panel)
+                .horizontalScroll(rememberScrollState()).padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                formats.forEachIndexed { i, f ->
                     val sel = f == format
                     Box(
                         Modifier.padding(start = if (i == 0) 0.dp else 4.dp).clip(RoundedCornerShape(10.dp))
-                            .background(if (sel) Orange else Color.Transparent)
-                            .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true) { format = f }.padding(horizontal = 12.dp, vertical = 8.dp),
+                            .background(if (sel) Orange else Dv.panel)
+                            .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true) {
+                                format = f
+                                // HEIF 只按 sRGB 编码，切过去时把色彩一起归位，
+                                // 面板上不留一个"看着选了 P3、其实没生效"的状态
+                                if (f == ExportFormat.HEIF) color = "sRGB"
+                            }.padding(horizontal = 11.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(f.label, color = if (sel) Color.White else Dv.label2, fontSize = 12.sp, maxLines = 1,
@@ -192,6 +209,12 @@ fun ExportPanel(
         }
         if (format == ExportFormat.UHDR_JPEG) {
             Text("HDR：以 sRGB 全尺寸主图 + HDR gain map 导出，HDR 屏显示高动态、普通屏回退 SDR", color = Dv.label3, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+        }
+        if (format == ExportFormat.HEIF) {
+            // HEIF 容器里没有放 ICC 的位置（HeifWriter 不写 colr 盒），像素按 sRGB 解释。
+            // 所以这里固定 sRGB 渲染、并隐藏"色彩"那行 —— 不是把选项拿掉，是不让它成为一个
+            // 选了也不生效的摆设。
+            Text("HEIF：HEVC 编码，同样画质体积约为 JPEG 的一半；色彩固定 sRGB（HEIF 不携带 ICC）", color = Dv.label3, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
         }
         // 尺寸（HDR JPEG 固定全尺寸，隐藏）
         if (format != ExportFormat.UHDR_JPEG) {
@@ -205,8 +228,8 @@ fun ExportPanel(
             val targetH = (sourceH.toLong() * targetW / maxOf(1, sourceW)).toInt()
             Text("${targetW} × $targetH · ${"%.1f".format(targetW * targetH / 1e6f)} MP", color = Dv.label3, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 14.dp))
         }
-        // 色彩（HDR JPEG 主图固定 sRGB，隐藏）
-        if (format != ExportFormat.UHDR_JPEG) {
+        // 色彩（HDR JPEG 主图固定 sRGB、HEIF 不带 ICC —— 两者都只按 sRGB 出字节，隐藏这行）
+        if (format != ExportFormat.UHDR_JPEG && format != ExportFormat.HEIF) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("色彩", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
                 Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Dv.panel)) {
@@ -219,7 +242,16 @@ fun ExportPanel(
         // 滑杆，拖到 30 与拖到 100 导出的字节一模一样，是标准的"摆设控件"。
         // 现在无损格式只报一句"无损"，不再给一根不接线的滑杆。
         val lossless = format == ExportFormat.PNG || format == ExportFormat.TIFF
-        if (lossless) {
+        // [r20] API 28 的 HeifWriter 没有质量参数（只有 API 29+ 的 Builder 有）。
+        // 那种机器上 HEIF 固定吃系统最高质量 —— 这时候就不能摆一根拖了没反应的滑杆。
+        val heifFixedQuality = format == ExportFormat.HEIF && !HeifExport.supportsQuality
+        if (heifFixedQuality) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("质量", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                Text("最高（系统编码器决定）", color = Color.White, fontSize = 13.sp)
+            }
+        } else if (lossless) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("质量", color = Dv.label2, fontSize = 12.sp); Spacer(Modifier.weight(1f))
@@ -516,6 +548,7 @@ object Exporter {
                 }
                 ExportFormat.TIFF -> bytes = tiffEncode(bmp, 16, iccFor(colorSpace))
                 ExportFormat.UHDR_JPEG -> bytes = ByteArray(0) // 不应走到：HDR JPEG 走独立渲染+封装分支
+                ExportFormat.HEIF -> bytes = ByteArray(0)      // 不应走到：HEIF 由 HeifExport 编码
             }
             val name = "$imgName.$ext"
             if (saveToPhotos) {
@@ -596,6 +629,7 @@ object Exporter {
             }
             ExportFormat.TIFF -> tiffEncode(bmp, 16, iccFor(colorSpace))
             ExportFormat.UHDR_JPEG -> null      // HDR 的字节不是这里产生的
+            ExportFormat.HEIF -> null           // HEIF 的字节由 HeifExport 产生
         }
     }.getOrNull()
 
@@ -677,6 +711,39 @@ object Exporter {
                 tmp.readBytes()
             } finally { tmp.delete() }
         }.getOrElse { jpeg }
+    }
+
+    /**
+     * 切一段可直接交给 `HeifWriter.addExifData` 的 EXIF 块（`Exif\0\0` + TIFF 头）。
+     *
+     * 不另写一套 IFD 写入器：把源图缩到 16×16 走一遍普通 JPEG 导出，再把生成文件里
+     * 的 APP1 段整段切出来。好处是"成片覆盖源片"（方向/尺寸/时间改写成成片的）、
+     * 白名单、GPS 继承 —— 全与 JPEG 那条路共用同一份代码，不会两处各说各话。
+     * 传进来的 w/h 是**成片**尺寸，所以 EXIF 里报的是真实像素，不是 16×16。
+     */
+    fun exifApp1(
+        ctx: Context, src: Bitmap, metadata: String,
+        sourceExif: Map<String, String>, w: Int, h: Int,
+    ): ByteArray? = runCatching {
+        val tiny = Bitmap.createScaledBitmap(src, 16, 16, false)
+        val bos = ByteArrayOutputStream()
+        tiny.compress(Bitmap.CompressFormat.JPEG, 80, bos)
+        extractApp1(applyExif(bos.toByteArray(), metadata, sourceExif, w, h))
+    }.getOrNull()
+
+    /** 从 JPEG 里取出第一段 APP1（不含 0xFFE1 标记与长度字段）。 */
+    private fun extractApp1(j: ByteArray): ByteArray? {
+        var i = 2
+        while (i + 4 <= j.size) {
+            if ((j[i].toInt() and 0xFF) != 0xFF) { i++; continue }
+            val m = j[i + 1].toInt() and 0xFF
+            if (m == 0xD8 || m == 0x01 || (m in 0xD0..0xD7)) { i += 2; continue }
+            if (m == 0xDA) return null            // 到扫描数据了，说明没有 EXIF
+            val len = ((j[i + 2].toInt() and 0xFF) shl 8) or (j[i + 3].toInt() and 0xFF)
+            if (m == 0xE1 && len > 8) return j.copyOfRange(i + 4, i + 2 + len)
+            i += 2 + len
+        }
+        return null
     }
 
     // 给 PNG 追加 tEXt 文本块（keyword=SpektraLab，含成片配方）

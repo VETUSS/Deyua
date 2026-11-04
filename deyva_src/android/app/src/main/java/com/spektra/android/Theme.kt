@@ -182,12 +182,13 @@ fun UnderlineTabs(
 }
 
 /**
- * 微型两档分段（r19）。
+ * 微型两档分段（r19，r20 再缩小一档）。
  *
- * 用来塞进**已有的**一行里（目前是胶片页的「胶片 / 相纸」导航行右端）：整块 32dp 高、
- * 内档 28dp、10sp，视觉上比 [DvChip] 轻一档，所以不会和导航抢注意力。
+ * 整块 26dp 高、内档 22dp、9.5sp —— 比 [DvChip] 轻一档还小，放在网格上方当"注脚"
+ * 用，不会和胶片/相纸的大分级抢注意力。原先 32dp 时贴在导航行右端像第三个页签，
+ * 现在回到独立一行；高度只占 26dp，网格基本不多让位置。
  *
- * 为什么不是"点一下就隐藏的开关"：上一版把「原色」做成一次性提示，点完入口就没了，
+ * 为什么不是"点一下就隐藏的开关"：r17 把「原色」做成一次性提示，点完入口就没了，
  * 用户没法关回去（反馈原话）。这里两档**永远都在**，当前档位用琥珀底标出来。
  */
 @Composable
@@ -196,20 +197,20 @@ fun MiniSeg(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
-            .background(Dv.panelRaised).padding(2.dp),
+        modifier.height(26.dp).clip(RoundedCornerShape(8.dp))
+            .background(Dv.panelRaised).padding(1.5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         labels.forEachIndexed { i, l ->
             val sel = i == index
-            Box(Modifier.height(28.dp).clip(RoundedCornerShape(7.dp))
+            Box(Modifier.height(23.dp).clip(RoundedCornerShape(6.dp))
                 .background(if (sel) Dv.accentSoft else Color.Transparent)
                 .iosTap(pressScale = 0.95f, pressDim = 0.82f, haptic = true) { onSelect(i) }
-                .padding(horizontal = 9.dp),
+                .padding(horizontal = 8.dp),
                 contentAlignment = Alignment.Center) {
-                Text(l, color = if (sel) Dv.accent else Dv.label3, fontSize = 10.sp,
+                Text(l, color = if (sel) Dv.accent else Dv.label3, fontSize = 9.5f.sp,
                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                    letterSpacing = 0.3.sp, maxLines = 1)
+                    letterSpacing = 0.2.sp, maxLines = 1)
             }
         }
     }

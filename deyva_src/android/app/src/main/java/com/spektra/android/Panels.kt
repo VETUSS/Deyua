@@ -69,30 +69,11 @@ fun FilmPaperTab(
                    else groups.firstOrNull { it.name == series }?.variants ?: emptyList()
 
     Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 12.dp)) {
-        // [r19] 「校色 / 原色」从"独立一行 chip + 两行说明"（约 52dp）缩进这一行的右端。
-        //
-        // 上一版它独占两行，把 3 列网格压到只剩一行可见 —— 26 支胶片只能看到 3 个，
-        // 找片全靠划。这里换成 32dp 的微型两档，塞进本来就有 46dp 高的导航行里：
-        // 网格立刻多出整整一行的空间，而入口仍然是**常驻**的（点不消失）。
-        //
-        // 右端固定留 88dp 槽位，切到「相纸」时只是不画那块 —— 两个标题不会左右跳。
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            UnderlineTabs(
-                labels = listOf("胶片", "相纸"), index = section,
-                onSelect = { onSection(it); series = "全部" },
-                reduceMotion = reduceMotion,
-                modifier = Modifier.weight(1f),
-            )
-            Box(Modifier.width(88.dp), contentAlignment = Alignment.CenterEnd) {
-                if (section == 0) {
-                    MiniSeg(
-                        labels = listOf("校色", "原色"),
-                        index = if (filmTrueColor) 1 else 0,
-                        onSelect = { i -> if ((i == 1) != filmTrueColor) onFilmTrueColor(i == 1) },
-                    )
-                }
-            }
-        }
+        UnderlineTabs(
+            labels = listOf("胶片", "相纸"), index = section,
+            onSelect = { onSection(it); series = "全部" },
+            reduceMotion = reduceMotion,
+        )
         // 品牌系列（第二层）：横向 chip，选中琥珀
         LazyRow(
             Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
@@ -105,6 +86,33 @@ fun FilmPaperTab(
             items(groups, key = { it.name }) { g ->
                 DvChip(g.name, series == g.name, { series = g.name })
             }
+        }
+
+        // [r20] 「校色 / 原色」回到原来的位置：品牌系列下面、印相网格上面，独立一行。
+        //
+        // 上一版把它挤进「胶片 / 相纸」那一行的右端（r19）：高度确实省了，但两个词贴
+        // 在导航行里，看起来像第三个页签，而且和网格贴得太紧。这里放回原处，只把控件
+        // 本身缩到 26dp / 9sp —— 原来那版是 32dp 两档 + 一整行说明（约 52dp），现在
+        // 整行 26dp、没有说明行（说明在 调校 › 暗房「保留各片本色」），网格能多露大半行。
+        //
+        // 相纸页不显示这一行，但用同高的占位保持网格起点不跳 —— 切页时地格不会上下窜。
+        if (section == 0) {
+            Row(
+                // 30dp 高、上下各留 2dp → 里面正好放得下 26dp 的分段，网格只让出这 30dp。
+                Modifier.fillMaxWidth().height(30.dp)
+                    .padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("胶片色彩", color = Dv.label3, fontSize = 10.sp, letterSpacing = 0.3.sp)
+                Spacer(Modifier.width(8.dp))
+                MiniSeg(
+                    labels = listOf("校色", "原色"),
+                    index = if (filmTrueColor) 1 else 0,
+                    onSelect = { i -> if ((i == 1) != filmTrueColor) onFilmTrueColor(i == 1) },
+                )
+            }
+        } else {
+            Spacer(Modifier.height(30.dp))
         }
 
         if (variants.isEmpty()) {
