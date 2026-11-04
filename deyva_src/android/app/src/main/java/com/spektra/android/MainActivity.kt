@@ -421,11 +421,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         // 多一个逗号就成了 `1.0,,"overscan_active"`，引擎解析器读下一个 key 时报
         // "expected a string at byte N"，整帧渲染失败（r11 初版即此错，画面全黑）。
         append("\"halation_scatter_amount\":${halationScatter}")
-        // [r17] 胶片本色：把三支中性滤片换成"共用一套"，各胶片自身的色偏才显现。
-        // 关闭时不发这三个键 —— 引擎沿用 digest() 按 profile 算出的专属滤片，
-        // 出片与 r16 逐像素一致。这三个键都在 PRINT_LAYER_KEYS 里，改动走 reprint
-        // 快路径（复用负片，只重印相纸），不会重冲。
-        if (filmTrueColor) append(packDelta(printVariant))
+        // （r18 起「原色」不再改写 c/m/y 中性滤片 —— digest() 会把它们改回去，
+        //   偏移量已经并进上面的 m/y_filter_shift。）
         // 片边（引擎真实 overscan）：开启时把格式/模式/seed/雾/漏光/片门/齿孔/载体交给引擎
         // forceNoOverscan 只由分级自救写入：卡死重试时临时按"无片边"下发，不改用户的开关状态。
         if (overscanActive && !forceNoOverscan) {
@@ -548,7 +545,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
         // 引擎的 print_exposure 是**反**的：数值越小印得越亮，UI 里已经翻成正向（见 FormatTab）。
         // 默认值 1 / 0 / 0 / 0 与引擎默认完全一致。
         append(",\"print_exposure\":${printExposure},")
-        append("\"y_filter_shift\":${yFilterShift},\"m_filter_shift\":${mFilterShift},")
+        // [r18] 滤片位移 = 用户自己的位移 + 「原色」的模式偏移（见 FILM_CAST_CC）。
+        append(filterShiftDelta(filmVariant, filmTrueColor, mFilterShift, yFilterShift))
+        append(",")
         append("\"preflash_exposure\":${preflashExposure}")
         // —— 直扫底片（r11 第 4 批）——
         // 上游的 No Print Profile：不走印相纸那一段，直接把冲好的底片当被摄物看
@@ -976,9 +975,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         // 片边/日期背印在 96 dp 上完全看不见，却是整个流水线里最贵的一步（CPU 光栅化 +
                         // GPU 合成），26 张里白白多花一倍时间。显式关掉，别依赖粘性 delta 的默认值。
                         + "\"overscan_active\":false,\"date_imprint_active\":false,"
-                        + "\"halation_active\":false,\"dir_couplers_active\":false,\"glare_active\":$keepGlare"
-                        // [r17] 胶片本色：共用滤片，各胶片自己的色偏才在缩略图上分得开
-                        + (if (filmTrueColor) packDelta(ps) else "")
+                        + "\"halation_active\":false,\"dir_couplers_active\":false,\"glare_active\":$keepGlare,"
+                        // [r18] 「原色」：按**这一格自己的胶片**算偏移（不是当前选中的那支）。
+                        // 缩略图用的滤片刻度、偏移量与主图完全同一套，否则格子里看到的颜色
+                        // 和选下去渲出来的成片对不上 —— 那比"看不清差别"更糟。
+                        + filterShiftDelta(fs, filmTrueColor, 0f, 0f)
                         + "}")
                     val b = eng.renderToBitmap(s, "live", quiet = true)
                     if (b != null) {
@@ -1002,7 +1003,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             (if (satsSorted.isNotEmpty()) " 饱和=${"%.3f".format(satsSorted.first())}/${"%.3f".format(satsSorted[satsSorted.size / 2])}/${"%.3f".format(satsSorted.last())}" else "") +
             (if (fail > 0) " 渲染失败=$fail" else "") +
             (if (gatePreempt) " 让位主渲染" else "") +
-            (if (staleFlag) " 已过期" else ""))
+            (if (staleFlag) " 已过期" else "") +
+            " 色彩=" + (if (filmTrueColor) "原色(不校色)" else "校色"))
         return out
     }
 
@@ -1139,33 +1141,26 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     }
     // 缩略图懒加载：依赖 section + 当前胶片/相纸，切胶片/切相纸都会让组合 key 失效而重渲（色调反映 胶片×相纸）。
     // 只渲当前 tab 对应组，用版本号让切 tab 取消过期渲染；importBusy 期间让位主渲染，避免抢锁饿死。
-    // [r17] 「胶片本色」换的是整套滤片（c/m/y 三支中性滤片）。
+    // [r18] 「原色 / 校色」切换。
     //
-    // 这里有个坑：引擎的参数是**粘性**的 —— set_params 会把上一次的参数当作 current
-    // 带进新的 params 树，所以"关掉本色时干脆不发这三个键"根本清不掉它们，画面上会
-    // 一直留着上一套滤片。唯一的干净办法是从头开一次会话（init_params → digest 重新
-    // 按 profile 算出每支胶片自己的滤片）。切换本色是低频动作，重开一次（约 1 秒）
-    // 换来的是"开/关都能立刻回到正确状态"。
+    // r17 那版是靠重开会话换 c/m/y 中性滤片实现的，**根本没生效**：引擎在 set_params
+    // 里换胶片时会 init_params + digest()，而 digest() 一定会用
+    // engine/resources/neutral_print_filters.json 把 c/m/y 三支中性滤片改写回这支
+    // 胶片自己的值（engine.cpp:1790）。所以"发一套共用滤片"只在**不在那张表里**的
+    // 胶片上保留下来（目前只有 4 支黑白片），其余 22 支照旧被配平 —— 这就是日志里
+    // 打开本色后 22 个平均色一模一样、只有最后 4 个变了的由来。
     //
-    // 顺带：缩略图缓存整体作废（换滤片 = 换一整套颜色），并重新渲一帧主图。
+    // 现在改成动 m_filter_shift / y_filter_shift：这两个是「在自身中性滤片上再加多少
+    // CC」的增量，digest() 不碰它们，印相时直接参与光谱计算（printing.cpp:100），
+    // 而且都是 live 字段 —— 切换只重印相纸，不重冲负片。每支胶片要的偏移量就是
+    // 「共用滤片 − 自己的滤片」，见 FILM_CAST_CC。
+    //
+    // 切换时只需作废缩略图缓存（换的是一整套颜色），主图由下面的 renderTick 管线重渲。
     val trueColorFirst = remember { booleanArrayOf(true) }
     LaunchedEffect(filmTrueColor) {
         if (trueColorFirst[0]) { trueColorFirst[0] = false; return@LaunchedEffect }
         thumbCache = emptyMap()
         thumbReq++
-        val eng = engine ?: return@LaunchedEffect
-        if (importBusy) return@LaunchedEffect          // 导入流程自己会重开会话
-        val pd = photoData
-        withContext(Dispatchers.Default) {
-            if (pd != null) {
-                val s = withEngineGate(30000L, "truecolor reopen") {
-                    if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
-                    eng.open(pd.first, pd.second, pd.third, 3, "{\"preview_long_edge\":1280}")
-                } ?: 0L
-                if (s != 0L) { session = s; Diagnostics.log("render", "胶片本色切换：重开会话") }
-            }
-            if (session != 0L) renderWithHeal(eng, session, "truecolor")?.let { preview = it }
-        }
     }
 
     LaunchedEffect(section, thumbSrc, thumbPhotoKey, importBusy, filmVariant, printVariant, filmTrueColor) {
@@ -1559,10 +1554,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                 dirCouplersAmount = d.dirCouplers; halationScatter = d.halationScatter
                             },
                             onDarkroomCommit = { renderTick++ },
-                            // [r17] 胶片本色：改的是放大机三支中性滤片（PRINT 层），
-                            // 走 reprint 快路径 —— 复用负片，只重印，不重冲。
-                            filmTrueColor = filmTrueColor,
-                            onFilmTrueColor = { filmTrueColor = it },
+                            // [r18] 「校色 / 原色」搬到了胶片页顶部（常驻两档）——
+                            // 放在暗房组里时，切换入口和"为什么看着一样"的解释分在两处，
+                            // 用户点了之后找不到怎么关回去。
                             camera = CameraCfg(
                                 filter = cameraFilter, aeMethod = autoExposureMethod, lensBlur = lensBlurUm,
                             ),
@@ -2111,27 +2105,74 @@ private fun edgeTextFor(filmId: String, gauge: String): String {
 }
 
 // JSON 字符串转义（片边名与日期都在 JSON 里，引号/反斜杠必须转义）
-// [r17] 「胶片本色」共用的中性滤片：每张相纸在 TH-KG3 下、20 支胶片补偿量的均值。
-// 数值取自 engine/resources/neutral_print_filters.json（c/m/y 三列逐项平均）。
-// 均值不是"正确的配平"，而是一套**中性的参考滤片**：用它洗所有胶片时，谁偏暖谁偏冷
-// 就按各自 profile 的真实需求显出来，而不是被各自的滤片抹平。
-val SHARED_PACK: Map<String, FloatArray> = mapOf(
-    "kodak_portra_endura" to floatArrayOf(0f, 53.5f, 54.3f),
-    "kodak_supra_endura" to floatArrayOf(0f, 52.8f, 56.7f),
-    "kodak_ultra_endura" to floatArrayOf(0f, 54.6f, 54.2f),
-    "kodak_endura_premier" to floatArrayOf(0f, 58.8f, 59.3f),
-    "kodak_ektacolor_edge" to floatArrayOf(0f, 55.4f, 57.3f),
-    "fujifilm_crystal_archive_typeii" to floatArrayOf(0f, 65.3f, 73.3f),
-    "kodak_2383" to floatArrayOf(0f, 60.3f, 65.1f),
-    "kodak_2393" to floatArrayOf(0f, 67.1f, 74.9f),
-)
-/** 表外相纸（黑白银盐相纸没有彩色滤片）退回引擎默认 c/m/y = 0/65/55。 */
-fun sharedPack(printId: String): FloatArray = SHARED_PACK[printId] ?: floatArrayOf(0f, 65f, 55f)
+// ───────────────────────────── 原色 / 校色 ─────────────────────────────
+//
+// 引擎对每支胶片都有一套「中性滤片」（engine/resources/neutral_print_filters.json：
+// 按 相纸 → 光源 → 胶片 给出 c/m/y 三支滤片的补偿量），印相前由 digest() 装进
+// enlarger.*_filter_neutral。它的作用是把每支片的负片都**配平到中性** —— 这是彩扩机
+// 的做法，物理上没错，但它同时也是"26 支胶片印出来一模一样"的根因：
+// Portra 400 用 M52/Y53、Fuji C200 用 M70/Y84、Vision3 500T 用 M29/Y35，各自被自己的
+// 滤片拉回同一个点，最后就只剩一点点曲线差异。
+//
+// 「原色」= 不再各配各的，所有胶片共用同一套滤片（这张表里的均值），于是每支片自己
+// 的色偏就按「自己的滤片 − 共用滤片」显出来。注意这不是随便加的滤镜：数值全部来自
+// 上面那个 JSON，只是把"配平"这一步关掉。
+//
+// 为什么不能直接改 c/m/y 三个中性滤片：换胶片时 set_params 会 init_params + digest()，
+// digest() 一定会用数据库把 c/m/y 改写回这支片自己的值（engine.cpp:1790）。所以这里
+// 走的是 m/y_filter_shift —— 它是"在自身中性滤片之上再加多少 CC"的增量，digest 不碰，
+// 印相时直接参与光谱计算（printing.cpp:100），并且是 live 字段（切换只重印，不重冲）。
+//
+// 一个 shift 单位 = FILTER_CC_SCALE CC。引擎默认 1，即滑杆推到头也只有 1 CC，等于没
+// 接线；60 与真实放大机的滤片量程一致。
+private const val FILTER_CC_SCALE = 60f
 
-/** 拼成 delta 片段（不含前导逗号），本色关闭时返回空串。 */
-fun packDelta(printId: String): String {
-    val p = sharedPack(printId)
-    return ",\"c_filter_neutral\":${p[0]},\"m_filter_neutral\":${p[1]},\"y_filter_neutral\":${p[2]}"
+/** 胶片 id → 相对共用滤片的偏移（品红 CC，黄 CC）。数据取自 neutral_print_filters.json
+ *  的 kodak_portra_endura / TH-KG3 一栏（各相纸之间同一支片的偏移差在 ±5 CC 以内，
+ *  取一张相纸的量足够代表方向与幅度）。正数 = 比共用的更"黄/品红"。 */
+private val FILM_CAST_CC: Map<String, FloatArray> = mapOf(
+    "kodak_portra_400" to floatArrayOf(+1.9f, +1.7f),
+    "kodak_portra_160" to floatArrayOf(-6.5f, +1.0f),
+    "kodak_portra_800" to floatArrayOf(-12.4f, -11.8f),
+    "kodak_portra_800_push1" to floatArrayOf(-12.6f, -13.8f),
+    "kodak_portra_800_push2" to floatArrayOf(-12.8f, -15.3f),
+    "kodak_gold_200" to floatArrayOf(-5.2f, -1.3f),
+    "kodak_ektar_100" to floatArrayOf(-20.9f, -6.5f),
+    "kodak_ultramax_400" to floatArrayOf(-5.2f, -4.9f),
+    "kodak_verita_200d" to floatArrayOf(-9.8f, -12.9f),
+    "kodak_vision3_50d" to floatArrayOf(+17.7f, +17.1f),
+    "kodak_vision3_200t" to floatArrayOf(+23.6f, +21.0f),
+    "kodak_vision3_250d" to floatArrayOf(+17.6f, +20.9f),
+    "kodak_vision3_500t" to floatArrayOf(+24.2f, +18.9f),
+    "fujifilm_pro_400h" to floatArrayOf(+20.0f, +29.6f),
+    "fujifilm_xtra_400" to floatArrayOf(-17.5f, -31.2f),
+    "fujifilm_c200" to floatArrayOf(-16.2f, -29.6f),
+    // 反转片在表里本来统一是 50/50，与均值只差 3~4 CC —— 几乎看不出，但保持数据一致
+    "kodak_ektachrome_100" to floatArrayOf(+3.5f, +4.3f),
+    "kodak_kodachrome_64" to floatArrayOf(+3.5f, +4.3f),
+    "fujifilm_velvia_100" to floatArrayOf(+3.5f, +4.3f),
+    "fujifilm_provia_100f" to floatArrayOf(+3.5f, +4.3f),
+    // 黑白片不在那张表里（digest 保留引擎默认 65/55），偏移就是"共用 − 默认"
+    "fujifilm_neopan_acros_100_ii" to floatArrayOf(-11.5f, -0.7f),
+    "ilford_hp5_plus_400" to floatArrayOf(-11.5f, -0.7f),
+    "kodak_tmax_100" to floatArrayOf(-11.5f, -0.7f),
+    "kodak_tri_x_400" to floatArrayOf(-11.5f, -0.7f),
+    "cinestill_50d" to floatArrayOf(+17.7f, +17.1f),   // 与 Vision3 50D 同乳剂
+    "cinestill_800t" to floatArrayOf(+24.2f, +18.9f),  // 与 Vision3 500T 同乳剂
+)
+
+private fun filmCastCc(filmId: String): FloatArray? = FILM_CAST_CC[filmId]
+
+/**
+ * 拼出「滤片刻度 + 两支滤片位移」这一段 delta（不含前后逗号）。
+ * 校色模式（trueColor=false）时偏移为 0，只把用户自己的位移按 CC 刻度发下去。
+ */
+private fun filterShiftDelta(filmId: String, trueColor: Boolean,
+                             userM: Float, userY: Float): String {
+    val c = if (trueColor) filmCastCc(filmId) else null
+    val m = (userM + (c?.get(0) ?: 0f) / FILTER_CC_SCALE).coerceIn(-0.999f, 0.999f)
+    val y = (userY + (c?.get(1) ?: 0f) / FILTER_CC_SCALE).coerceIn(-0.999f, 0.999f)
+    return "\"filter_shift_scale\":$FILTER_CC_SCALE,\"y_filter_shift\":$y,\"m_filter_shift\":$m"
 }
 
 // [r11·第0批] PRINT 层的参数字段（对应 params.cpp 里 LAYER == PRINT 的那些）。

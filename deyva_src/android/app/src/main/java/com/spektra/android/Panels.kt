@@ -87,18 +87,29 @@ fun FilmPaperTab(
             }
         }
 
-        // [r17] 一句能点的话，直接解释"为什么这些格子看着都一样"。
-        // 本色关着时才会出现；点一下切换，缩略图整批重渲成各胶片的本来颜色。
-        if (section == 0 && !filmTrueColor) {
-            Row(Modifier.fillMaxWidth().height(24.dp)
-                .iosTap(pressDim = 0.6f, haptic = true) { onFilmTrueColor(true) }
-                .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("各胶片已按中性配平 · ", color = Dv.label4, fontSize = 9.5f.sp)
-                Text("点这里看本色", color = Dv.accent, fontSize = 9.5f.sp, fontWeight = FontWeight.Medium)
-                Text("（同一套滤片冲洗，色偏才分得开）", color = Dv.label4, fontSize = 9.5f.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // [r18] 胶片色彩：校色 / 原色。之前这里是一条"点一下看本色"的提示，一点就消失，
+        // 关回去就再也找不到入口了（用户反馈原话）。现在做成常驻的两档：
+        // 两个状态都能点，下面一行随时说清当前这一档在做什么、为什么 26 支会/不会一样。
+        if (section == 0) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("胶片色彩", color = Dv.label2, fontSize = 11.sp, letterSpacing = 0.3.sp)
+                Spacer(Modifier.width(10.dp))
+                DvChip("校色", !filmTrueColor, { if (filmTrueColor) onFilmTrueColor(false) }, size = 10)
+                DvChip("原色", filmTrueColor, { if (!filmTrueColor) onFilmTrueColor(true) }, size = 10)
             }
+            Text(
+                if (filmTrueColor)
+                    "已关掉自动校色：每支片按自己的滤片洗，色偏偏暖偏冷一眼分得开（成片同步变化）"
+                else
+                    "彩扩机会把每支胶片修成同一个中性色，所以 26 支看着接近 —— 想看差别就点「原色」",
+                color = if (filmTrueColor) Dv.accent.copy(alpha = 0.85f) else Dv.label4,
+                fontSize = 9.5f.sp, lineHeight = 13.sp, maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
+            )
         }
 
         if (variants.isEmpty()) {
@@ -258,7 +269,6 @@ fun FormatTab(
     flipH: Boolean, onFlipH: (Boolean) -> Unit,
     flipV: Boolean, onFlipV: (Boolean) -> Unit,
     darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
-    filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
     onReseed: () -> Unit,
     reduceMotion: Boolean,
@@ -460,25 +470,21 @@ fun FormatTab(
             Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
                 color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(bottom = 4.dp))
-            // [r17] 为什么 26 支胶片印出来几乎一样，以及怎么让它们重新不一样。
-            SwitchRow(
-                "胶片本色",
-                filmTrueColor, onFilmTrueColor,
-                note = if (filmTrueColor) "所有胶片共用一套滤片 —— 每支的色偏、冷暖都显出来了"
-                       else "关：每支胶片按自己的滤片配平到中性（彩扩机做法，所以看着都一样）",
-            )
             ParamBlock("亮度", "%+.1f 档".format(brightStops)) {
                 TickerSlider(value = brightStops.coerceIn(-2f, 2f),
                     onValueChange = { onDarkroom(darkroom.copy(exposure = Math.pow(2.0, -it.toDouble()).toFloat())) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = -2f..2f, snapStep = 0.1f,
                     majorStep = 1f, reduceMotion = reduceMotion, default = 0f)
             }
-            ParamBlock("黄滤片", "%+.2f".format(darkroom.yShift), note = "→ 更蓝") {
+            // [r18] 读数换成 CC：一个 shift 单位 = 60 CC（MainActivity.FILTER_CC_SCALE）。
+            // 以前显示原始 shift，而引擎默认 1 CC/单位 —— 滑杆推到头只有 1 CC，画面上
+            // 什么都不会变，等于一根没接线的滑杆。
+            ParamBlock("黄滤片", "%+.0f CC".format(darkroom.yShift * 60f), note = "→ 更蓝") {
                 TickerSlider(value = darkroom.yShift, onValueChange = { onDarkroom(darkroom.copy(yShift = it)) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = -1f..1f, snapStep = 0.05f,
                     majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
             }
-            ParamBlock("品红滤片", "%+.2f".format(darkroom.mShift), note = "→ 更绿") {
+            ParamBlock("品红滤片", "%+.0f CC".format(darkroom.mShift * 60f), note = "→ 更绿") {
                 TickerSlider(value = darkroom.mShift, onValueChange = { onDarkroom(darkroom.copy(mShift = it)) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = -1f..1f, snapStep = 0.05f,
                     majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
