@@ -1181,10 +1181,15 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         val inH = photoBmp?.let { avgHueSat(it) }
                         val outH = avgHueSat(b)
                         if (inH != null) {
-                            Diagnostics.log("colour", "色相 原图=%.1f° 成片=%.1f° Δ=%+.1f° | " +
-                                "饱和 %.3f→%.3f | 亮度 %.2f→%.2f".format(
-                                    inH.h, outH.h, hueDelta(inH.h, outH.h),
-                                    inH.s, outH.s, inH.v, outH.v))
+                            // [r26] 两个坑都在这儿：
+                            //  ① 字符串用 + 拼起来再 .format(...) —— 必须整体加括号，否则
+                            //    `.format` 只作用在后半截，前半截的 %.1f 原样打出来（r25 的日志
+                            //    里就是 "原图=%.1f° 成片=%.1f°"）。顺带一提，那行里挤出来的数字
+                            //    其实是错位的：73.852 是原图色相、63.530 是成片色相、−10.32 才是
+                            //    Δ、0.54 是原图饱和。所以结论（Δ ≈ −10°）是能用的，只是没法看。
+                            //  ② 全图平均色相会被占大面积的黄褐/天空稀释，看不出"叶子"到底变了多少，
+                            //    所以再单打一行绿带（75°–165° 且饱和度 ≥0.12）的占比与平均色相。
+                            logColourPair("导入", inH, outH)
                         }
                     }
                     status = if (b != null) "冲洗完成" else if (renderWedged) "引擎卡死，正在重建…" else "冲洗未完成，点'诊断'"
@@ -1324,7 +1329,20 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 TopBar(
                     onPickPhoto = onPickPhoto,
                     onGallery = { showGallery = true },
-                    onDiagnose = { showLog = true },
+                    // [r26] 点「诊断」时顺手量一次当前成片的色相，再弹日志。
+                    // 导入那条只在换照片时打一次；用户要是"换了胶片再看绿"，就得有按需测一次的入口，
+                    // 否则为了拿一行日志还要重导一遍同一张照片。tag 里带上当前胶片/相纸，日志才对得上号。
+                    onDiagnose = {
+                        val cur = preview
+                        val inBmp = photoBmp
+                        if (cur != null && inBmp != null) {
+                            runCatching {
+                                logColourPair("当前 $filmVariant/$printVariant",
+                                    avgHueSat(inBmp), avgHueSat(cur))
+                            }
+                        }
+                        showLog = true
+                    },
                 )
                 // ---------- 画面舞台：一张照片，别的什么都没有 ----------
                 Box(
@@ -2560,11 +2578,41 @@ private fun avgSat(b: Bitmap): Float {
 
 /** 平均色相 / 饱和 / 亮度（64×64 采样）。色相按饱和度加权做圆周平均 —— 直接算术平均会在
  *  0°/360° 处把红紫拉成青绿。只用于日志里判断"冲洗有没有把某种颜色推走"。 */
-private class HsvStat(val h: Float, val s: Float, val v: Float)
+private class HsvStat(val h: Float, val s: Float, val v: Float,
+                       val greenShare: Float = 0f, val greenHue: Float = 0f)
+
+/**
+ * 把"原图 vs 成片"的色相并排写进诊断日志。
+ *
+ * 一问一答：用户说"绿叶冲洗后变黄绿"，到底是引擎把绿推走了（Δ 大），还是负片本身就该这样
+ * （Δ 在 10° 量级）？两行就够判断 —— 一行整体（会被大面积黄褐/天空稀释），一行只取绿带
+ * （75°–165° 且饱和度 ≥0.12）的占比与平均色相，那一行才是"叶子"本身。
+ *
+ * 注意：色相必须按**饱和度加权做圆周平均**。直接算术平均会在 0°/360° 处把红紫拉成青绿，
+ * 而且大面积灰（s≈0，色相无意义）会把结果拖向随便哪个方向。
+ */
+private fun logColourPair(tag: String, inH: HsvStat, outH: HsvStat) {
+    Diagnostics.log("colour",
+        ("$tag 整体 原图 %.1f°/s%.3f/v%.2f → 成片 %.1f°/s%.3f/v%.2f | Δ色相 %+.1f°")
+            .format(inH.h, inH.s, inH.v, outH.h, outH.s, outH.v, hueDelta(inH.h, outH.h)))
+    if (inH.greenShare > 0.02f && outH.greenShare > 0.02f) {
+        Diagnostics.log("colour",
+            ("$tag 绿带(75–165°) 占比 %.0f%%→%.0f%% 色相 %.1f°→%.1f° | Δ色相 %+.1f°")
+                .format(inH.greenShare * 100f, outH.greenShare * 100f,
+                    inH.greenHue, outH.greenHue, hueDelta(inH.greenHue, outH.greenHue)))
+    } else if (inH.greenShare > 0.02f || outH.greenShare > 0.02f) {
+        // 一边有绿一边没有（比如整片被推到黄），色相就没意义了，只报占比
+        Diagnostics.log("colour",
+            ("$tag 绿带(75–165°) 占比 %.0f%%→%.0f%% —— 有一侧不足 2%%，Δ 不作数")
+                .format(inH.greenShare * 100f, outH.greenShare * 100f))
+    }
+}
 
 private fun avgHueSat(b: Bitmap): HsvStat {
     val stepX = (b.width / 64).coerceAtLeast(1); val stepY = (b.height / 64).coerceAtLeast(1)
     var hx = 0.0; var hy = 0.0; var wsum = 0.0; var sSum = 0.0; var vSum = 0.0; var n = 0
+    // 绿带（75°–165°）单独统计：一张图里叶子往往只占一小块，混进全图平均就被黄褐、天空稀释掉了
+    var gx = 0.0; var gy = 0.0; var gw = 0.0; var gn = 0
     var y = 0
     while (y < b.height) {
         var x = 0
@@ -2576,14 +2624,18 @@ private fun avgHueSat(b: Bitmap): HsvStat {
             val mx = maxOf(r, g, bl); val mn = minOf(r, g, bl)
             val d = mx - mn
             val s = if (mx > 1e-6f) d / mx else 0f
-            val h = when {
+            var h = when {
                 d < 1e-6f -> 0f
                 mx == r -> 60f * (((g - bl) / d) % 6f)
                 mx == g -> 60f * (((bl - r) / d) + 2f)
                 else -> 60f * (((r - g) / d) + 4f)
             }
+            if (h < 0f) h += 360f       // max==r 且 g<bl 时 %6 会给负值，别让它污染圆周平均
             val rad = Math.toRadians(h.toDouble())
             hx += Math.cos(rad) * s; hy += Math.sin(rad) * s; wsum += s
+            if (s >= 0.12f && h >= 75f && h <= 165f) {
+                gx += Math.cos(rad) * s; gy += Math.sin(rad) * s; gw += s; gn++
+            }
             sSum += s; vSum += mx; n++
             x += stepX
         }
@@ -2592,7 +2644,10 @@ private fun avgHueSat(b: Bitmap): HsvStat {
     if (n == 0) return HsvStat(0f, 0f, 0f)
     var h = if (wsum > 1e-9) Math.toDegrees(Math.atan2(hy, hx)).toFloat() else 0f
     if (h < 0f) h += 360f
-    return HsvStat(h, (sSum / n).toFloat(), (vSum / n).toFloat())
+    var gh = if (gw > 1e-9) Math.toDegrees(Math.atan2(gy, gx)).toFloat() else 0f
+    if (gh < 0f) gh += 360f
+    return HsvStat(h, (sSum / n).toFloat(), (vSum / n).toFloat(),
+        gn.toFloat() / n, gh)
 }
 
 /** 两个色相之间的最短夹角（−180°…+180°）。 */
