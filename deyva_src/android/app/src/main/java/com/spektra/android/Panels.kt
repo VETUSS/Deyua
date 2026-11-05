@@ -549,23 +549,42 @@ fun FormatTab(
         // ================= 5 · 胶片细节 =================
         Section("胶片细节", "couplers", 5, 5 in open, ::toggle,
             trailing = { Label("%.2f×".format(darkroom.glare), color = Dv.label3, size = 9) }) {
-            ParamBlock("相纸光泽", "%.2f×".format(darkroom.glare), note = "glare") {
+            // [r25] 量程从 0…3 放到 0…10。
+            //
+            // 引擎里 glare 的真实量是「叠加光占白点的比例」：percent = 0.03 × amount，
+            // 再在 spk_glare_add 里除以 100（params.hpp:150 与 util.metal:47）。
+            // 也就是说 amount=1 只有 0.03% 的光 —— 8bit 上不到 1/255，几乎看不见；
+            // 原来的 0…3 一直待在这个"看不见"的区间里，滑杆推到头也像没接线。
+            // 上游自己的标定扫描（glare_ramp）用的是 0.02%…0.4%，对应 amount 0.7…13，
+            // 所以 0…10 才是这个参数真正有意义的行程：1 = 相纸原样，10 = 肉眼可辨的雾。
+            ParamBlock("相纸光泽", "%.1f×".format(darkroom.glare), note = "0–10 · 1 = 原样") {
                 TickerSlider(value = darkroom.glare, onValueChange = { onDarkroom(darkroom.copy(glare = it)) },
-                    onValueChangeFinished = onDarkroomCommit, valueRange = 0f..3f, snapStep = 0.05f,
-                    majorStep = 1f, reduceMotion = reduceMotion, default = 1f)
+                    onValueChangeFinished = onDarkroomCommit, valueRange = 0f..10f, snapStep = 0.1f,
+                    majorStep = 2f, reduceMotion = reduceMotion, default = 1f)
             }
+            // 互层抑制：关掉（0）时颜色分离度上升、反差变硬；加满（4）时更闷。
+            // 它是真的在算 —— 乘在整个 couplers 抑制矩阵上（curves.cpp:125），
+            // 再经 density_curves_before_dir_couplers 改写密度曲线。
             ParamBlock("定向成色耦合", "%.2f×".format(darkroom.dirCouplers), note = "dir couplers") {
                 TickerSlider(value = darkroom.dirCouplers,
                     onValueChange = { onDarkroom(darkroom.copy(dirCouplers = it)) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = 0f..4f, snapStep = 0.1f,
                     majorStep = 1f, reduceMotion = reduceMotion, default = 1f)
             }
-            ParamBlock("光晕散射", "%.2f×".format(darkroom.halationScatter), note = "scatter") {
+            // [r25] 这一项只能减弱，不能加强：引擎里 scatter_amount 的上限就是 1.0
+            // （params.cpp:135），而 1.0 已经是胶片乳剂自身的散射。散射半径只有
+            // 2.2 µm 核心 + 9.3 µm 拖尾 —— 在 1280 长边的预览里不足 1 个像素，
+            // 所以拖动时画面几乎不动，**导出全尺寸才看得出**边缘那层柔光。把这句话
+            // 写在控件下面，免得又被当成摆设。
+            ParamBlock("光晕散射", "%.2f×".format(darkroom.halationScatter), note = "0–1 · 只能减弱") {
                 TickerSlider(value = darkroom.halationScatter,
                     onValueChange = { onDarkroom(darkroom.copy(halationScatter = it)) },
                     onValueChangeFinished = onDarkroomCommit, valueRange = 0f..1f, snapStep = 0.05f,
                     majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
             }
+            Text("1.00× 是胶片乳剂本身的散射。它只有 2–9 µm，预览尺寸下不到一个像素，导出全尺寸才看得出",
+                color = Dv.label3, fontSize = 9.5f.sp, lineHeight = 13.sp,
+                modifier = Modifier.padding(top = 2.dp))
         }
 
         // ================= 6 · 相机 =================

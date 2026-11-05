@@ -1165,12 +1165,28 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     } ?: 0L
                     if (s == 0L) throw IllegalStateException("打开图片失败：${eng.lastError()}")
                     session = s
-                    photoBmp = makeThumb(decoded.first, decoded.second, decoded.third, 1600)
+                    // [r25] RAW 的 float 是线性 ProPhoto：这里的 true 让 makeThumb 补上
+                    // ProPhoto→sRGB 矩阵与 sRGB 编码曲线，否则长按「原图」是一片死黑。
+                    photoBmp = makeThumb(decoded.first, decoded.second, decoded.third, 1600, photoIsRaw)
                     setStep(0, true, false)
                     status = "已导入 ${decoded.second}×${decoded.third}，正在冲洗…"
                     val b = renderWithHeal(eng, s, "import")
                     // 失败时保留上一帧，不要把画面清空成转圈（转圈会让人以为整个 App 挂了）
-                    if (b != null) preview = b
+                    if (b != null) {
+                        preview = b
+                        // [r25] 色相诊断：把「原图」与「冲洗后」的平均色相并排打出来。
+                        // 用户反馈"绿叶冲洗后变黄绿"时，这一行能直接回答是引擎把绿推向了黄
+                        // （Δ 很大），还是胶片本身就该这样（Δ 在 10° 以内，属负片对叶绿素的
+                        // 正常响应）。按饱和度加权做圆周平均，0°/360° 不会互相抵消。
+                        val inH = photoBmp?.let { avgHueSat(it) }
+                        val outH = avgHueSat(b)
+                        if (inH != null) {
+                            Diagnostics.log("colour", "色相 原图=%.1f° 成片=%.1f° Δ=%+.1f° | " +
+                                "饱和 %.3f→%.3f | 亮度 %.2f→%.2f".format(
+                                    inH.h, outH.h, hueDelta(inH.h, outH.h),
+                                    inH.s, outH.s, inH.v, outH.v))
+                        }
+                    }
                     status = if (b != null) "冲洗完成" else if (renderWedged) "引擎卡死，正在重建…" else "冲洗未完成，点'诊断'"
                 } catch (t: Throwable) { status = "导入失败：${t.message}"; Diagnostics.log("import", "异常: ${t.message}") }
                 finally { importBusy = false }
@@ -2542,6 +2558,51 @@ private fun avgSat(b: Bitmap): Float {
     return if (n == 0) 0f else acc / n
 }
 
+/** 平均色相 / 饱和 / 亮度（64×64 采样）。色相按饱和度加权做圆周平均 —— 直接算术平均会在
+ *  0°/360° 处把红紫拉成青绿。只用于日志里判断"冲洗有没有把某种颜色推走"。 */
+private class HsvStat(val h: Float, val s: Float, val v: Float)
+
+private fun avgHueSat(b: Bitmap): HsvStat {
+    val stepX = (b.width / 64).coerceAtLeast(1); val stepY = (b.height / 64).coerceAtLeast(1)
+    var hx = 0.0; var hy = 0.0; var wsum = 0.0; var sSum = 0.0; var vSum = 0.0; var n = 0
+    var y = 0
+    while (y < b.height) {
+        var x = 0
+        while (x < b.width) {
+            val c = b.getPixel(x, y)
+            val r = ((c shr 16) and 0xFF) / 255f
+            val g = ((c shr 8) and 0xFF) / 255f
+            val bl = (c and 0xFF) / 255f
+            val mx = maxOf(r, g, bl); val mn = minOf(r, g, bl)
+            val d = mx - mn
+            val s = if (mx > 1e-6f) d / mx else 0f
+            val h = when {
+                d < 1e-6f -> 0f
+                mx == r -> 60f * (((g - bl) / d) % 6f)
+                mx == g -> 60f * (((bl - r) / d) + 2f)
+                else -> 60f * (((r - g) / d) + 4f)
+            }
+            val rad = Math.toRadians(h.toDouble())
+            hx += Math.cos(rad) * s; hy += Math.sin(rad) * s; wsum += s
+            sSum += s; vSum += mx; n++
+            x += stepX
+        }
+        y += stepY
+    }
+    if (n == 0) return HsvStat(0f, 0f, 0f)
+    var h = if (wsum > 1e-9) Math.toDegrees(Math.atan2(hy, hx)).toFloat() else 0f
+    if (h < 0f) h += 360f
+    return HsvStat(h, (sSum / n).toFloat(), (vSum / n).toFloat())
+}
+
+/** 两个色相之间的最短夹角（−180°…+180°）。 */
+private fun hueDelta(a: Float, b: Float): Float {
+    var d = b - a
+    while (d > 180f) d -= 360f
+    while (d < -180f) d += 360f
+    return d
+}
+
 private fun avgHex(b: Bitmap): String {
     val stepX = (b.width / 16).coerceAtLeast(1); val stepY = (b.height / 16).coerceAtLeast(1)
     var r = 0L; var g = 0L; var bl = 0L; var n = 0
@@ -2559,7 +2620,20 @@ private fun avgHex(b: Bitmap): String {
     return "%02x%02x%02x".format(r / n, g / n, bl / n)
 }
 
-private fun makeThumb(f: FloatArray, w: Int, h: Int, edge: Int): Bitmap {
+// [r25] 长按「原图」用的位图。
+//
+// **两种输入不能同样对待**（这正是 RAW 长按一片死黑的原因）：
+//   · 普通照片：decodePhotoToFloat 直接把 8bit sRGB 值 /255 存进 float，
+//     已经是**显示编码值**，×255 就是屏上该有的样子。
+//   · RAW：LibRaw 解码出来的是**线性 ProPhoto**（raw_headroom.cpp 明确
+//     "omit both that stage and its output curve"，即没有 gamma），数值大多
+//     落在 0.05~0.2。直接 ×255 得到 13~51 —— 看得出轮廓，但整体死黑。
+//     必须补上「ProPhoto→sRGB 矩阵 + sRGB 编码曲线」这两步，才是能看的原图。
+//
+// 引擎自己那条路不用管：MainActivity 已经在 delta 里按 photoIsRaw 分别下发
+// input_color_space=sRGB/ProPhoto 与 input_cctf_decoding，成片一直是对的。
+// 错的只有这块旁路出来的预览位图。
+private fun makeThumb(f: FloatArray, w: Int, h: Int, edge: Int, linearProPhoto: Boolean = false): Bitmap {
     val scale = edge.toFloat() / maxOf(w, h)
     val nw = (w * scale).toInt().coerceAtLeast(1); val nh = (h * scale).toInt().coerceAtLeast(1)
     val bmp = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888)
@@ -2567,11 +2641,40 @@ private fun makeThumb(f: FloatArray, w: Int, h: Int, edge: Int): Bitmap {
     for (y in 0 until nh) for (x in 0 until nw) {
         val sx = (x / scale).toInt().coerceIn(0, w - 1); val sy = (y / scale).toInt().coerceIn(0, h - 1)
         val o = (sy * w + sx) * 3
-        val r = (f[o] * 255).toInt().coerceIn(0, 255); val g = (f[o + 1] * 255).toInt().coerceIn(0, 255); val b = (f[o + 2] * 255).toInt().coerceIn(0, 255)
-        px[k++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        px[k++] = if (linearProPhoto) proPhotoToSrgbPacked(f[o], f[o + 1], f[o + 2])
+        else {
+            val r = (f[o] * 255).toInt().coerceIn(0, 255); val g = (f[o + 1] * 255).toInt().coerceIn(0, 255); val b = (f[o + 2] * 255).toInt().coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
     }
     bmp.setPixels(px, 0, nw, 0, 0, nw, nh)
     return bmp
+}
+
+/** 线性 ProPhoto(D50) → sRGB 编码值，返回 0xFFRRGGBB。矩阵取自 ICC / sRGB 规范。 */
+private fun proPhotoToSrgbPacked(r0: Float, g0: Float, b0: Float): Int {
+    // ProPhoto RGB → XYZ(D50)
+    val x = 0.7976749f * r0 + 0.1351917f * g0 + 0.0313534f * b0
+    val y = 0.2880402f * r0 + 0.7118741f * g0 + 0.0000857f * b0
+    val z = 0.0000000f * r0 + 0.0000000f * g0 + 0.8252100f * b0
+    // Bradford 适应：D50 → D65（sRGB 的白点）
+    val x2 = 0.9555766f * x - 0.0230393f * y + 0.0631636f * z
+    val y2 = -0.0282895f * x + 1.0099416f * y + 0.0210077f * z
+    val z2 = 0.0122982f * x - 0.0204830f * y + 1.3299098f * z
+    // XYZ(D65) → 线性 sRGB，再按 sRGB 曲线编码
+    val lr = 3.2404542f * x2 - 1.5371385f * y2 - 0.4985314f * z2
+    val lg = -0.9692660f * x2 + 1.8760108f * y2 + 0.0415560f * z2
+    val lb = 0.0556434f * x2 - 0.2040259f * y2 + 1.0572252f * z2
+    val r = (srgbEncode(lr) * 255f + 0.5f).toInt().coerceIn(0, 255)
+    val g = (srgbEncode(lg) * 255f + 0.5f).toInt().coerceIn(0, 255)
+    val b = (srgbEncode(lb) * 255f + 0.5f).toInt().coerceIn(0, 255)
+    return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+}
+
+/** sRGB 传输函数（线性 → 编码）。负值和大过 1 的 headroom 都先夹住。 */
+private fun srgbEncode(v0: Float): Float {
+    val v = v0.coerceIn(0f, 1f)
+    return if (v <= 0.0031308f) v * 12.92f else 1.055f * Math.pow(v.toDouble(), 1.0 / 2.4).toFloat() - 0.055f
 }
 
 // 对全尺寸 float 源做 box 平均降采样到长边≤maxEdge，供缩略图渲染使用（避免每次拿全尺寸 float open）
