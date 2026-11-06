@@ -18,3 +18,8 @@ work/base/
 *.idsig
 *.so
 *.log
+
+# 签名密钥与密码：绝不进版本库（私钥泄露 = 任何人都能签出"官方"包）
+work/*.keystore
+work/*.jks
+work/.*.pass

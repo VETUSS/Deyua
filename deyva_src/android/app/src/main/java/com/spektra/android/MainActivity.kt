@@ -287,6 +287,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     var tab by remember { mutableIntStateOf(0) }
     var showLog by remember { mutableStateOf(false) }
     var showGallery by remember { mutableStateOf(false) }
+    // [r30] 「关于」现在是独立面板：构建校验状态 + 两份许可证全文 + 源码入口
+    var showAbout by remember { mutableStateOf(false) }
     // ===== 配方持久化（r11，第 0 批）=====
     // 原来只有一个 savedRecipe 内存字符串（写完无人读、杀进程即失），现在落盘到
     // filesDir/recipes.json，列表可应用/改名/删除。
@@ -1720,12 +1722,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                         }
                         ActionRow("关于 Deyva") {
                             showMore = false
-                            // 版本号从包装信息读，别在文案里写死 —— 每次升版本都忘改一次，
-                            // 用户看到的就会是一年前的版本号。
-                            val v = runCatching {
-                                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
-                            }.getOrNull() ?: ""
-                            status = "Deyva $v · 作者 Vetus · 基于 spektrafilm 光谱物理引擎（GPL-3.0）"
+                            showAbout = true
                         }
                         // [r15] 署名：动作表最底一行，不抢功能项，但一定看得到
                         Hairline(alpha = 0.06f)
@@ -1743,6 +1740,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                 }
             }
         }
+    }
+
+    // ===== 关于（r30）=====
+    // 许可证全文与构建校验都在这里落地。以前这一项只往 status 写一行版本号，
+    // 4.5 秒后自动消失 —— 等于"关于"页什么也没告诉用户。
+    if (showAbout) {
+        AboutSheet(ctx) { showAbout = false }
     }
 
     // ===== 重置确认（r19）=====
