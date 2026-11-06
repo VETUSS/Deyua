@@ -16,7 +16,7 @@
 
 ## 引擎模块（engine/）
 - spektralab_core（STATIC）：src/core/*，纯 C++ 便携（colour/cam16/curves/spectral/printing/params/json…）
-- spektralab_pipeline（OBJECT）：src/pipeline/engine.cpp pipeline.cpp blur.cpp scene_latitude.cpp；Apple 分支加 contrast_mask.cpp overscan.cpp，非 Apple 用 windows_unported.cpp
+- spektralab_pipeline（OBJECT）：src/pipeline/engine.cpp pipeline.cpp blur.cpp scene_latitude.cpp；Apple 分支加 overscan.cpp，非 Apple 用 overscan_port.cpp；contrast_mask.cpp 两端共用（r34 起 GCD 换成 parallel_for.hpp）
 - spektralab_engine（STATIC）：core + pipeline + src/gpu/vulkan_gpu.cpp + volk
 - **spektralab_engine_shared（SHARED，输出名 spektrafilm_engine）**：C ABI 共享库 ← Android 交叉编译目标
 - 资源：resources/（28+ 胶片/相纸 profile、print LUTs、sRGB.icc）+ SPIR-V（vulkan/*.spv，glslang 构建期编译、平台中立）
