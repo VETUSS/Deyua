@@ -34,14 +34,98 @@ object UltraHdrJpeg {
     private const val OFF_HDR = 1.0 / 64.0
     private const val XAP_NS = "http://ns.adobe.com/xap/1.0/\u0000"
 
-    // ---- Lightroom 风格高光恢复 ----
+    // ---- 单帧回退：从 SDR 亮度合成（没有第二帧时用）----
     /** 高光恢复峰值：相对 SDR 的最大线性亮度倍数（= GainMapMax 的线性值，可调） */
     const val HDR_PEAK = 4.0
     /** 高光恢复起点（线性亮度）：低于此不提升，保持 SDR/HDR 在中灰以下一致 */
     const val KNEE = 0.5
     /** 恢复打满点（线性亮度）：高光在此处达到 HDR_PEAK 全量（胶片滚掉的纸白附近，保证肉眼可见） */
     const val RECOVERY_TOP = 0.85
-    private val LOG2_PEAK = Math.log(HDR_PEAK) / Math.log(2.0)
+
+    // ---- 双帧：真·高光恢复 ----
+    /**
+     * 第二帧比第一帧多印的档数（print_exposure × 2^3 = ×8）。
+     *
+     * 3 这个数字是从相纸曲线反推的：有效范围约 3.1 档
+     * （kodak_portra_endura 的 D-logE 在 8bit 250→16 之间跨 0.93 log10），
+     * 所以一帧 +3 档正好把"原本压在趾部的那 3 档"整体推进直线段。
+     * 再多会把暗部整块压死（第二帧只用来读高光，暗部仍取第一帧）。
+     */
+    const val HDR_EV_STEP = 3.0
+    /** 抬升起点：低于它的像素 SDR 已经表达得出来，不该再提亮 */
+    private const val LIFT_FROM = 225.0
+    /** 全量点：到此已经完全是"印成纸白"的像素，增益全部生效 */
+    private const val LIFT_FULL = 252.0
+
+    /**
+     * 「第二帧码值 H → 增益」查找表，**每张相纸一张**，32 档，索引 = H / 8。
+     *
+     * 由各相纸自己的 D-logE 曲线烘焙（tools 脚本 work/build_paper_luts.py）：
+     * 对每个 logE 同时算出第一帧码值 S 与第二帧码值 H（第二帧多印 3 档），
+     * 再按"真实亮度比纸白亮多少档"定增益。
+     *
+     * **为什么不共用一张表**：8 张相纸的纸白锚点从 8 到 111 不等（高反差相纸的
+     * 趾部短得多）。而且 8bit 量化把整个趾部压成 254/255 两三个码值，运行时
+     * 根本没法靠像素位置反推锚点 —— 离线试过，标定出来的锚点恒在 254 附近，
+     * 误差 2.9 档，比不标定还差。所以老老实实按 print_stock 查表。
+     *
+     * 每张表最后一项（H≈252）：第二帧也顶白，即真实亮度至少还比纸白亮 3 档，
+     * 那是下限而不是测量值，按 +3EV 的峰值给。
+     *
+     * 离线自验证（模拟量化到 8bit）：平均误差 0.30~0.45 档、最大 0.59 档。
+     */
+    private val GAIN_BY_PAPER: Map<String, DoubleArray> = mapOf(
+        "fujifilm_crystal_archive_typeii" to doubleArrayOf(
+            1.002, 1.002, 1.002, 1.002, 1.024, 1.097, 1.168, 1.237,
+            1.307, 1.378, 1.451, 1.526, 1.602, 1.681, 1.763, 1.849,
+            1.937, 2.027, 2.123, 2.223, 2.328, 2.439, 2.561, 2.692,
+            2.836, 2.995, 3.175, 3.388, 3.653, 4.011, 4.583, 6.003,
+        ),
+        "kodak_2383" to doubleArrayOf(
+            1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.002,
+            1.002, 1.002, 1.002, 1.002, 1.002, 1.003, 1.057, 1.113,
+            1.173, 1.236, 1.304, 1.376, 1.456, 1.544, 1.640, 1.748,
+            1.869, 2.006, 2.170, 2.377, 2.648, 3.028, 3.668, 5.322,
+        ),
+        "kodak_2393" to doubleArrayOf(
+            1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.002,
+            1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.030, 1.084,
+            1.141, 1.202, 1.267, 1.337, 1.414, 1.497, 1.590, 1.694,
+            1.811, 1.947, 2.108, 2.311, 2.582, 2.960, 3.615, 5.336,
+        ),
+        "kodak_ektacolor_edge" to doubleArrayOf(
+            1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.047, 1.104,
+            1.157, 1.209, 1.261, 1.312, 1.362, 1.415, 1.468, 1.523,
+            1.581, 1.640, 1.706, 1.774, 1.848, 1.929, 2.018, 2.117,
+            2.232, 2.367, 2.529, 2.726, 2.983, 3.335, 3.950, 5.718,
+        ),
+        "kodak_endura_premier" to doubleArrayOf(
+            1.014, 1.124, 1.305, 1.436, 1.546, 1.642, 1.730, 1.814,
+            1.894, 1.970, 2.046, 2.120, 2.194, 2.269, 2.343, 2.420,
+            2.498, 2.581, 2.664, 2.755, 2.846, 2.949, 3.054, 3.174,
+            3.303, 3.446, 3.618, 3.821, 4.074, 4.409, 4.923, 6.143,
+        ),
+        "kodak_portra_endura" to doubleArrayOf(
+            1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.002, 1.067,
+            1.131, 1.195, 1.258, 1.321, 1.387, 1.454, 1.523, 1.595,
+            1.671, 1.750, 1.834, 1.922, 2.018, 2.122, 2.235, 2.360,
+            2.500, 2.658, 2.840, 3.058, 3.333, 3.722, 4.347, 6.037,
+        ),
+        "kodak_supra_endura" to doubleArrayOf(
+            1.002, 1.002, 1.002, 1.002, 1.010, 1.083, 1.153, 1.223,
+            1.293, 1.364, 1.436, 1.510, 1.586, 1.665, 1.747, 1.832,
+            1.919, 2.012, 2.107, 2.207, 2.311, 2.424, 2.545, 2.676,
+            2.819, 2.979, 3.161, 3.373, 3.635, 3.996, 4.565, 5.968,
+        ),
+        "kodak_ultra_endura" to doubleArrayOf(
+            1.007, 1.007, 1.116, 1.244, 1.349, 1.440, 1.523, 1.601,
+            1.675, 1.748, 1.819, 1.889, 1.961, 2.032, 2.105, 2.179,
+            2.255, 2.333, 2.415, 2.502, 2.592, 2.692, 2.798, 2.915,
+            3.046, 3.191, 3.358, 3.560, 3.816, 4.170, 4.713, 5.949,
+        ),
+    )
+    /** 表里没有这张相纸（直扫底片 / 新加的相纸）时用 Portra Endura 的，中规中矩。 */
+    private val GAIN_BY_H: DoubleArray get() = GAIN_BY_PAPER["kodak_portra_endura"]!!
 
     // MPF body（大端，libultrahdr 格式）："MPF\0"(4) + 端序(4) + IFD0off(4) + 标签数(2) + 3×12 + nextIFD(4) + 2×16 = 86
     private const val MPF_BODY_SIZE = 4 + 4 + 4 + 2 + 36 + 4 + 32
@@ -62,6 +146,55 @@ object UltraHdrJpeg {
         val y = 0.2126 * r + 0.7152 * g + 0.0722 * b
         val yhdr = highlightRecover(y)
         return (yhdr + OFF_HDR) / (y + OFF_SDR)
+    }
+
+    // ------------------------------------------------------------------
+    // 双帧：用"多印 3 档"的第二帧读回真实高光
+    // ------------------------------------------------------------------
+
+    /**
+     * 为什么单帧做不到、第二帧做得到：
+     *
+     * 相纸的 D-logE 曲线在趾部（纸白一侧，logE 大约 < -0.8）是**平**的 ——
+     * 8bit 从 255 一直到 254 覆盖了 4 档多曝光，全都印成同一个白。所以场景
+     * 亮过"纸白临界"之后，信息不是被输出的 clamp 砍掉的，是在相纸曲线上就
+     * 压扁了；上一版从 SDR 亮度反推曲线，只能把 255 附近那十来个码值拉开，
+     * 拉开的是噪声，不是细节。
+     *
+     * 第二帧做的是同一张负片、同一台放大机，只把印相曝光加大 2^3 = 8 倍
+     * （整张照片变暗）。原本落在趾部的高光因此被推进直线段，重新有了梯度：
+     *   第一帧印成 255 的像素，在第二帧可能是 180 / 210 / 235 ——
+     *   越暗说明它真实的亮度越高，这就是信息。
+     *
+     * 查表换算，而不是"码值差 ÷ 每档码值"：趾部里 246→254 就跨了整整一档，
+     * 线性会让最亮处直接过冲到峰值。色度仍取自 SDR 主图 —— 两帧在
+     * gain map 的 1/4 分辨率上做的是双线性上采样，色度也跟过去容易在过渡带
+     * 出现彩色镶边。
+     */
+    private fun luma8(c: Int): Double =
+        0.2126 * ((c ushr 16) and 0xFF) + 0.7152 * ((c ushr 8) and 0xFF) + 0.0722 * (c and 0xFF)
+
+    /**
+     * 双帧单像素增益：s 是第一帧（SDR 主图），h 是第二帧（多印 3 档），
+     * [table] 是当前相纸那张 32 档表。
+     *
+     * 档与档之间线性插值。**不能**用"码值差 ÷ 每档码值"那种线性换算法：
+     * 趾部里 246→254 就跨了整整一档，线性会让最亮处直接过冲到峰值。
+     */
+    private fun dualGain(s: Int, h: Int, table: DoubleArray, peak: Double): Double {
+        val ys = luma8(s)
+        if (ys <= LIFT_FROM) return 1.0
+        val hn = luma8(h).coerceIn(0.0, 255.0)
+        val pos = hn / 8.0 - 0.5
+        val i0 = pos.toInt().coerceIn(0, table.size - 1)
+        val i1 = (i0 + 1).coerceAtMost(table.size - 1)
+        val t = (pos - i0).coerceIn(0.0, 1.0)
+        val g = (table[i0] * (1.0 - t) + table[i1] * t).coerceIn(1.0, peak)
+        // 225→252 之间用 smoothstep 接上去：纸白边缘不能有硬边，否则 HDR 屏上
+        // 会看到一圈"发光的轮廓线"。
+        val w = ((ys - LIFT_FROM) / (LIFT_FULL - LIFT_FROM)).coerceIn(0.0, 1.0)
+        val ss = w * w * (3.0 - 2.0 * w)
+        return 1.0 + (g - 1.0) * ss
     }
 
     /**
@@ -89,14 +222,14 @@ object UltraHdrJpeg {
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    /** gain(线性, 1..HDR_PEAK) -> 8bit（对数域：字节0=增益1、255=峰值，规范约定） */
-    private fun encodeLog2(gain: Double): Int {
-        val lg = Math.log(gain.coerceIn(1.0, HDR_PEAK)) / Math.log(2.0)
-        return (lg / LOG2_PEAK * 255.0).toInt().coerceIn(0, 255)
+    /** gain(线性, 1..peak) -> 8bit（对数域：字节0=增益1、255=峰值，规范约定） */
+    private fun encodeLog2(gain: Double, peak: Double, log2Peak: Double): Int {
+        val lg = Math.log(gain.coerceIn(1.0, peak)) / Math.log(2.0)
+        return (lg / log2Peak * 255.0).toInt().coerceIn(0, 255)
     }
 
     /**
-     * 编码为 Ultra HDR JPEG。仅需 SDR 主图（高光恢复派生 gain map）。
+     * 编码为 Ultra HDR JPEG。
      *
      * [r27] `exifApp1` 是 [Exporter.exifApp1] 给出的 APP1 **载荷**
      * （"Exif\0\0" + TIFF，不含 FFE1 与长度）。以前这一档是 5 个格式里唯一
@@ -104,9 +237,23 @@ object UltraHdrJpeg {
      * EXIF 的那条链。现在把它作为普通 APP1 段插在主图 SOS 之前 —— 与 XMP、
      * MPF 同一机制，不重写 JPEG、不动尾部的 gain map，容器偏移照常从最终
      * 数组反算，离线字节校验（work/check_uhdr.py）两项都通过。
+     *
+     * [r29] `highlightFrame` 非空时走**双帧**：它是同一张负片、印相多 [evStep]
+     * 档的那一帧，用来读回被相纸趾部压平的真实高光（见 [dualGain] 的说明）。
+     * 传 null 就退回上一版"从 SDR 亮度合成曲线"的做法 —— 那种做法不会有新
+     * 信息（纸白就是天花板），但对没有 RAW 余量的片子是无害的默认。
      */
     fun encode(sdrBitmap: Bitmap, w: Int, h: Int, quality: Int = 90,
-               exifApp1: ByteArray? = null): ByteArray {
+               exifApp1: ByteArray? = null,
+               highlightFrame: Bitmap? = null,
+               evStep: Double = HDR_EV_STEP,
+               paperId: String? = null): ByteArray {
+        val dual = highlightFrame != null
+        val peak = if (dual) Math.pow(2.0, evStep) else HDR_PEAK
+        val log2Peak = Math.log(peak) / Math.log(2.0)
+        // 相纸 → 增益表的查表用哪一张。直扫底片（没有相纸）或新加的相纸落在默认表上。
+        val gainTable = GAIN_BY_PAPER[paperId] ?: GAIN_BY_H
+        val tableName = if (GAIN_BY_PAPER.containsKey(paperId)) paperId else "默认(portra_endura)"
         // ---------- 1. 主图 JPEG（SDR，保持胶片观感，非 HDR 端所见即所得）----------
         val mainBos = ByteArrayOutputStream()
         sdrBitmap.compress(Bitmap.CompressFormat.JPEG, quality, mainBos)
@@ -118,27 +265,53 @@ object UltraHdrJpeg {
         val spx = IntArray(gw * gh)
         small.getPixels(spx, 0, gw, 0, 0, gw, gh)
         small.recycle()
+        // 第二帧同步缩到同一个 gw×gh —— 两帧必须逐像素对齐才能比。
+        var hpx: IntArray? = null
+        if (highlightFrame != null) {
+            val hs = Bitmap.createScaledBitmap(highlightFrame, gw, gh, true)
+            hpx = IntArray(gw * gh)
+            hs.getPixels(hpx, 0, gw, 0, 0, gw, gh)
+            hs.recycle()
+        }
         val gmRgb = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
-        // [r28] 顺手统计这张图的 gain 分布 —— 这是"HDR 到底有没有效"唯一能量化的证据。
-        // 曲线是 KNEE 0.5 以下恒等、RECOVERY_TOP 0.85 以上打满，所以真正被提升的
-        // 只有接近纸白的那一小撮像素：夜景、逆光、灯箱这类片子 boost 占比高，
-        // 一张本来就平的大白天照片可能是 0.0% —— 那种片子导出 HDR，在 HDR 屏上看不出差别。
+        // 统计这张图的 gain 分布 —— 这是"HDR 到底有没有效"唯一能量化的证据。
+        // 单帧曲线是 KNEE 0.5 以下恒等、RECOVERY_TOP 0.85 以上打满；双帧则看
+        // 第二帧真正读出了多少超出纸白的档数。
         var gMax = 1.0
         var boosted = 0            // gain > 1.05（肉眼刚能分辨）
         var strong = 0             // gain > 1.5（明显更亮）
         var boostSum = 0.0
-        for (i in spx.indices) {
-            val g = pixelGain(spx[i])
-            if (g > gMax) gMax = g
-            if (g > 1.05) { boosted++; boostSum += g }
-            if (g > 1.5) strong++
-            val v = encodeLog2(g)
-            gmRgb.setPixel(i % gw, i / gw, (0xFF shl 24) or (v shl 16) or (v shl 8) or v)
-        }
-        run {
+        if (hpx != null) {
+            // 第二帧在纸白区仍然顶到 255 的像素 = 真实高光超过第二帧能测的范围（再亮 3 档以上），
+            // 这些只能拿到"至少这么多"的下限，增益被 clamp 到峰值。
+            var clipped2 = 0
+            for (i in spx.indices) {
+                val g = dualGain(spx[i], hpx[i], gainTable, peak)
+                if (luma8(spx[i]) > LIFT_FULL && luma8(hpx[i]) > 253.0) clipped2++
+                if (g > gMax) gMax = g
+                if (g > 1.05) { boosted++; boostSum += g }
+                if (g > 1.5) strong++
+                val v = encodeLog2(g, peak, log2Peak)
+                gmRgb.setPixel(i % gw, i / gw, (0xFF shl 24) or (v shl 16) or (v shl 8) or v)
+            }
             val n = spx.size.coerceAtLeast(1)
-            Diagnostics.log("hdr", "增益图 ${gw}x$gh 增益>1.05 的像素 %.1f%% · >1.5 的 %.1f%%" +
-                " · 最大 %.2f · 被提亮部分均值 %.2f（画面越亮、高光越多，HDR 越看得出来）"
+            Diagnostics.log("hdr", "双帧 增益图 ${gw}x$gh +${"%.1f".format(evStep)}EV · 相纸表=$tableName" +
+                " · 增益>1.05 的 %.1f%% · >1.5 的 %.1f%% · 最大 %.2f · 均值 %.2f" +
+                " · 第二帧仍顶白的 %.1f%%（超出可测范围，按峰值封顶）"
+                    .format(boosted * 100.0 / n, strong * 100.0 / n, gMax,
+                        if (boosted > 0) boostSum / boosted else 1.0, clipped2 * 100.0 / n))
+        } else {
+            for (i in spx.indices) {
+                val g = pixelGain(spx[i])
+                if (g > gMax) gMax = g
+                if (g > 1.05) { boosted++; boostSum += g }
+                if (g > 1.5) strong++
+                val v = encodeLog2(g, peak, log2Peak)
+                gmRgb.setPixel(i % gw, i / gw, (0xFF shl 24) or (v shl 16) or (v shl 8) or v)
+            }
+            val n = spx.size.coerceAtLeast(1)
+            Diagnostics.log("hdr", "单帧 增益图 ${gw}x$gh 增益>1.05 的像素 %.1f%% · >1.5 的 %.1f%%" +
+                " · 最大 %.2f · 被提亮部分均值 %.2f（无第二帧：纸白封顶，只有提亮没有新细节）"
                     .format(boosted * 100.0 / n, strong * 100.0 / n, gMax,
                         if (boosted > 0) boostSum / boosted else 1.0))
         }
@@ -148,7 +321,7 @@ object UltraHdrJpeg {
         gmRgb.recycle()
 
         // ---------- 3. gain map 次图内嵌元数据 XMP（libultrahdr 从这里读增益元数据！）----------
-        val secSeg = buildAppSegment(0xE1, XAP_NS.toByteArray(Charsets.US_ASCII) + buildXmpSecondary())
+        val secSeg = buildAppSegment(0xE1, XAP_NS.toByteArray(Charsets.US_ASCII) + buildXmpSecondary(log2Peak))
         val gainMapStream = insertBeforeSos(gainJpeg, secSeg)
         val gainMapSize = gainMapStream.size
 
@@ -210,9 +383,10 @@ object UltraHdrJpeg {
     }
 
     /** gain map 次图 XMP：实际增益元数据（libultrahdr 解码从次图 XMP 读这些字段）。
-     *  GainMapMin/Max、HDRCapacityMin/Max 为 log2 值。字节对齐 libultrahdr generateXmpForSecondaryImage。 */
-    private fun buildXmpSecondary(): ByteArray {
-        val gmMaxLog2 = String.format(java.util.Locale.US, "%.6f", LOG2_PEAK)
+     *  GainMapMin/Max、HDRCapacityMin/Max 为 log2 值。字节对齐 libultrahdr generateXmpForSecondaryImage。
+     *  [r29] `log2Peak` 由调用方给：单帧是 log2(4)=2.0，双帧是 log2(2^evStep)=evStep。 */
+    private fun buildXmpSecondary(log2Peak: Double): ByteArray {
+        val gmMaxLog2 = String.format(java.util.Locale.US, "%.6f", log2Peak)
         val xmp = """
             <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.2">
               <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">

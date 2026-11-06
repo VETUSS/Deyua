@@ -1968,15 +1968,58 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                         // 保存/分享两条路共用同一份，不需要再各写一遍分支。
                                         var preEncoded: ByteArray? = null
                                         if (fmt == ExportFormat.UHDR_JPEG) {
-                                            Diagnostics.log("export", "HDR JPEG: gain map 高光扩展(合成, 非引擎 EDR) peak=4.0 knee=0.5 recTop=0.85")
+                                            // [r29] 真·HDR：先印一张「高光帧」——同一张负片、同一台放大机，
+                                            // 只把印相曝光加大 8 倍（+3 档），整张照片变暗，原本被相纸趾部
+                                            // 压成纸白的那一段高光因此重新有了梯度。
+                                            //
+                                            // 只有 RAW 值得这么做：8bit 输入里所有"白"都是同一个 255，
+                                            // 负片密度相同，第二帧印出来也是一片平，读不出任何新信息。
+                                            // 那种片子照旧走单帧（曲线提亮），并在说明里讲清楚。
+                                            var hdrFrame: Bitmap? = null
+                                            var evStep = 0.0
+                                            if (photoIsRaw) {
+                                                val pe0 = printExposure
+                                                val pe1 = (pe0 * 8f).coerceIn(0.05f, 20f)
+                                                evStep = Math.log((pe1 / pe0).toDouble()) / Math.log(2.0)
+                                                if (evStep >= 1.0) {
+                                                    hdrFrame = withEngineGate(120000L, "export hdr frame") {
+                                                        try {
+                                                            eng.setParams(sess, "{\"print_exposure\":$pe1}")
+                                                            eng.reprintToBitmap(sess, "full")
+                                                                ?: run {
+                                                                    // 没有负片缓存（比如刚导入就导出）就退回完整渲染
+                                                                    Diagnostics.log("export", "高光帧 reprint 不可用，回退完整渲染")
+                                                                    eng.renderToBitmap(sess, "full")
+                                                                }
+                                                        } finally {
+                                                            // 无论成败都要把印相曝光还回去，否则接下来的
+                                                            // 预览/再导出会全部偏暗
+                                                            runCatching { eng.setParams(sess, "{\"print_exposure\":$pe0}") }
+                                                        }
+                                                    }
+                                                    Diagnostics.log("export",
+                                                        "HDR 高光帧 print_exposure $pe0→$pe1 (+${"%.2f".format(evStep)}EV) " +
+                                                        "ok=${hdrFrame != null} ${hdrFrame?.let { "${it.width}x${it.height}" }}")
+                                                } else {
+                                                    Diagnostics.log("export", "HDR 高光帧跳过：印相曝光已顶到 20，" +
+                                                        "加不了档（$pe0→$pe1）")
+                                                }
+                                            } else {
+                                                Diagnostics.log("export", "HDR 单帧：输入不是 RAW，没有超出纸白的余量可读")
+                                            }
                                             runCatching {
                                                 val exif1 = Exporter.exifApp1(ctx, full,
                                                     exportMeta(full.width, full.height), srcExif,
                                                     full.width, full.height)
-                                                val hb = UltraHdrJpeg.encode(full, full.width, full.height, q, exif1)
+                                                val hb = UltraHdrJpeg.encode(full, full.width, full.height, q, exif1,
+                                                    hdrFrame, if (hdrFrame != null) evStep else UltraHdrJpeg.HDR_EV_STEP,
+                                                    // 增益表按相纸选：8 张相纸的纸白锚点差到 100 个码值，
+                                                    // 共用一张会把换相纸的增益整体算高或算低。直扫底片没有相纸，传 null。
+                                                    if (scanFilm) null else printVariant)
                                                 preEncoded = hb
-                                                Diagnostics.log("export", "HDR JPEG 封装 ${full.width}x${full.height} bytes=${hb.size} exif=${exif1?.size ?: 0}B")
+                                                Diagnostics.log("export", "HDR JPEG 封装 ${full.width}x${full.height} bytes=${hb.size} exif=${exif1?.size ?: 0}B 模式=${if (hdrFrame != null) "双帧 +${"%.2f".format(evStep)}EV" else "单帧合成"}")
                                             }.onFailure { e -> Diagnostics.log("export", "HDR JPEG 编码异常 ${e.message}") }
+                                            hdrFrame?.let { if (!it.isRecycled) it.recycle() }
                                             if (preEncoded == null) { exportOk = false; status = "导出失败：HDR 数据获取失败"; onDone(); return@Thread }
                                         }
                                         if (sizeL != "全尺寸" && preEncoded == null) {

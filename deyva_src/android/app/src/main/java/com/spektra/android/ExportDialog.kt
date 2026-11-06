@@ -232,7 +232,7 @@ private fun formatNote(f: ExportFormat, heifOk: Boolean): String = when (f) {
     ExportFormat.JPEG -> "有损压缩，任何设备都能打开；日常分享用这个。"
     ExportFormat.PNG -> "无损、支持透明，文件较大；需要再修图时用。"
     ExportFormat.TIFF -> "16 位无损，给后期留足余量；单张动辄几十 MB。"
-    ExportFormat.UHDR_JPEG -> "8 位主图 + 合成增益图：HDR 屏提亮高光，普通屏回退 SDR；已裁掉的细节不会回来。"
+    ExportFormat.UHDR_JPEG -> "8 位主图 + 增益图。RAW 输入会多印一帧 3 档，把压在纸白里的高光读回来；JPEG 输入没有这份余量。"
     ExportFormat.HEIF -> if (heifOk)
         "HEVC 编码，体积约为 JPEG 的一半；容器不带 ICC，色彩固定 sRGB。"
     else "系统低于 Android 9，或本机没有 HEVC 编码器 —— 这一档不可选。"
