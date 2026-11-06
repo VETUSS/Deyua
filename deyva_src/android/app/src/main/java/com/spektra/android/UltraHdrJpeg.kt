@@ -119,9 +119,28 @@ object UltraHdrJpeg {
         small.getPixels(spx, 0, gw, 0, 0, gw, gh)
         small.recycle()
         val gmRgb = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+        // [r28] 顺手统计这张图的 gain 分布 —— 这是"HDR 到底有没有效"唯一能量化的证据。
+        // 曲线是 KNEE 0.5 以下恒等、RECOVERY_TOP 0.85 以上打满，所以真正被提升的
+        // 只有接近纸白的那一小撮像素：夜景、逆光、灯箱这类片子 boost 占比高，
+        // 一张本来就平的大白天照片可能是 0.0% —— 那种片子导出 HDR，在 HDR 屏上看不出差别。
+        var gMax = 1.0
+        var boosted = 0            // gain > 1.05（肉眼刚能分辨）
+        var strong = 0             // gain > 1.5（明显更亮）
+        var boostSum = 0.0
         for (i in spx.indices) {
-            val v = encodeLog2(pixelGain(spx[i]))
+            val g = pixelGain(spx[i])
+            if (g > gMax) gMax = g
+            if (g > 1.05) { boosted++; boostSum += g }
+            if (g > 1.5) strong++
+            val v = encodeLog2(g)
             gmRgb.setPixel(i % gw, i / gw, (0xFF shl 24) or (v shl 16) or (v shl 8) or v)
+        }
+        run {
+            val n = spx.size.coerceAtLeast(1)
+            Diagnostics.log("hdr", "增益图 ${gw}x$gh 增益>1.05 的像素 %.1f%% · >1.5 的 %.1f%%" +
+                " · 最大 %.2f · 被提亮部分均值 %.2f（画面越亮、高光越多，HDR 越看得出来）"
+                    .format(boosted * 100.0 / n, strong * 100.0 / n, gMax,
+                        if (boosted > 0) boostSum / boosted else 1.0))
         }
         val gmBos = ByteArrayOutputStream()
         gmRgb.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(80, 92), gmBos)
