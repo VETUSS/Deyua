@@ -39,9 +39,17 @@ spektrafilm —— https://github.com/andreavolpato/spektrafilm
 ================================================================================
 
 metal-cpp                Apache-2.0
-LibRaw                   LGPL-2.1 / CDDL-1.0（RAW 解码）
 androidx / Jetpack       Apache-2.0
 Vulkan-Headers           Apache-2.0
+
+LibRaw 0.22.2            LGPL-2.1（RAW 解码）
+   LibRaw 采用 LGPL-2.1 / CDDL-1.0 双许可，本项目选择 LGPL-2.1 分支使用。
+   许可证全文：notices/LibRaw-LGPL-2.1.txt
+
+   说明：Deyva 整体以 GPL-3.0-or-later 分发。LGPL-2.1 第 3 条允许将受该许可
+   约束的库改为按 GNU GPL 第 2 版或更高版本分发，因此 LibRaw 的义务由本应用
+   GPL-3.0 的源码提供义务一并履行。这也是 LibRaw 以静态方式链接进
+   libjni_raw.so 仍然合规的原因。
 
 ================================================================================
 四、关于签名校验
