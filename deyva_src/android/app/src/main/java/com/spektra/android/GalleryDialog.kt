@@ -155,7 +155,9 @@ fun GalleryPage(onClose: () -> Unit) {
     var selectedBmp by remember { mutableStateOf<Bitmap?>(null) }
     var hidden by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf<GalleryPhoto?>(null) }
-    // 相册 HDR 显示（可开可关）：开启时对当前成片叠加高光恢复，与导出 gain map 同一曲线
+    // 相册 HDR 模拟（可开可关）：开启时把已解码的 SDR 位图按导出 gain map 的
+    // 同一条高光曲线提亮。它**不解码文件里的增益图**，也不切换屏幕到 HDR 模式，
+    // 所以只是"如果 HDR 屏看到会是什么样"的近似预览，别把它当成 HDR 播放。
     var hdrOn by remember { mutableStateOf(false) }
     var hdrBmp by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -191,7 +193,7 @@ fun GalleryPage(onClose: () -> Unit) {
                             Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
                                 .iosTap(pressDim = 0.5f, haptic = true) { hdrOn = !hdrOn },
                                 contentAlignment = Alignment.Center) {
-                                Text(if (hdrOn) "● HDR" else "○ HDR", color = if (hdrOn) Orange else Dv.label2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(if (hdrOn) "● HDR 模拟" else "○ HDR 模拟", color = if (hdrOn) Orange else Dv.label2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
                                 .iosTap(pressDim = 0.5f) { sharePhoto(ctx, ph.uri) },

@@ -119,7 +119,7 @@ object HeifExport {
     }
 
     /**
-     * 真正落盘的一段：建 writer → 塞 EXIF → 起 Surface → 画一帧 → stop。
+     * 真正落盘的一段：建 writer → 取 Surface → start → 塞 EXIF → 画一帧 → stop。
      *
      * grid（拼贴）默认开，HeifWriter 会自己按 tile 切；小图关掉能少两层盒子、也少几条
      * tile 接缝。超过 4096px 的长边仍交给它切 —— 单帧 HEVC 有编码器自己的尺寸上限。
@@ -137,15 +137,22 @@ object HeifExport {
             .build()
         var surface: Surface? = null
         try {
-            // EXIF 必须在 start() 之前登记到第 0 张图；写不进去也要把图导出来，
-            // 只是少配方/拍摄信息 —— 元数据永远不该拖垮成片。
-            if (exif != null) {
-                runCatching { writer.addExifData(0, exif, 0, exif.size) }
-                    .onFailure { Diagnostics.log("heif", "EXIF 未写入 ${it.javaClass.simpleName}") }
-            }
             val s = writer.getInputSurface()
             surface = s
             writer.start()
+            // EXIF 必须在 start() **之后**登记。WriterBase.addExifData 内部调的是
+            // checkStarted(true)：mStarted 为 false 就抛 IllegalStateException(
+            // "Already started"，措辞反了，但条件就是这样)。r26 真机日志里
+            // "heif: EXIF 未写入 IllegalStateException" 就是它 —— 图照常导出，
+            // 只是配方和拍摄信息全丢了。getInputSurface 反过来要求 start 之前调用，
+            // 所以三者的次序只能是：surface → start → exif → 画帧 → stop。
+            // EXIF 内容复用 JPEG 链路的 APP1 段（"Exif\0\0" + TIFF），正是
+            // androidx HeifWriter 文档要求的格式。
+            if (exif != null) {
+                runCatching { writer.addExifData(0, exif, 0, exif.size) }
+                    .onFailure { Diagnostics.log("heif", "EXIF 未写入 ${it.javaClass.simpleName}: ${it.message}") }
+                    .onSuccess { Diagnostics.log("heif", "EXIF 已登记 ${exif.size}B") }
+            }
             val canvas = s.lockCanvas(null) ?: error("lockCanvas 返回 null")
             // 先铺一层不透明底：Surface 首帧可能是脏的，PNG 带 alpha 的成片
             // 直接画上去会透出旧内容。

@@ -1414,7 +1414,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             Text("原图 · 松手返回成片", color = Dv.label1, fontSize = 10.5f.sp)
                         }
                     }
-                    // HDR 预览开关（默认关）
+                    // HDR 预览开关（默认关）。[r27] 明确叫「模拟」：这里只是把 SDR 位图
+                    // 按导出 gain map 的同一条高光曲线提亮，画在普通 ARGB_8888 上，
+                    // 并没有把屏幕切成 HDR 模式，也不是在解码文件里的增益图。
                     Box(Modifier.align(Alignment.TopEnd).padding(12.dp).clip(RoundedCornerShape(14.dp))
                         .background(if (previewHdr) Dv.accentSoft else Dv.glassBar)
                         .border(1.dp, if (previewHdr) Dv.accent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.08f),
@@ -1425,7 +1427,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             Box(Modifier.size(5.dp).clip(CircleShape)
                                 .background(if (previewHdr) Dv.accent else Dv.label3))
                             Spacer(Modifier.width(6.dp))
-                            Text("HDR", color = if (previewHdr) Dv.accent else Dv.label2,
+                            Text("HDR 模拟", color = if (previewHdr) Dv.accent else Dv.label2,
                                 fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.2.sp)
                         }
                     }
@@ -1944,17 +1946,36 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                         setStep(2, true, false); setStep(3, false, true)
                                         Diagnostics.log("export", "full 渲染 ${full.width}x${full.height}")
                                         var out = full
-                                        // ---- Ultra HDR JPEG：全尺寸，主图=SDR 渲染（Lightroom 高光恢复派生 gain map，无需 EDR 双渲染）----
+                                        // [r27] 配方文本抽成一个带尺寸入参的小函数：HDR JPEG 要在
+                                        // 缩放之前就把 EXIF 算好（它走预编码字节，绕过了后面那条
+                                        // 写 EXIF 的链），而普通格式要用缩放**之后**的真实像素数。
+                                        val nowS = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date())
+                                        val srcExif = ExifInherit.read(ctx, srcUri)
+                                        fun exportMeta(mw: Int, mh: Int): String = buildString {
+                                            append("胶片: ${labelOf(filmVariant)}")
+                                            append(if (scanFilm) " · 直扫底片（未经相纸）" else " · 相纸: ${labelOf(printVariant)}")
+                                            append("\n曝光: ${"%.1f".format(exposureEv)} EV")
+                                            append("\n颗粒: ${"%.2f".format(grainAmount)}×")
+                                            append("\n光晕: ${"%.2f".format(halationAmount)}×")
+                                            append("\n移除防光晕层: ${if (antihalationRemoved) "是" else "否"}")
+                                            append("\n色彩: $renderColor")
+                                            append("\n尺寸: ${mw}×${mh}")
+                                            append("\n冲洗于: $nowS")
+                                        }
+                                        // ---- Ultra HDR JPEG：全尺寸，主图=SDR 渲染（高光恢复派生 gain map）----
                                         // [r20] 这里从"只装 HDR 字节"改成"装任何已经在别处编好的字节"：
                                         // HDR JPEG（libultrahdr）和 HEIF（HeifWriter）都是这样，后面
                                         // 保存/分享两条路共用同一份，不需要再各写一遍分支。
                                         var preEncoded: ByteArray? = null
                                         if (fmt == ExportFormat.UHDR_JPEG) {
-                                            Diagnostics.log("export", "HDR JPEG: libultrahdr 兼容 gain map 次图内嵌 XMP 元数据（无 EDR 双渲染）peak=4.0 knee=0.5 recTop=0.85")
+                                            Diagnostics.log("export", "HDR JPEG: gain map 高光扩展(合成, 非引擎 EDR) peak=4.0 knee=0.5 recTop=0.85")
                                             runCatching {
-                                                val hb = UltraHdrJpeg.encode(full, full.width, full.height, q)
+                                                val exif1 = Exporter.exifApp1(ctx, full,
+                                                    exportMeta(full.width, full.height), srcExif,
+                                                    full.width, full.height)
+                                                val hb = UltraHdrJpeg.encode(full, full.width, full.height, q, exif1)
                                                 preEncoded = hb
-                                                Diagnostics.log("export", "HDR JPEG 封装 ${full.width}x${full.height} bytes=${hb.size}")
+                                                Diagnostics.log("export", "HDR JPEG 封装 ${full.width}x${full.height} bytes=${hb.size} exif=${exif1?.size ?: 0}B")
                                             }.onFailure { e -> Diagnostics.log("export", "HDR JPEG 编码异常 ${e.message}") }
                                             if (preEncoded == null) { exportOk = false; status = "导出失败：HDR 数据获取失败"; onDone(); return@Thread }
                                         }
@@ -1973,19 +1994,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                         // [r11 第 4 批] 配方详情 + 继承的拍摄信息，两条保存路径共用
                                         // （共享出去的也是成片，凭什么不带 EXIF）。EXIF 是旁路信息，
                                         // 永远不进引擎；读不到源片就退回"只写成片标签"的老行为。
-                                        val nowS = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date())
-                                        val meta = buildString {
-                                            append("胶片: ${labelOf(filmVariant)}")
-                                            append(if (scanFilm) " · 直扫底片（未经相纸）" else " · 相纸: ${labelOf(printVariant)}")
-                                            append("\n曝光: ${"%.1f".format(exposureEv)} EV")
-                                            append("\n颗粒: ${"%.2f".format(grainAmount)}×")
-                                            append("\n光晕: ${"%.2f".format(halationAmount)}×")
-                                            append("\n移除防光晕层: ${if (antihalationRemoved) "是" else "否"}")
-                                            append("\n色彩: $renderColor")
-                                            append("\n尺寸: ${out.width}×${out.height}")
-                                            append("\n冲洗于: $nowS")
-                                        }
-                                        val srcExif = ExifInherit.read(ctx, srcUri)
+                                        val meta = exportMeta(out.width, out.height)
                                         Diagnostics.log("export", "继承源片 EXIF ${srcExif.size} 条 ${srcExif.keys.take(6)}")
                                         // [r20] HEIF 必须缩放之后再编码（HeifWriter 的花费跟像素数成正比，
                                         // 先编全尺寸再缩等于白算一遍）；也不能走 Exporter.encodeBytes ——
@@ -2579,7 +2588,8 @@ private fun avgSat(b: Bitmap): Float {
 /** 平均色相 / 饱和 / 亮度（64×64 采样）。色相按饱和度加权做圆周平均 —— 直接算术平均会在
  *  0°/360° 处把红紫拉成青绿。只用于日志里判断"冲洗有没有把某种颜色推走"。 */
 private class HsvStat(val h: Float, val s: Float, val v: Float,
-                       val greenShare: Float = 0f, val greenHue: Float = 0f)
+                       val greenShare: Float = 0f, val greenHue: Float = 0f,
+                       val coherence: Float = 0f)
 
 /**
  * 把"原图 vs 成片"的色相并排写进诊断日志。
@@ -2592,9 +2602,12 @@ private class HsvStat(val h: Float, val s: Float, val v: Float,
  * 而且大面积灰（s≈0，色相无意义）会把结果拖向随便哪个方向。
  */
 private fun logColourPair(tag: String, inH: HsvStat, outH: HsvStat) {
+    val weak = minOf(inH.coherence, outH.coherence) < 0.25f
     Diagnostics.log("colour",
-        ("$tag 整体 原图 %.1f°/s%.3f/v%.2f → 成片 %.1f°/s%.3f/v%.2f | Δ色相 %+.1f°")
-            .format(inH.h, inH.s, inH.v, outH.h, outH.s, outH.v, hueDelta(inH.h, outH.h)))
+        ("$tag 整体 原图 %.1f°/s%.3f/v%.2f → 成片 %.1f°/s%.3f/v%.2f | Δ色相 %+.1f° " +
+            "| 集中 R=%.2f/%.2f" + if (weak) " 分布分散，Δ 不可信" else "")
+            .format(inH.h, inH.s, inH.v, outH.h, outH.s, outH.v, hueDelta(inH.h, outH.h),
+                inH.coherence, outH.coherence))
     if (inH.greenShare > 0.02f && outH.greenShare > 0.02f) {
         Diagnostics.log("colour",
             ("$tag 绿带(75–165°) 占比 %.0f%%→%.0f%% 色相 %.1f°→%.1f° | Δ色相 %+.1f°")
@@ -2646,8 +2659,13 @@ private fun avgHueSat(b: Bitmap): HsvStat {
     if (h < 0f) h += 360f
     var gh = if (gw > 1e-9) Math.toDegrees(Math.atan2(gy, gx)).toFloat() else 0f
     if (gh < 0f) gh += 360f
+    // [r27] 圆周平均的"合力长度" R=|Σ s·e^{i·h}| / Σs。
+    // R→1 表示全图色相集中（Δ 有意义）；R→0 表示橙/蓝两团势均力敌，
+    // 这时合成向量几乎为零，平均色相会随一点点权重变化整个翻到对面 ——
+    // 真机日志里那行 "32.1° → 206.8° Δ+174.7°" 就是这么来的，不是画面反色。
+    val coh = if (wsum > 1e-9) (Math.sqrt(hx * hx + hy * hy) / wsum).toFloat() else 0f
     return HsvStat(h, (sSum / n).toFloat(), (vSum / n).toFloat(),
-        gn.toFloat() / n, gh)
+        gn.toFloat() / n, gh, coh)
 }
 
 /** 两个色相之间的最短夹角（−180°…+180°）。 */

@@ -95,8 +95,18 @@ object UltraHdrJpeg {
         return (lg / LOG2_PEAK * 255.0).toInt().coerceIn(0, 255)
     }
 
-    /** 编码为 Ultra HDR JPEG。仅需 SDR 主图（Lightroom 高光恢复派生 gain map）。 */
-    fun encode(sdrBitmap: Bitmap, w: Int, h: Int, quality: Int = 90): ByteArray {
+    /**
+     * 编码为 Ultra HDR JPEG。仅需 SDR 主图（高光恢复派生 gain map）。
+     *
+     * [r27] `exifApp1` 是 [Exporter.exifApp1] 给出的 APP1 **载荷**
+     * （"Exif\0\0" + TIFF，不含 FFE1 与长度）。以前这一档是 5 个格式里唯一
+     * 不带配方/拍摄信息的：预编码字节直接走 saveBytes，绕过了 Exporter 里写
+     * EXIF 的那条链。现在把它作为普通 APP1 段插在主图 SOS 之前 —— 与 XMP、
+     * MPF 同一机制，不重写 JPEG、不动尾部的 gain map，容器偏移照常从最终
+     * 数组反算，离线字节校验（work/check_uhdr.py）两项都通过。
+     */
+    fun encode(sdrBitmap: Bitmap, w: Int, h: Int, quality: Int = 90,
+               exifApp1: ByteArray? = null): ByteArray {
         // ---------- 1. 主图 JPEG（SDR，保持胶片观感，非 HDR 端所见即所得）----------
         val mainBos = ByteArrayOutputStream()
         sdrBitmap.compress(Bitmap.CompressFormat.JPEG, quality, mainBos)
@@ -125,17 +135,21 @@ object UltraHdrJpeg {
 
         // ---------- 4. 主图 XMP：hdrgm:Version + GContainer 目录（Primary/GainMap）----------
         val primSeg = buildAppSegment(0xE1, XAP_NS.toByteArray(Charsets.US_ASCII) + buildXmpPrimary(gainMapSize))
-        val mainWithXmp = insertBeforeSos(mainJpeg, primSeg)
+        var primary = insertBeforeSos(mainJpeg, primSeg)
+        // EXIF 与 XMP 都是 APP1，顺序无所谓，但必须在 SOS 之前；插完再算 MPF 偏移。
+        if (exifApp1 != null && exifApp1.size in 7..65530) {
+            primary = insertBeforeSos(primary, buildAppSegment(0xE1, exifApp1))
+        }
 
         // ---------- 5. MPF Index IFD（libultrahdr 精确格式，偏移相对 TIFF）----------
         val mpfSegSize = MPF_BODY_SIZE + 4  // body(86) + FF E2 + len(2)
-        val sosInMain = findMarker(mainWithXmp, 0xDA)          // MPF 将插在此处
-        val gainMapFileOffset = mainWithXmp.size + mpfSegSize  // 拼上 MPF 后 gain map 的文件偏移
+        val sosInMain = findMarker(primary, 0xDA)          // MPF 将插在此处
+        val gainMapFileOffset = primary.size + mpfSegSize  // 拼上 MPF 后 gain map 的文件偏移
         val tiffOffset = sosInMain + 2 + 2 + 4                 // +FF E2, len, "MPF\0" -> 端序块(相对TIFF基准)
         val secondaryOffset = gainMapFileOffset - tiffOffset   // MPF 里 gain map 偏移（相对 TIFF）
-        val primarySize = mainWithXmp.size + mpfSegSize
+        val primarySize = primary.size + mpfSegSize
         val app2 = buildMpfSegment(primarySize, 0, gainMapSize, secondaryOffset)
-        val finalMain = insertBeforeSos(mainWithXmp, app2)
+        val finalMain = insertBeforeSos(primary, app2)
 
         // ---------- 6. 拼接：主图 + gain map 次图（含其 XMP）----------
         return finalMain + gainMapStream
