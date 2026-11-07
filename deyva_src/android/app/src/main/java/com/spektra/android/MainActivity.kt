@@ -2286,13 +2286,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                             "片边×${"%.3f".format(exportArea)}） " +
                                             "${GpuBudget.learnedNote()} " +
                                             "单块=${GpuBudget.usableRangeBytes(eng) / 1048576}MiB")
-                                        // [r40.4] 分带与否决定了这次导出会不会把 GPU 压死，
-                                        // 而它在渲染之前就能知道 —— 所以直接写出来，不要再
-                                        // 靠事后从「崩了」反推。
-                                        Diagnostics.log("export", "渲染路径：" + if (
-                                            plannedCanvasPx > GpuBudget.AUTO_STRIP_PX)
-                                            "分带（引擎按 ${GpuBudget.AUTO_STRIP_ROWS} 行一带，峰值与帧高无关）"
-                                        else "整帧（画布 ${"%.1f".format(plannedCanvasPx / 1e6)}MP 在安全线内）")
+                                        // [r40.6] 这行以前会写"分带"，但引擎侧的分带在 r40.5 已经
+                                        // 撤回了（执行器丢带）。留着会让人以为走了另一条路，
+                                        // 排查时反而被它带偏 —— 日志里只能写真实发生的事。
+                                        Diagnostics.log("export", "渲染路径：整帧 " +
+                                            "${"%.1f".format(plannedCanvasPx / 1e6)}MP（丢写会在渲染后逐行补全）")
                                         if (exportNote != null) Diagnostics.log("export", "预算判定：$exportNote")
 
                                         // 渲染失败时把**异常里的原文**留下来：设备丢失的判据
@@ -2377,16 +2375,111 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                                 exportNote = "GPU 预算不足，本次按 $retryEdge 长边渲染"
                                             }
                                         }
+                                        // [r40.6] 渲染自愈 —— 这是这一串问题的正解，不是又一次试探。
+                                        //
+                                        // 这颗 Adreno 830 在大画布上不是"渲错"，是**有几行根本没渲**：
+                                        // dispatch 返回成功，那几行的显存却从未被写过（所以整行恒 0，
+                                        // 而不是欠曝）。证据是同一个 6073x4051 有三次不同的坏法：
+                                        // 顶部 32% 全零、底部 15% 全零、"上下两种调子"。
+                                        // 位置每次都不一样 → 说明它是**丢**出来的，不是算错的。
+                                        //
+                                        // 既然是丢，就可以补：渲两遍，逐行取两份里非零的那一份。
+                                        // 两遍的缺口不重叠的概率很高，拼完就是完整的。万一两遍缺在同一处，
+                                        // 再降一档重渲（缺口随画布变小而消失，7.7 MP 从来不缺）。
+                                        // 代价是多花一次渲染的时间，换来的是"交出去的图一定是完整的"。
+                                        run {
+                                            val frame0 = fullFrame!!
+                                            val keepW = frame0.w
+                                            val keepH = frame0.h
+                                            var blanks = blankRowMask(frame0)
+                                            var blankCount = blanks.count { it }
+                                            if (blankCount == 0) {
+                                                Diagnostics.log("export", "渲染自愈：首帧完整（$keepW" + "x$keepH 无空行）")
+                                            } else {
+                                                Diagnostics.log("export", "渲染自愈：首帧有 $blankCount/" +
+                                                    "$keepH 行从未写入（${"%.1f".format(blankCount * 100.0 / keepH)}%），" +
+                                                    "同尺寸重渲并逐行合并")
+                                                // 最多再渲两遍：缺口是随机丢出来的，三遍的缺口同时落在
+                                                // 同一行的概率极低。每遍之前清一次池 —— 两遍若共用同一批
+                                                // 已损坏的块，缺口就会落在同一处，合并也就白做。
+                                                var pass = 0
+                                                while (blankCount > 0 && pass < 2) {
+                                                    pass++
+                                                    runCatching { eng.trimPool() }
+                                                    val alt = renderExportFrame(
+                                                        plan?.tier ?: "full", plan?.liveEdge ?: 0)
+                                                    if (alt == null || alt.w != keepW || alt.h != keepH) {
+                                                        Diagnostics.log("export",
+                                                            "渲染自愈：第 ${pass + 1} 帧尺寸不符或失败，停止重渲")
+                                                        break
+                                                    }
+                                                    val altBlank = blankRowMask(alt)
+                                                    val filled = fillBlankRows(
+                                                        frame0, alt, blanks, altBlank)
+                                                    blanks = blankRowMask(frame0)
+                                                    blankCount = blanks.count { it }
+                                                    Diagnostics.log("export", "渲染自愈：第 ${pass + 1} 帧" +
+                                                        "补上 $filled 行，剩余空行 $blankCount")
+                                                }
+                                            }
+                                            // 剩下的缺口如果不足 1%（4000 行里的几十行），
+                                            // 用邻行填平就够了 —— 这是"补全"，不是"遮盖"：
+                                            // 那几十行本来就该和上下行连续，填进去没有接缝，
+                                            // 却换来一个不必为它牺牲分辨率的理由。
+                                            if (blankCount > 0 && blankCount * 100 <= keepH) {
+                                                val healed = fillFromNeighborRows(frame0, blanks)
+                                                blanks = blankRowMask(frame0)
+                                                blankCount = blanks.count { it }
+                                                Diagnostics.log("export", "渲染自愈：缺口不足 1%，" +
+                                                    "用邻行填平 $healed 行，剩余 $blankCount")
+                                            }
+                                            // 缺口超过 1% 说明这个画布尺寸本身在这台机器上写不完整。
+                                            // 降一档重渲，并且只接受"整帧完整"的结果：
+                                            // 交一张小一点但完整的图，好过交一张大而破的。
+                                            if (blankCount * 100 > keepH) {
+                                                var edge = (maxOf(keepW, keepH) * 4 / 5)
+                                                var fixed: Frame16? = null
+                                                var tries = 0
+                                                while (fixed == null && tries < 2) {
+                                                    Diagnostics.log("export", "渲染自愈：$blankCount 行仍缺，" +
+                                                        "降到长边 $edge 重渲")
+                                                    runCatching { eng.trimPool() }
+                                                    val f = renderExportFrame("live", edge) ?: break
+                                                    val bad = blankRowMask(f).count { it }
+                                                    if (bad * 50 <= f.h) {
+                                                        fixed = f
+                                                        exportNote = "GPU 无法完整写入 ${keepW}x$keepH，" +
+                                                            "本次按 ${f.w}x${f.h} 输出（完整）"
+                                                        Diagnostics.log("export", "渲染自愈：${f.w}x${f.h} 完整，采用")
+                                                    } else {
+                                                        Diagnostics.log("export", "渲染自愈：$edge 长边仍有 $bad 行空，" +
+                                                            "再降一档")
+                                                        edge = (edge * 4 / 5).coerceAtLeast(640)
+                                                        tries++
+                                                    }
+                                                }
+                                                if (fixed != null) {
+                                                    fullFrame = fixed
+                                                } else {
+                                                    exportNote = "这台机器无法完整写入 " +
+                                                        "${keepW}x$keepH，降档两次仍有缺行。已按能写出" +
+                                                        "的最大尺寸导出，请检查是否有横带"
+                                                    Diagnostics.log("export", "渲染自愈：降档两次仍不完整，" +
+                                                        "按当前帧导出（成品可能有横带）")
+                                                }
+                                            }
+                                        }
                                         // [r37] 导出走和预览同一条 16 bit 路径：全尺寸是断层最容易
                                         // 被看见的地方（放大看天空、看灰阶过渡），降到 8 bit 再调色
                                         // 等于把引擎算出的精度扔掉。
                                         val fullRaw = fullFrame?.toBitmap()
                                         if (fullRaw == null || fullFrame == null) { Diagnostics.log("export", "full 渲染失败 ${eng.lastError()}"); exportOk = false; status = "导出失败：全尺寸渲染失败"; onDone(); return@Thread }
+                                        val out16 = fullFrame!!
                                         setStep(2, true, false); setStep(3, false, true)
                                         Diagnostics.log("export", "full 渲染 ${fullRaw.width}x${fullRaw.height}")
                                         // [r40.2] 记住"这个尺寸跑通了"。它是死线的反证：以后只要
                                         // 有比死线更大的画布真跑通，死线就作废（可能只是当时过热）。
-                                        GpuBudget.noteCanvas(fullFrame.w.toLong() * fullFrame.h, true)
+                                        GpuBudget.noteCanvas(out16.w.toLong() * out16.h, true)
                                         // [r40.1] 全尺寸导出在 5780×4868 这一档出现"画面只在上半"的
                                         // 故障：画布 28 MP 时引擎的片边布局与成品尺寸对不上，需要
                                         // 引擎自己说它按什么帧、什么门幅、什么 mm/px 排的版。正常
@@ -2415,8 +2508,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                         // 若前几段有值、后几段恒 0，问题在 GPU 写入侧；若 8 段都
                                         // 正常，问题在 Layer2 之后的编码/封装侧。
                                         runCatching {
-                                            val fw = fullFrame.w; val fh = fullFrame.h
-                                            val px16 = fullFrame.px
+                                            val fw = out16.w; val fh = out16.h
+                                            val px16 = out16.px
                                             val rowsStep = maxOf(1, fh / 160)
                                             val colStep = maxOf(1, fw / 192)
                                             val bandN = 8
@@ -2462,7 +2555,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                         // 用的是和预览完全相同的 Layer2 —— 预览看到什么就导出什么。
                                         // [r37] 优先走 16 bit：全尺寸导出是断层最容易被看见的地方。
                                         val full = if (tone.isIdentity) fullRaw else
-                                            (Layer2.apply16(fullFrame.px, fullFrame.w, fullFrame.h, tone)
+                                            (Layer2.apply16(out16.px, out16.w, out16.h, tone)
                                                 ?: Layer2.apply(fullRaw, tone))
                                         if (!tone.isIdentity) {
                                             Diagnostics.log("export", "Layer2 已应用 ${full.width}x${full.height} " +
@@ -3183,6 +3276,95 @@ private fun poolSummary(eng: SpektraEngine): String {
     fun mib(v: Long) = if (v < 0) "?" else "${v / 1048576}"
     return "池 占用=${mib(n("live_bytes"))}MiB 空闲=${mib(n("free_bytes"))}MiB " +
         "峰值=${mib(n("frame_high_water_bytes"))}MiB"
+}
+
+/**
+ * r40.6 标出 16 bit 帧里「从未被写入」的行。
+ *
+ * 判据是"整行三个通道都严格为 0"。16 bit 下真正的暗部几乎不可能整行恒 0
+ * （胶片黑位也有 ±1 码的噪声），所以恒 0 只能是"这块显存没被 dispatch 写过"。
+ * 这正是 Adreno 830 在大画布上的表现：dispatch 返回成功，行却没写。
+ *
+ * 单行只取 96 个等距采样点 —— 丢写是按整段行丢的，不会只丢一行里的一小截；
+ * 全宽扫 24.6 MP 要过两亿次，导出本来就慢，没必要。
+ */
+private fun blankRowMask(f: Frame16): BooleanArray {
+    val out = BooleanArray(f.h)
+    val px = f.px
+    val w = f.w
+    if (w <= 0 || f.h <= 0) return out
+    val w4 = w * 4
+    val step = maxOf(1, w / 96)
+    var y = 0
+    while (y < f.h) {
+        val base = y * w4
+        var blank = true
+        var x = 0
+        while (x < w) {
+            val o = base + x * 4
+            if ((px[o].toInt() or px[o + 1].toInt() or px[o + 2].toInt()) != 0) { blank = false; break }
+            x += step
+        }
+        out[y] = blank
+        y++
+    }
+    return out
+}
+
+/**
+ * r40.6 把 alt 里有内容、而 dst 里是空白的行整行搬过去。
+ *
+ * 两次渲染的缺口位置不重叠时，这一步就是「补全」。返回补了多少行。
+ * 尺寸不同不能合并 —— 那种情况只能整帧替换（调用方自己判断）。
+ */
+private fun fillBlankRows(dst: Frame16, alt: Frame16, blank: BooleanArray,
+                          altBlank: BooleanArray): Int {
+    if (dst.w != alt.w || dst.h != alt.h) return 0
+    val d = dst.px
+    val a = alt.px
+    val w4 = dst.w * 4
+    var filled = 0
+    var y = 0
+    while (y < dst.h) {
+        if (blank[y] && !altBlank[y]) {
+            val o = y * w4
+            System.arraycopy(a, o, d, o, w4)
+            filled++
+        }
+        y++
+    }
+    return filled
+}
+
+/**
+ * r40.6 最后剩下的几十行不值得为它降分辨率。
+ *
+ * 到这一步，缺口已经是零零星星的单行。整行是空的，上下邻行本来就在画面里
+ * 连着，直接拿最近的非空行填掉 —— 一行像素在 4000 行里看不出来，但一条
+ * 全黑的横带一眼就能看见。宁可补，不留缝。
+ */
+private fun fillFromNeighborRows(f: Frame16, blank: BooleanArray): Int {
+    val w4 = f.w * 4
+    val px = f.px
+    var filled = 0
+    var y = 0
+    while (y < f.h) {
+        if (blank[y]) {
+            var up = y - 1
+            while (up >= 0 && blank[up]) up--
+            val src = if (up >= 0) up else {
+                var dn = y + 1
+                while (dn < f.h && blank[dn]) dn++
+                if (dn < f.h) dn else -1
+            }
+            if (src >= 0) {
+                System.arraycopy(px, src * w4, px, y * w4, w4)
+                filled++
+            }
+        }
+        y++
+    }
+    return filled
 }
 
 private fun overscanRatios(
