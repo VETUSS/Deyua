@@ -569,6 +569,12 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
             // crop_w/h == 1 时它恰好是 0，geometry 走 identity 分支（连节点都不跑）。
             val cx = (1.0 - cw) / 2.0
             val cy = (1.0 - ch) / 2.0
+            // [r40.1] 下发到引擎的裁剪必须能一眼看到：片边是全尺寸导出里唯一一处
+            // 会改变"帧"尺寸的地方，而帧尺寸又决定画布（长边 = 帧宽 + 两边留白）。
+            // 以前这行只走 android Log.i，诊断日志里看不到，出问题只能猜。
+            Diagnostics.log("render", "OVSCROP fmt=$overscanFormat src=${sourceW}x$sourceH " +
+                "crop=${"%.4f".format(cw)}x${"%.4f".format(ch)} origin=${"%.4f".format(cx)},${"%.4f".format(cy)} " +
+                "→ 帧约 ${(cw * sourceW).toInt()}x${(ch * sourceH).toInt()}")
             android.util.Log.i("Deyva",
                 "overscan: fmt=$overscanFormat mode=$overscanMode gate=$overscanGate holes=$overscanHoles carrier=$overscanCarrier " +
                 "fog=$overscanFog leaks=$overscanLeaks src=${sourceW}x$sourceH crop=${"%.4f".format(cw)}x${"%.4f".format(ch)} " +
@@ -2312,6 +2318,59 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                         if (fullRaw == null || fullFrame == null) { Diagnostics.log("export", "full 渲染失败 ${eng.lastError()}"); exportOk = false; status = "导出失败：全尺寸渲染失败"; onDone(); return@Thread }
                                         setStep(2, true, false); setStep(3, false, true)
                                         Diagnostics.log("export", "full 渲染 ${fullRaw.width}x${fullRaw.height}")
+                                        // [r40.1] 全尺寸导出在 5780×4868 这一档出现"画面只在上半"的
+                                        // 故障：画布 28 MP 时引擎的片边布局与成品尺寸对不上，需要
+                                        // 引擎自己说它按什么帧、什么门幅、什么 mm/px 排的版。正常
+                                        // 渲染路径每帧都会打 OVSLAYOUT，导出这条路径以前不打，所以
+                                        // 出问题时只能靠猜。注意：这一句会按 **live** 档重算布局，
+                                        // 必须放在 renderExportFrame 之后，否则会把全尺寸的布局冲掉。
+                                        if (overscanActive && !forceNoOverscan) runCatching {
+                                            Diagnostics.log("export", "EXPLAYOUT " + eng.overscanLayout(sess).take(420))
+                                        }
+                                        Diagnostics.log("export", "EXPORTDIMS tier=${plan?.tier ?: "full"} " +
+                                            "edge=${plan?.liveEdge ?: 0} src=${sourceW}x$sourceH " +
+                                            "area=${"%.3f".format(exportArea)} " +
+                                            "ssbo=${GpuBudget.usableRangeBytes(eng) / 1048576}MiB " +
+                                            "px=${"%.1f".format(fullRaw.width.toDouble() * fullRaw.height / 1e6)}MP")
+                                        // [r40.1] 渲染后自检：把 16 bit 帧按横向切成 8 段，
+                                        // 统计每段亮度均值 + "整条扫描线全为 0"的行数。全零行
+                                        // 意味着这些像素**从未被写过**（不是欠曝），这是把
+                                        // "画布只画了一半 / 下半截没被 dispatch 覆盖"与"画面本来
+                                        // 就暗"分开的唯一硬判据，不依赖对成品的肉眼判断。
+                                        // 段均 -> 8 个数就是成品的纵向剖面：正常照片各段差别不大，
+                                        // 若前几段有值、后几段恒 0，问题在 GPU 写入侧；若 8 段都
+                                        // 正常，问题在 Layer2 之后的编码/封装侧。
+                                        runCatching {
+                                            val fw = fullFrame.w; val fh = fullFrame.h
+                                            val px16 = fullFrame.px
+                                            val rowsStep = maxOf(1, fh / 160)
+                                            val colStep = maxOf(1, fw / 192)
+                                            val bandN = 8
+                                            val bandSum = DoubleArray(bandN)
+                                            val bandCnt = LongArray(bandN)
+                                            var zeroRows = 0
+                                            var lastNonZero = -1
+                                            var y = 0
+                                            while (y < fh) {
+                                                var rowMax = 0
+                                                val b = (y.toLong() * bandN / fh).toInt().coerceIn(0, bandN - 1)
+                                                var x = 0
+                                                while (x < fw) {
+                                                    val v = px16[(y * fw + x) * 4].toInt() and 0xFFFF
+                                                    if (v > rowMax) rowMax = v
+                                                    bandSum[b] += v.toDouble(); bandCnt[b]++
+                                                    x += colStep
+                                                }
+                                                if (rowMax == 0) zeroRows++ else lastNonZero = y
+                                                y += rowsStep
+                                            }
+                                            val bands = (0 until bandN).joinToString(",") { b ->
+                                                "%.0f".format(if (bandCnt[b] > 0) bandSum[b] / bandCnt[b] / 257.0 else 0.0)
+                                            }
+                                            Diagnostics.log("export", "EXPORTCHECK ${fw}x$fh " +
+                                                "段均(0-255)=$bands 全零行=$zeroRows 末非零行=$lastNonZero " +
+                                                "行步=$rowsStep 列步=$colStep")
+                                        }
                                         // [r33] 调色必须在 HDR 封装**之前**，而且必须作用在 full 本身
                                         // 而不是放在最后对成品再套一遍：
                                         //  · gain map 是相对 SDR 主图算的，主图先调色、增益图后生成，
@@ -2548,9 +2607,21 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
 
     if (showLog) {
         val eng = engine
-        val text = remember(eng) {
+        // [r40.1] 引擎侧的当前参数（只摘片边与几何）。诊断日志原来只有"参数 Schema"
+        // ——那是字段表，不是这一张图实际生效的值；片边画幅没裁对、留白算错的时候，
+        // 唯一能定位的就是 io.geometry.crop_* 与 film_render.overscan.* 的实际数值。
+        // 这里用 showLog 作 key，每次打开面板都重新问一次引擎，不吃旧值。
+        val liveParams = remember(showLog, eng, session) {
+            if (eng == null || session == 0L) ""
+            else runCatching { eng.getParams(session) }.getOrNull()?.let { json ->
+                val re = Regex("\"((?:io\\.geometry|film_render\\.overscan|io\\.preview)[^\"]*)\"\\s*:\\s*(\"[^\"]*\"|[^,}]+)")
+                re.findAll(json).joinToString("\n") { "${it.groupValues[1]} = ${it.groupValues[2].trim()}" }
+            } ?: ""
+        }
+        val text = remember(eng, liveParams) {
             buildString {
                 append("==== 引擎能力 ====\n").append(eng?.capabilities ?: "(未创建)").append("\n\n")
+                append("==== 当前片边/几何 ====\n").append(liveParams.ifEmpty { "(未就绪)" }).append("\n\n")
                 append("==== 参数 Schema ====\n").append(eng?.paramsSchema ?: "").append("\n\n")
                 append("==== 运行日志 ====\n").append(Diagnostics.dump())
             }
