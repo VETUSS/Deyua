@@ -1,25 +1,38 @@
 package com.spektra.android
 
+import android.content.Context
+import android.content.SharedPreferences
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/**
- * [r40] 这台设备一次能渲染多少像素，以及导出该走哪条路。
- *
- * 引擎的每个平面都是 `w * h * 3 * 4` 字节的 float32，并且**整块**绑成一个
- * SSBO；超过 `maxStorageBufferRange` 的 dispatch 会被拒绝，在某些 Adreno 上
- * 直接表现为设备丢失（之后连小图都渲不出来，必须重建引擎）。
- *
- * 以前这里是一个写死的 128 MiB：等于拿最小设备的上限给所有设备定价。现在
- * 上限由引擎按设备真实值上报（`capabilities.backend.max_storage_buffer_range`），
- * 于是 256 MiB / 1 GiB 的设备能直接按原生分辨率导出，而 128 MiB 的设备会
- * 拿到它真正装得下的最大长边，并把差距如实写在导出对话框里。
- *
- * 三条约束取小：
- *  1. GPU 单块缓冲 —— 硬上限，超了不是慢，是崩；
- *  2. Java 堆 —— 渲染结果要落成 Frame16（8 B/px）再转 Bitmap（4 B/px）；
- *  3. 用户选的导出台阶 —— 比源图小就直接按那个尺寸渲染，不做「先渲全幅再缩」。
- */
+//
+// 这台设备一次能渲染多少像素，以及导出该走哪条路。
+//
+// 引擎的每个平面都是 `w * h * 3 * 4` 字节的 float32，并且**整块**绑成一个
+// SSBO；超过上限的 dispatch 在 Adreno 上不只是报错，而是直接把 VkDevice 弄丢
+// （之后连小图都渲不出来，必须重建引擎）。
+//
+// [r40] 三条约束取小：
+//  1. GPU 单块缓冲 —— 硬上限，超了不是慢，是崩；
+//  2. Java 堆 —— 渲染结果要落成 Frame16（8 B/px）再转 Bitmap（4 B/px）；
+//  3. 用户选的导出台阶 —— 比源图小就直接按那个尺寸渲染，不做「先渲全幅再缩」。
+//
+// [r40.2] 第 1 条以前直接读 `capabilities.backend.max_storage_buffer_range`，
+// 这是一个**假数**：Adreno 830 报 2147483647（2 GiB），那是 32 位类型的钳位，
+// 不是"能分配多少"。于是 28.1 MP 的片边画布被判定"装得下"，导出走到最后一
+// 步才炸：
+//  · 一次 5780×4868 的导出 → `Vulkan compute dispatch failed (VkResult -4)`
+//    （设备丢失，日志 20:13 那次）；
+//  · 更早一次同样尺寸"成功"了，但下半幅从未被写入 —— 成品只有上面一小条。
+// 两者是同一个病：画布太大，GPU 在压力边缘上不是崩就是静默丢写。
+//
+// 现在改为两条**能验算**的上限，取小：
+//  · 实测线：任何一次导出失败都按 0.8 记下"死线"，以后不再越过它，成功后
+//    再逐步放开（持久化在 SharedPreferences，跨会话有效）；
+//  · 画布不许比原片更大：片边是"从照片里让出来的一圈边"，不该凭空把 22 MP
+//    的画面包装成 28 MP 的画布 —— 那一圈边本身没有更多信息，却要按画布面积
+//    付 GPU 内存和 dispatch 时间。
+//
 object GpuBudget {
 
     /** 平面：3 通道 × float32。 */
@@ -41,11 +54,66 @@ object GpuBudget {
     private const val MIN_REPORTED_RANGE = 32L * 1024 * 1024
     private const val FALLBACK_RANGE = 128L * 1024 * 1024
 
-    /** 单块 SSBO 的可用字节数。 */
+    // ---- 实测死线 ----------------------------------------------------------
+    private const val PREF = "gpu_budget"
+    private const val K_BAD = "dead_canvas_px"
+    private const val K_GOOD = "best_canvas_px"
+
+    /** 越过死线要退多少：留 20% 余量，避免在"刚好炸"的尺寸上反复试探。 */
+    private const val BACKOFF = 0.80
+
+    @Volatile private var prefs: SharedPreferences? = null
+    @Volatile private var deadPx = 0L
+    @Volatile private var bestPx = 0L
+
+    /** 启动时挂一次，读回上几次会话学到的死线。 */
+    fun attach(ctx: Context) {
+        if (prefs != null) return
+        val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        deadPx = p.getLong(K_BAD, 0L)
+        bestPx = p.getLong(K_GOOD, 0L)
+        prefs = p
+    }
+
+    /** 给日志/诊断面板看的一行账。 */
+    fun learnedNote(): String =
+        "实测上限：死线=${if (deadPx > 0) "${deadPx / 1000000}MP" else "无"} " +
+            "跑通过的最大画布=${if (bestPx > 0) "${bestPx / 1000000}MP" else "无"}"
+
+    /**
+     * 记一次实测结果（`px` = 这次要渲染的**画布**像素数，不是帧）。
+     *
+     * 失败就把死线压到这个尺寸以下并持久化；成功且比记住的死线还大，说明
+     * 之前那次多半是偶发（过热、后台占用），把死线撤掉。
+     */
+    fun noteCanvas(px: Long, ok: Boolean) {
+        if (px <= 0) return
+        val p = prefs
+        if (ok) {
+            if (px > bestPx) {
+                bestPx = px
+                p?.edit()?.putLong(K_GOOD, px)?.apply()
+            }
+            if (deadPx in 1 until px) {
+                deadPx = 0L
+                p?.edit()?.remove(K_BAD)?.apply()
+            }
+        } else if (deadPx == 0L || px < deadPx) {
+            deadPx = px
+            p?.edit()?.putLong(K_BAD, px)?.apply()
+        }
+    }
+
+    /** 单块 SSBO 的可用字节数：驱动上报值与实测死线取小。 */
     fun usableRangeBytes(engine: SpektraEngine): Long {
         val reported = engine.maxStorageBufferRange
         val range = if (reported >= MIN_REPORTED_RANGE) reported else FALLBACK_RANGE
-        return (range * HEADROOM).toLong()
+        var bytes = (range * HEADROOM).toLong()
+        if (deadPx > 0) {
+            val learned = (deadPx * BACKOFF * BYTES_PER_PX).toLong()
+            if (learned < bytes) bytes = learned
+        }
+        return bytes
     }
 
     /**
@@ -79,7 +147,7 @@ object GpuBudget {
     data class ExportPlan(val tier: String, val liveEdge: Int, val note: String?)
 
     /**
-     * 导出**渲染之前**判定，绝不先试一次会顶破 SSBO 的 full。
+     * 导出**渲染之前**判定，绝不先试一次会顶破上限的 full。
      *
      * `overscanArea` 由调用方从当前布局的 frame→canvas 倍率外推（倍率与 tier
      * 尺寸无关，所以用 live 的布局算 full 的账也是准的）。
@@ -90,14 +158,29 @@ object GpuBudget {
     fun planExport(
         engine: SpektraEngine,
         srcW: Int, srcH: Int,
+        kept: Double,
         overscanArea: Double,
         targetEdge: Int,
     ): ExportPlan? {
         if (srcW <= 0 || srcH <= 0) return null
         val area = if (overscanArea > 1.0) overscanArea else 1.0
         val longEdge = maxOf(srcW, srcH).toDouble()
-        val frameBytes = srcW.toDouble() * srcH * area * BYTES_PER_PX
-        val budget = usableRangeBytes(engine).toDouble()
+        val srcPx = srcW.toDouble() * srcH
+        // 片边会先把照片裁到门幅，再给画布加一圈边：full 档的**画布**像素 =
+        // 源像素 × 裁剩面积 × 画布/帧。少乘任何一项，预算都是错的（漏乘 kept
+        // 会把画布高估一成，从而把导出尺寸白白压低一成）。
+        val framePx = srcPx * (if (kept in 0.0..1.0) kept else 1.0)
+        val canvasPx = framePx * area
+
+        // 两条上限取小，单位都是**画布**像素：
+        //  · 机体上限（驱动值 ∩ 实测死线）；
+        //  · 画布不许比原片更大 —— 片边不该让成品比相机原片还大。
+        val capDevicePx = usableRangeBytes(engine) / BYTES_PER_PX
+        val capByDevice = capDevicePx < srcPx
+        val capPx = if (capByDevice) capDevicePx else srcPx
+        val budget = capPx * BYTES_PER_PX
+
+        val frameBytes = canvasPx * BYTES_PER_PX
         val wanted = if (targetEdge > 0) min(longEdge, targetEdge.toDouble()) else longEdge
         val overBudget = frameBytes > budget
 
@@ -109,11 +192,19 @@ object GpuBudget {
         val edge = min(wanted, safe).toInt().coerceIn(640, 16384)
 
         val note = if (overBudget) {
-            val needMiB = frameBytes / 1048576.0
-            val capMiB = budget / 1048576.0
             val loss = (1.0 - edge / longEdge) * 100.0
-            "全分辨率需要 ${"%.0f".format(needMiB)} MiB，本机单块上限 ${"%.0f".format(capMiB)} MiB；" +
-                "本次按 $edge 长边出图（少 ${"%.1f".format(loss)}% 线性分辨率）"
+            if (capByDevice) {
+                val needMiB = frameBytes / 1048576.0
+                val capMiB = budget / 1048576.0
+                "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机安全上限 " +
+                    "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
+                    "（少 ${"%.1f".format(loss)}% 线性分辨率）"
+            } else {
+                // 画布比原片大：这一圈片边是"让"出来的，不是"变"出来的。
+                "片边画布 ${"%.1f".format(canvasPx / 1e6)} MP 比原片 " +
+                    "${"%.1f".format(srcPx / 1e6)} MP 还大；本次按 $edge 长边出图，" +
+                    "画布与照片同尺寸（少 ${"%.1f".format(loss)}% 线性分辨率）"
+            }
         } else {
             "按所选尺寸 $edge 长边直接渲染"
         }

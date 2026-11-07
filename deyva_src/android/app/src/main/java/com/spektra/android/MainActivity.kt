@@ -1231,6 +1231,8 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
         withContext(Dispatchers.Default) {
             try {
                 Diagnostics.log("init", "创建引擎")
+                GpuBudget.attach(ctx)
+                Diagnostics.log("init", GpuBudget.learnedNote())
                 val e = SpektraEngine(ctx); engine = e
                 if (e.initError != null) { engineError = "引擎初始化失败：${e.initError}"; Diagnostics.log("init", "create FAIL: ${e.initError}") }
                 else {
@@ -2264,14 +2266,32 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                         // [r40] 渲染**之前**先按设备能力判定，绝不先试一次会顶破
                                         // SSBO 的 full：在部分 Adreno 上那不是报错，是设备丢失。
                                         // 预算够时 plan 为 null，full 就是源图 = 相机原生分辨率。
-                                        val exportArea = overscanAreaScale(
-                                            eng, sess, overscanActive && !forceNoOverscan)
+                                        val ratios = overscanRatios(
+                                            eng, sess, sourceW, sourceH, overscanActive && !forceNoOverscan)
+                                        val exportArea = ratios.area
                                         val targetEdge = if (sizeL == "全尺寸") 0
                                                          else sizeL.toIntOrNull() ?: 0
                                         val plan = GpuBudget.planExport(
-                                            eng, sourceW, sourceH, exportArea, targetEdge)
+                                            eng, sourceW, sourceH, ratios.kept, exportArea, targetEdge)
                                         var exportNote: String? = plan?.note
+                                        // [r40.2] 「这次要渲染多大的画布」必须写在最前面：
+                                        // 导出失败时，这一行是唯一能回推的账。片边画布的面积
+                                        // 是 源 × 裁剩 × 画布/帧，三个数都来自 live 布局，
+                                        // 所以全尺寸的画布在渲染之前就能算出来。
+                                        val plannedCanvasPx =
+                                            (sourceW.toDouble() * sourceH * ratios.kept * exportArea).toLong()
+                                        Diagnostics.log("export", "预算输入：画布 " +
+                                            "${"%.1f".format(plannedCanvasPx / 1e6)}MP" +
+                                            "（源 ${sourceW}x$sourceH 裁剩×${"%.3f".format(ratios.kept)} " +
+                                            "片边×${"%.3f".format(exportArea)}） " +
+                                            "${GpuBudget.learnedNote()} " +
+                                            "单块=${GpuBudget.usableRangeBytes(eng) / 1048576}MiB")
                                         if (exportNote != null) Diagnostics.log("export", "预算判定：$exportNote")
+
+                                        // 渲染失败时把**异常里的原文**留下来：设备丢失的判据
+                                        // 就在这句话里（VkResult -4），而 eng.lastError() 有时
+                                        // 已经被下一次调用冲掉。
+                                        var lastRenderErr: String? = null
 
                                         fun renderExportFrame(tier: String, edge: Int): Frame16? =
                                             withEngineGate(60000L, "export $tier") {
@@ -2282,6 +2302,16 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                                 }
                                                 try {
                                                     eng.renderFrame(sess, tier)
+                                                } catch (t: Throwable) {
+                                                    // [r40.2] 设备丢失时 renderFrame 是**抛异常**而不是
+                                                    // 返回 null（日志里那句 "Vulkan compute dispatch
+                                                    // failed (VkResult -4)" 就是这么来的）。以前这个
+                                                    // 异常一路穿到最外层 catch，于是下面"设备丢失 → 重建
+                                                    // 引擎 + 把这次的画布尺寸记成死线"那段成了死代码，
+                                                    // 每次失败都白白重启一次而不长记性。
+                                                    Diagnostics.log("export", "renderFrame($tier) 抛异常：${t.message}")
+                                                    lastRenderErr = t.message
+                                                    null
                                                 } finally {
                                                     // 无论成败都把预览尺寸还回去，否则导出后整场都变慢
                                                     if (edge > 0) runCatching {
@@ -2290,16 +2320,33 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                                 }
                                             }
 
+                                        // 真要渲的画布像素：预算判过档就按降档后的长边折算，
+                                        // 否则就是原尺寸。失败时记进死线的必须是**这个**数，
+                                        // 不是"本来想要的那个"—— 否则一次降档失败会把上限
+                                        // 压得比实际需要更低。
+                                        val srcLongEdge = maxOf(sourceW, sourceH).toDouble()
+                                        val attemptCanvasPx = if (plan == null) plannedCanvasPx else {
+                                            val k = plan.liveEdge / srcLongEdge
+                                            (plannedCanvasPx * k * k).toLong()
+                                        }
+
                                         var fullFrame = renderExportFrame(
                                             plan?.tier ?: "full", plan?.liveEdge ?: 0)
                                         if (fullFrame == null) {
-                                            val firstErr = eng.lastError()
+                                            val firstErr = lastRenderErr ?: eng.lastError()
                                             if (GpuBudget.isDeviceLost(firstErr)) {
-                                                // 设备丢了：同一 VkDevice 上再降档也没用，只能重建引擎
-                                                Diagnostics.log("export", "设备丢失（$firstErr），将重建引擎恢复预览")
+                                                // 设备丢了：同一 VkDevice 上再降档也没用，只能重建引擎。
+                                                // [r40.2] 顺手把这次的画布尺寸记成"死线"（持久化），
+                                                // 下次导出直接从它下面 20% 起算 —— 这台机器不会再拿
+                                                // 同一个尺寸去撞第二次。
+                                                GpuBudget.noteCanvas(attemptCanvasPx, false)
+                                                Diagnostics.log("export", "设备丢失（$firstErr），画布 " +
+                                                    "${"%.1f".format(attemptCanvasPx / 1e6)}MP 记为死线；" +
+                                                    "重建引擎后重试，下次上限约 " +
+                                                    "${"%.1f".format(attemptCanvasPx * 0.8 / 1e6)}MP")
                                                 mainHandler.post { runCatching { recoverRender("导出时设备丢失") } }
                                                 exportOk = false
-                                                status = "导出失败：GPU 设备丢失；已重建渲染引擎，请重试"
+                                                status = "导出失败：画面太大，GPU 设备丢失（已记下本机上限，重建引擎后重试会自动按更小尺寸出图）"
                                                 onDone(); return@Thread
                                             }
                                             // 预算算漏了（例如布局还没生成）：降一档重试一次，不逐级探
@@ -2318,6 +2365,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                         if (fullRaw == null || fullFrame == null) { Diagnostics.log("export", "full 渲染失败 ${eng.lastError()}"); exportOk = false; status = "导出失败：全尺寸渲染失败"; onDone(); return@Thread }
                                         setStep(2, true, false); setStep(3, false, true)
                                         Diagnostics.log("export", "full 渲染 ${fullRaw.width}x${fullRaw.height}")
+                                        // [r40.2] 记住"这个尺寸跑通了"。它是死线的反证：以后只要
+                                        // 有比死线更大的画布真跑通，死线就作废（可能只是当时过热）。
+                                        GpuBudget.noteCanvas(fullFrame.w.toLong() * fullFrame.h, true)
                                         // [r40.1] 全尺寸导出在 5780×4868 这一档出现"画面只在上半"的
                                         // 故障：画布 28 MP 时引擎的片边布局与成品尺寸对不上，需要
                                         // 引擎自己说它按什么帧、什么门幅、什么 mm/px 排的版。正常
@@ -3079,25 +3129,38 @@ private fun displayStemName(ctx: Context, uri: Uri): String {
     return name.substringBeforeLast('.').ifEmpty { "IMG" }
 }
 
-/**
- * [r40] 片边画布相对源图的面积倍率（关片边 = 1.0）。
- *
- * frame→canvas 的倍率与 tier 尺寸无关，所以拿 live 的布局也能算 full 的账。
- * 布局还拿不到时退回 135 半幅的实测倍率 —— 宁可保守一点降档，也不要让
- * 一次导出把设备打挂。
- */
-private fun overscanAreaScale(eng: SpektraEngine, session: Long, overscanOn: Boolean): Double {
-    if (!overscanOn) return 1.0
-    var area = 1.0
+// [r40.2] 片边把照片"变成成品"的两步倍率，必须在渲染**之前**算出来，否则
+// 预算判定就是在猜：
+//   kept —— 片边先按门幅比例裁一刀，源图里还剩多少面积（≤1，关片边时 1）；
+//   area —— 画布 / 帧（≥1，多出来的是片边与齿孔）。
+// 两个倍率都与 tier 尺寸无关，所以拿 live 的布局算 full 的账也是准的。
+private data class OverscanRatios(val area: Double, val kept: Double)
+
+private fun overscanRatios(
+    eng: SpektraEngine, session: Long, srcW: Int, srcH: Int, overscanOn: Boolean,
+): OverscanRatios {
+    if (!overscanOn) return OverscanRatios(1.0, 1.0)
+    var area = 0.0
+    var kept = 1.0
     runCatching {
         val s = eng.overscanLayout(session)
         fun num(key: String): Double =
             Regex("\"$key\"\\s*:\\s*([0-9.]+)").find(s)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
         val fw = num("frame_w"); val fh = num("frame_h")
         val cw = num("canvas_w"); val ch = num("canvas_h")
-        if (fw > 0 && fh > 0 && cw > 0 && ch > 0) area = (cw / fw) * (ch / fh)
+        if (fw > 0 && fh > 0 && cw > 0 && ch > 0) {
+            area = (cw / fw) * (ch / fh)
+            // 帧比源图更"瘦"就是被横着裁了一刀，剩下的面积按比例反过来算；
+            // 反过来（帧更宽）说明裁的是上下，同理。两向取小即可。
+            if (srcW > 0 && srcH > 0) {
+                val frameAspect = fw / fh
+                val srcAspect = srcW.toDouble() / srcH
+                kept = minOf(1.0, frameAspect / srcAspect, srcAspect / frameAspect)
+            }
+        }
     }
-    return if (area > 1.0001) area else GpuBudget.FALLBACK_OVERSCAN_AREA
+    if (area <= 1.0001) area = GpuBudget.FALLBACK_OVERSCAN_AREA
+    return OverscanRatios(area, kept)
 }
 
 // 导入时顺带生成的预览小图长边：缩略图源与「长按看原图」都用它。
