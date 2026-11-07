@@ -2286,6 +2286,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                             "片边×${"%.3f".format(exportArea)}） " +
                                             "${GpuBudget.learnedNote()} " +
                                             "单块=${GpuBudget.usableRangeBytes(eng) / 1048576}MiB")
+                                        // [r40.4] 分带与否决定了这次导出会不会把 GPU 压死，
+                                        // 而它在渲染之前就能知道 —— 所以直接写出来，不要再
+                                        // 靠事后从「崩了」反推。
+                                        Diagnostics.log("export", "渲染路径：" + if (
+                                            plannedCanvasPx > GpuBudget.AUTO_STRIP_PX)
+                                            "分带（引擎按 ${GpuBudget.AUTO_STRIP_ROWS} 行一带，峰值与帧高无关）"
+                                        else "整帧（画布 ${"%.1f".format(plannedCanvasPx / 1e6)}MP 在安全线内）")
                                         if (exportNote != null) Diagnostics.log("export", "预算判定：$exportNote")
 
                                         // 渲染失败时把**异常里的原文**留下来：设备丢失的判据

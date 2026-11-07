@@ -47,6 +47,17 @@ object GpuBudget {
      */
     const val FALLBACK_OVERSCAN_AREA = 1.53
 
+    /**
+     * r40.4：与引擎 `pipeline.hpp` 的 `kAutoStripPixels` 必须同值。
+     *
+     * 超过它，引擎自动改走分带执行（峰值内存只跟带高有关）。到那时
+     * 「这台机器一次能渲多少像素」就不再是限制条件，App 也就不该再压尺寸。
+     */
+    const val AUTO_STRIP_PX = 16_000_000L
+
+    /** 与引擎 `kAutoStripRows` 同值：分带时的带高（行）。 */
+    const val AUTO_STRIP_ROWS = 1024
+
     /** 只用硬上限的这个比例：中间平面、驱动内部缓冲、以及取整损耗都要留余量。 */
     private const val HEADROOM = 0.95
 
@@ -171,6 +182,11 @@ object GpuBudget {
         // 会把画布高估一成，从而把导出尺寸白白压低一成）。
         val framePx = srcPx * (if (kept in 0.0..1.0) kept else 1.0)
         val canvasPx = framePx * area
+
+        // [r40.4] 超过这条线，引擎自己按横带跑（`kAutoStripPixels`，两边同值）。
+        // 分带之后峰值只跟带高有关，与帧高无关，所以 App 这边**不要**再拿死线
+        // 去压尺寸 —— 那会把唯一能出全分辨率的路自己堵掉。
+        if (canvasPx > AUTO_STRIP_PX) return null
 
         // 两条上限取小，单位都是**画布**像素：
         //  · 机体上限（驱动值 ∩ 实测死线）；
