@@ -1,1 +1,0 @@
-/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/build/intermediates/cxx/Debug/3a14ubn3/obj/x86_64

@@ -73,6 +73,22 @@ class SpektraEngine(private val context: Context) {
     val capabilities: String get() = nativeCapabilities(enginePtr)
     val paramsSchema: String get() = nativeParamsSchema(enginePtr)
 
+    /**
+     * [r40] 本机单块 SSBO 上限（字节），0 表示引擎没报。
+     *
+     * 一张平面是 `w * h * 3 * 4` 字节且必须整块绑定，所以这个数除以 12 就是
+     * 一次渲染能装下的最大像素数 —— 128 MiB 对应 11.2 MP（3:2 的 4096 长边），
+     * 新一些的 Adreno / 桌面端会大好几倍。以前 App 里写死 128 MiB，等于让
+     * 大缓冲的设备也按最小设备的分辨率导出。
+     */
+    val maxStorageBufferRange: Long by lazy {
+        if (enginePtr == 0L) 0L else runCatching {
+            org.json.JSONObject(capabilities)
+                .optJSONObject("backend")
+                ?.optLong("max_storage_buffer_range", 0L) ?: 0L
+        }.getOrDefault(0L)
+    }
+
     /** 打开一帧；pixels 为 float RGB(A)，返回 session 句柄。 */
     fun open(pixels: FloatArray, w: Int, h: Int, channels: Int, paramsJson: String?): Long =
         nativeOpen(enginePtr, pixels, w, h, channels, paramsJson)
@@ -198,11 +214,45 @@ class SpektraEngine(private val context: Context) {
     private external fun nativeMemoryReport(enginePtr: Long): String
 
     // ---- RAW 解码（libjni_raw.so，独立于渲染引擎） ----
-    /** 解码 RAW 文件 → packed RGB float(线性 ProPhoto,[0,1])；outSize[0]=w,[1]=h；失败返回 null。 */
-    fun decodeRaw(path: String): Pair<FloatArray, Pair<Int, Int>>? {
-        val outSize = IntArray(2)
+
+    /**
+     * [r40] 解码并直接开会话：像素从解码到上传全程留在 native 堆。
+     *
+     * 45 MP 的 float RGB 是 440 MB，先变成 Java float[] 再交给引擎等于在堆上
+     * 多住一份，导入分辨率因此被堆大小而不是 GPU 预算决定。这条路径把那份
+     * 拷贝整个省掉，也是「全分辨率导出」能成立的前提。
+     *
+     * maxPixels 由 [GpuBudget] 按设备实际能力算出（像素数，不是长边）；
+     * <=0 表示不缩。
+     */
+    fun decodeRawOpen(path: String, maxPixels: Long, paramsJson: String?,
+                      thumb: FloatArray? = null): RawSession? {
+        if (enginePtr == 0L) return null
+        val outSize = IntArray(10)
+        val handle = try {
+            nativeDecodeRawOpen(enginePtr, path, maxPixels, paramsJson, outSize, thumb)
+        } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "raw decode OOM(native 内存不足): ${e.message}")
+            0L
+        } catch (t: Throwable) {
+            Log.e(TAG, "raw decode 异常: ${t.message}", t)
+            0L
+        }
+        if (handle == 0L) { Log.e(TAG, "raw decode failed: ${rawLastError()}"); return null }
+        return RawSession(
+            handle, outSize[0], outSize[1], outSize[2], outSize[3],
+            outSize[4], outSize[5], outSize[6], outSize[7], outSize[8], outSize[9],
+        )
+    }
+
+    /**
+     * 解码成 Java float[]（回退路径）。outSize[0..7] 依次是工作宽高、有效成像
+     * 宽高、LibRaw 帧宽高、裁掉的右/下像素数。
+     */
+    fun decodeRaw(path: String, maxPixels: Long = 0L): Pair<FloatArray, Pair<Int, Int>>? {
+        val outSize = IntArray(8)
         val rgb = try {
-            nativeDecodeRaw(path, outSize)
+            nativeDecodeRaw(path, maxPixels, outSize)
         } catch (e: OutOfMemoryError) {
             Log.e(TAG, "raw decode OOM(堆内存不足): ${e.message}")
             null
@@ -213,8 +263,17 @@ class SpektraEngine(private val context: Context) {
         if (rgb == null) { Log.e(TAG, "raw decode failed: ${rawLastError()}"); return null }
         return rgb to (outSize[0] to outSize[1])
     }
+
+    /** 只读 RAW 头：「厂商 机型|有效尺寸|解码器|arw6=0/1」，失败返回 null。 */
+    fun rawProbe(path: String): String? =
+        runCatching { nativeRawProbe(path) }.getOrNull()
+
     fun rawLastError(): String = nativeRawLastError()
-    private external fun nativeDecodeRaw(path: String, outSize: IntArray): FloatArray?
+    private external fun nativeDecodeRawOpen(enginePtr: Long, path: String, maxPixels: Long,
+                                             paramsJson: String?, outSize: IntArray,
+                                             thumb: FloatArray?): Long
+    private external fun nativeDecodeRaw(path: String, maxPixels: Long, outSize: IntArray): FloatArray?
+    private external fun nativeRawProbe(path: String): String?
     private external fun nativeRawLastError(): String
 
     companion object {
@@ -226,6 +285,22 @@ class SpektraEngine(private val context: Context) {
         }
     }
 }
+
+/**
+ * 一次 RAW 导入的结果，尺寸口径有三个，界面要如实区分：
+ *  - [width]/[height]    工作尺寸（已按设备预算缩过）；
+ *  - [activeW]/[activeH] 有效成像尺寸（裁掉遮罩边之后）；
+ *  - [frameW]/[frameH]   LibRaw 报的传感器帧尺寸（含遮罩边）。
+ * [cutX]/[cutY] 是右/下被裁掉的遮罩像素数，0 表示没裁。
+ */
+data class RawSession(
+    val session: Long,
+    val width: Int, val height: Int,
+    val activeW: Int, val activeH: Int,
+    val frameW: Int, val frameH: Int,
+    val cutX: Int, val cutY: Int,
+    val thumbW: Int, val thumbH: Int,
+)
 
 /**
  * 一帧引擎原样的 rgba16（每通道 u16，RGBA 交错）。

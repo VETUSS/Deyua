@@ -1,5 +1,0 @@
-D:/xm/deyva_src/android/app/.cxx/Debug/1c556b3j/x86_64/CMakeFiles/jni_bridge.dir
-D:/xm/deyva_src/android/app/.cxx/Debug/1c556b3j/x86_64/CMakeFiles/spk_libraw.dir
-D:/xm/deyva_src/android/app/.cxx/Debug/1c556b3j/x86_64/CMakeFiles/jni_raw.dir
-D:/xm/deyva_src/android/app/.cxx/Debug/1c556b3j/x86_64/CMakeFiles/edit_cache.dir
-D:/xm/deyva_src/android/app/.cxx/Debug/1c556b3j/x86_64/CMakeFiles/rebuild_cache.dir

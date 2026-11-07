@@ -23,3 +23,6 @@ work/base/
 work/*.keystore
 work/*.jks
 work/.*.pass
+
+# CMake/AGP 的 native 构建缓存（可重建，历史上误入库过一批）
+deyva_src/android/app/.cxx/

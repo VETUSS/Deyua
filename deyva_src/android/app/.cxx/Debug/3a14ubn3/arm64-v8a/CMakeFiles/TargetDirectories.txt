@@ -1,3 +1,0 @@
-/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/3a14ubn3/arm64-v8a/CMakeFiles/jni_bridge.dir
-/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/3a14ubn3/arm64-v8a/CMakeFiles/edit_cache.dir
-/home/user/.doubao/agent_mode/workspace/.sessions/38449988180580354/spektra-android/android/app/.cxx/Debug/3a14ubn3/arm64-v8a/CMakeFiles/rebuild_cache.dir

@@ -198,18 +198,42 @@ val FORMAT_MM = listOf(17f, 22f, 32f, 75f)
 
 // 常见 RAW 扩展名：命中则走引擎 LibRaw 解码，否则走 BitmapFactory 栅格解码
 private val RAW_EXTS = listOf("dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srf", "x3f", "iiq", "3fr", "fff", "mef", "mos")
+// 「导入文件」放行的普通位图扩展名（SAF 给的是任意文件，得自己挡一道）
+private val RASTER_EXTS = listOf("jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp")
 
 class MainActivity : ComponentActivity() {
     private val pendingImport = mutableStateOf<Uri?>(null)
     private val picker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         pendingImport.value = uri
     }
+
+    /**
+     * [r40] 「导入文件」：绕开系统相册直接读原始文件。
+     *
+     * 相册（Photo Picker）在不少 ROM 上会过滤掉 RAW，或者只给一个转码后的
+     * JPEG 预览 —— 用户看到的就是「相机拍的 ARW 根本不在列表里」。SAF 的
+     * OpenDocument 拿的是文件本身的 content Uri，没有这层过滤。
+     */
+    private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val name = rawDisplayName(this, uri)
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext in RAW_EXTS || ext in RASTER_EXTS) {
+            pendingImport.value = uri
+        } else {
+            android.widget.Toast.makeText(
+                this, "不支持的文件类型：${name.ifBlank { "未命名" }}", android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Diagnostics.init(applicationContext) // 持久化诊断日志：崩溃后保留上次会话日志
         setContent {
             SpektraScreen(
                 onPickPhoto = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                onPickFile = { filePicker.launch(arrayOf("*/*")) },
                 pendingImport = pendingImport,
             )
         }
@@ -218,7 +242,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
+fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport: MutableState<Uri?>) {
     val ctx = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var engine by remember { mutableStateOf<SpektraEngine?>(null) }
@@ -301,6 +325,10 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
     var thumbPhotoKey by remember { mutableStateOf("") }
     var session by remember { mutableLongStateOf(0L) }
     var sourceW by remember { mutableIntStateOf(0) }
+    // [r40] 相机原生尺寸（RAW 导入时由解码器回报；非 RAW 为 0）。用来区分
+    // 「工作源」与「原生」—— 导出面板要如实说明这两者。
+    var nativeW by remember { mutableIntStateOf(0) }
+    var nativeH by remember { mutableIntStateOf(0) }
     var sourceH by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     var tab by remember { mutableIntStateOf(0) }
@@ -967,7 +995,21 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             if (ne.initError != null) {
                 Diagnostics.log("heal", "新引擎创建失败：${ne.initError}"); engineError = "引擎重建失败：${ne.initError}"; return
             }
-            val s = ne.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
+            val s = if (photoIsRaw && srcUri != null) {
+                // RAW 的 photoData 只是长边 1600 的预览小图，按它重开等于把整条
+                // 导出链降到 1600。所以先按原 Uri 重新解码、直开；只有重解码也
+                // 失败时才退回小图 —— 界面能回来比分辨率重要。
+                val again = importRaw(ctx, srcUri!!, ne)
+                if (again != null) {
+                    Diagnostics.log("heal", "RAW 已按原图重解码直开 ${again.session.width}x${again.session.height}")
+                    again.session.session
+                } else {
+                    Diagnostics.log("heal", "RAW 重解码失败，退回预览小图 ${px.second}x${px.third}")
+                    ne.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
+                }
+            } else {
+                ne.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
+            }
             if (s == 0L) { Diagnostics.log("heal", "重新打开图片失败：${ne.lastError()}"); return }
             engine = ne
             session = s
@@ -1214,13 +1256,9 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             withContext(Dispatchers.Default) {
                 try {
                     val eng = engine ?: throw IllegalStateException("引擎未就绪")
-                    // 释放上一张照片的源数据与缩略图缓存（大 FloatArray，否则连续导入会内存累积 OOM；
-                    // 不清空 thumbCache 则新照片缩略图不会重渲，仍显示上一张）。不强制 System.gc，交给系统回收避免停顿。
-                    photoData = null
-                    // [r38] 两层一起清：只清显示层的话，派生 effect 会立刻用旧照片的
-                    // thumbBase 重新填回来，等于没清。
-                    thumbBase = emptyMap()
-                    thumbCache = emptyMap()
+                    // [r40] 旧图**先不动**：解码成功之后再清。旧版在这里就清空，于是
+                    // 一张解不开的图会把胶片条变成一片白板 —— 用户看到的是「App 坏了」，
+                    // 而不是「这张照片导不进来」。
                     // RAW 检测：photopicker 的 Uri 尾段只有数字无扩展名，用 DISPLAY_NAME 拿真实文件名
                     val seg = rawDisplayName(ctx, pending)
                     photoIsRaw = RAW_EXTS.any { seg.endsWith(".$it") }
@@ -1228,14 +1266,51 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     srcUri = pending
                     srcName = displayStemName(ctx, pending)
                     Diagnostics.log("import", "源片名=$srcName")
-                    val decoded = if (photoIsRaw) {
-                        decodeRawPhoto(ctx, pending, eng)?.also { Diagnostics.log("import", "RAW 解码成功(引擎 LibRaw)") }
-                            ?: decodePhotoToFloat(ctx, pending)?.also { photoIsRaw = false }
+                    val decoded: Triple<FloatArray, Int, Int>
+                    var rawInfo: RawSession? = null
+                    if (photoIsRaw) {
+                        // 解码与 spk_open 是同一个 JNI 调用，只能整段进闸门：r5 的
+                        // 教训是任何与渲染并发的 open 都可能在同一缓冲池上撞车。
+                        // 导入是用户明确动作，等这几秒比偶发卡死可接受。
+                        val imp = withEngineGate(90000L, "import raw") { importRaw(ctx, pending, eng) }
+                        if (imp != null) {
+                            rawInfo = imp.session
+                            decoded = imp.thumb
+                            Diagnostics.log(
+                                "import",
+                                "RAW 解码成功(引擎 LibRaw→会话)：工作 ${imp.session.width}×${imp.session.height}，" +
+                                    "有效 ${imp.session.activeW}×${imp.session.activeH}，" +
+                                    "帧 ${imp.session.frameW}×${imp.session.frameH}，" +
+                                    "裁右/下 ${imp.session.cutX}/${imp.session.cutY}px"
+                            )
+                        } else {
+                            Diagnostics.log("import", "RAW 直开失败：${eng.rawLastError()}；回退系统解码器")
+                            photoIsRaw = false
+                            decoded = decodePhotoToFloat(ctx, pending)
+                                ?: throw IllegalArgumentException("无法解码所选图片")
+                        }
+                    } else {
+                        decoded = decodePhotoToFloat(ctx, pending)
                             ?: throw IllegalArgumentException("无法解码所选图片")
-                    } else decodePhotoToFloat(ctx, pending)
-                        ?: throw IllegalArgumentException("无法解码所选图片")
-                    photoData = decoded; sourceW = decoded.second; sourceH = decoded.third
-                    Diagnostics.log("import", "解码 OK ${decoded.second}x${decoded.third}")
+                    }
+                    // 解码成功，现在才放掉上一张的源数据与缩略图缓存（大 FloatArray，
+                    // 否则连续导入会内存累积 OOM；不清 thumbCache 则新照片仍显示上一张）。
+                    photoData = null
+                    // [r38] 两层一起清：只清显示层的话，派生 effect 会立刻用旧照片的
+                    // thumbBase 重新填回来，等于没清。
+                    thumbBase = emptyMap()
+                    thumbCache = emptyMap()
+                    photoData = decoded
+                    // 台账要报「工作源」而不是预览小图：导出、片边、裁切都按工作源算。
+                    if (rawInfo != null) {
+                        sourceW = rawInfo.width; sourceH = rawInfo.height
+                        // 「相机原生」报有效成像区（已裁遮罩边），不把光学黑算进分辨率
+                        nativeW = rawInfo.activeW; nativeH = rawInfo.activeH
+                    } else {
+                        sourceW = decoded.second; sourceH = decoded.third
+                        nativeW = 0; nativeH = 0
+                    }
+                    Diagnostics.log("import", "解码 OK 工作源 ${sourceW}x$sourceH")
                     // 日期后背要的拍摄日与数据行：从 EXIF 取。读不到就让日期后背退回当天、
                     // 并且不印数据行 —— 和一台没设时间的相机一样，不编造数值。
                     runCatching { readExifShooting(ctx, pending) }.getOrNull()?.let { (d, line) ->
@@ -1256,9 +1331,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     // 清掉别的照片留下的缩略图文件（缓存目录不该无限长）
                     runCatching { ThumbStore.prune(ctx, thumbPhotoKey) }
                     // release + open 都要在闸门里（r5）：与正在跑的渲染串行，避免同池并发
-                    val s = withEngineGate(30000L, "import open") {
+                    val s = withEngineGate(60000L, "import open") {
                         if (session != 0L) { runCatching { eng.sessionRelease(session) }; session = 0L }
-                        eng.open(decoded.first, decoded.second, decoded.third, 3, "{\"preview_long_edge\":1280}")
+                        // RAW 的会话在解码时已经建好（像素没有经过 Java 堆），这里只接管；
+                        // 其它格式照旧从 float 源 open。
+                        rawInfo?.session
+                            ?: eng.open(decoded.first, decoded.second, decoded.third, 3,
+                                        "{\"preview_long_edge\":1280}")
                     } ?: 0L
                     if (s == 0L) throw IllegalStateException("打开图片失败：${eng.lastError()}")
                     session = s
@@ -1266,7 +1345,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                     // ProPhoto→sRGB 矩阵与 sRGB 编码曲线，否则长按「原图」是一片死黑。
                     photoBmp = makeThumb(decoded.first, decoded.second, decoded.third, 1600, photoIsRaw)
                     setStep(0, true, false)
-                    status = "已导入 ${decoded.second}×${decoded.third}，正在冲洗…"
+                    status = "已导入 ${sourceW}×${sourceH}，正在冲洗…"
                     val b = renderWithHeal(eng, s, "import")
                     // 失败时保留上一帧，不要把画面清空成转圈（转圈会让人以为整个 App 挂了）
                     if (b != null) {
@@ -1529,6 +1608,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
             Column(Modifier.fillMaxSize()) {
                 TopBar(
                     onPickPhoto = onPickPhoto,
+                    onPickFile = onPickFile,
                     onGallery = { showGallery = true },
                     // [r26] 点「诊断」时顺手量一次当前成片的色相，再弹日志。
                     // 导入那条只在换照片时打一次；用户要是"换了胶片再看绿"，就得有按需测一次的入口，
@@ -2155,6 +2235,7 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                             // 还永远写着"1张"。换成源片的真实像素尺寸：唯一有信息量的一项。
                             imgName = if (sourceW > 0 && sourceH > 0) "$sourceW×$sourceH" else "—",
                             sourceW = sourceW, sourceH = sourceH,
+                            nativeW = nativeW, nativeH = nativeH,
                             // [r11 第 4 批] 命名 token 的三份取值。直扫底片时相纸位写 film-scan：
                             // 那份文件确实没有经过相纸，名字里不该出现纸名。
                             srcName = srcName, filmName = labelOf(filmVariant),
@@ -2173,10 +2254,56 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                         Diagnostics.log("export", "开始导出 fmt=${fmt.label} color=$renderColor size=$sizeL q=$q dest=$saveDest stem=$stem")
                                         // [r5] 导出原来在裸线程里直接用主会话渲染，与预览渲染并发跑在
                                         // 同一个 VkDevice 上（GPU 挂起的一个来源）。收进闸门串行执行。
-                                        val fullFrame = withEngineGate(60000L, "export full") {
-                                            eng.setParams(sess, "{\"output_color_space\":\"$renderColor\",\"output_cctf_encoding\":true}")
-                                            setStep(1, true, false); setStep(2, false, true)
-                                            eng.renderFrame(sess, "full")
+                                        //
+                                        // [r40] 渲染**之前**先按设备能力判定，绝不先试一次会顶破
+                                        // SSBO 的 full：在部分 Adreno 上那不是报错，是设备丢失。
+                                        // 预算够时 plan 为 null，full 就是源图 = 相机原生分辨率。
+                                        val exportArea = overscanAreaScale(
+                                            eng, sess, overscanActive && !forceNoOverscan)
+                                        val targetEdge = if (sizeL == "全尺寸") 0
+                                                         else sizeL.toIntOrNull() ?: 0
+                                        val plan = GpuBudget.planExport(
+                                            eng, sourceW, sourceH, exportArea, targetEdge)
+                                        var exportNote: String? = plan?.note
+                                        if (exportNote != null) Diagnostics.log("export", "预算判定：$exportNote")
+
+                                        fun renderExportFrame(tier: String, edge: Int): Frame16? =
+                                            withEngineGate(60000L, "export $tier") {
+                                                eng.setParams(sess, "{\"output_color_space\":\"$renderColor\",\"output_cctf_encoding\":true}")
+                                                setStep(1, true, false); setStep(2, false, true)
+                                                if (edge > 0) runCatching {
+                                                    eng.setParams(sess, "{\"preview_long_edge\":$edge}")
+                                                }
+                                                try {
+                                                    eng.renderFrame(sess, tier)
+                                                } finally {
+                                                    // 无论成败都把预览尺寸还回去，否则导出后整场都变慢
+                                                    if (edge > 0) runCatching {
+                                                        eng.setParams(sess, "{\"preview_long_edge\":1280}")
+                                                    }
+                                                }
+                                            }
+
+                                        var fullFrame = renderExportFrame(
+                                            plan?.tier ?: "full", plan?.liveEdge ?: 0)
+                                        if (fullFrame == null) {
+                                            val firstErr = eng.lastError()
+                                            if (GpuBudget.isDeviceLost(firstErr)) {
+                                                // 设备丢了：同一 VkDevice 上再降档也没用，只能重建引擎
+                                                Diagnostics.log("export", "设备丢失（$firstErr），将重建引擎恢复预览")
+                                                mainHandler.post { runCatching { recoverRender("导出时设备丢失") } }
+                                                exportOk = false
+                                                status = "导出失败：GPU 设备丢失；已重建渲染引擎，请重试"
+                                                onDone(); return@Thread
+                                            }
+                                            // 预算算漏了（例如布局还没生成）：降一档重试一次，不逐级探
+                                            val retryEdge = (((plan?.liveEdge ?: maxOf(sourceW, sourceH)) * 3) / 4)
+                                                .coerceIn(640, 16384)
+                                            Diagnostics.log("export", "首次渲染失败（$firstErr），降到 $retryEdge 长边重试")
+                                            fullFrame = renderExportFrame("live", retryEdge)
+                                            if (fullFrame != null) {
+                                                exportNote = "GPU 预算不足，本次按 $retryEdge 长边渲染"
+                                            }
                                         }
                                         // [r37] 导出走和预览同一条 16 bit 路径：全尺寸是断层最容易
                                         // 被看见的地方（放大看天空、看灰阶过渡），降到 8 bit 再调色
@@ -2397,6 +2524,11 @@ fun SpektraScreen(onPickPhoto: () -> Unit, pendingImport: MutableState<Uri?>) {
                                                 exportOk = ok
                                                 status = if (ok) "已导出成片（${fmt.label}→${actualExt}·${out.width}×${out.height}）" else "导出失败"
                                             }
+                                        }
+                                        val note = exportNote
+                                        if (note != null) {
+                                            val cur = status ?: ""
+                                            if (cur.startsWith("已导出")) status = "$cur；$note"
                                         }
                                         runCatching { eng.setParams(sess, "{\"output_color_space\":\"sRGB\",\"output_cctf_encoding\":true}") }
                                     } catch (e: Exception) {
@@ -2876,13 +3008,72 @@ private fun displayStemName(ctx: Context, uri: Uri): String {
     return name.substringBeforeLast('.').ifEmpty { "IMG" }
 }
 
-// RAW 解码：content Uri 拷贝到缓存文件，走引擎 LibRaw 解码（decodeRawPhoto）→ packed RGB float(线性 ProPhoto)
-private fun decodeRawPhoto(ctx: Context, uri: Uri, eng: SpektraEngine): Triple<FloatArray, Int, Int>? {
+/**
+ * [r40] 片边画布相对源图的面积倍率（关片边 = 1.0）。
+ *
+ * frame→canvas 的倍率与 tier 尺寸无关，所以拿 live 的布局也能算 full 的账。
+ * 布局还拿不到时退回 135 半幅的实测倍率 —— 宁可保守一点降档，也不要让
+ * 一次导出把设备打挂。
+ */
+private fun overscanAreaScale(eng: SpektraEngine, session: Long, overscanOn: Boolean): Double {
+    if (!overscanOn) return 1.0
+    var area = 1.0
+    runCatching {
+        val s = eng.overscanLayout(session)
+        fun num(key: String): Double =
+            Regex("\"$key\"\\s*:\\s*([0-9.]+)").find(s)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+        val fw = num("frame_w"); val fh = num("frame_h")
+        val cw = num("canvas_w"); val ch = num("canvas_h")
+        if (fw > 0 && fh > 0 && cw > 0 && ch > 0) area = (cw / fw) * (ch / fh)
+    }
+    return if (area > 1.0001) area else GpuBudget.FALLBACK_OVERSCAN_AREA
+}
+
+// 导入时顺带生成的预览小图长边：缩略图源与「长按看原图」都用它。
+// 45 MP 的全幅 float 是 440 MB，堆上不会再放这一份。
+private const val IMPORT_PREVIEW_EDGE = 1600
+
+private data class RawImport(
+    val session: RawSession,
+    val thumb: Triple<FloatArray, Int, Int>,
+)
+
+/**
+ * [r40] RAW 导入：解码、裁遮罩边、按设备预算缩放，然后**直接在 native 侧开会话**。
+ *
+ * 旧路径把解码结果变成 Java float[] 再交给引擎，45 MP 时堆上要住 440 MB，
+ * 于是解码只能砍半 —— 「导出不是全分辨率」的根因在导入这一端。现在像素
+ * 全程留在 native 堆，工作分辨率只由设备的 SSBO 上限和内存决定。
+ *
+ * 返回的 thumb 是长边 ≤1600 的小图，只用于缩略图与原图对比。
+ */
+private fun importRaw(ctx: Context, uri: Uri, eng: SpektraEngine): RawImport? {
     val f = File(ctx.cacheDir, "import_raw_${System.currentTimeMillis()}.dng")
     try {
-        ctx.contentResolver.openInputStream(uri)?.use { input -> f.outputStream().use { input.copyTo(it) } } ?: return null
-        val r = eng.decodeRaw(f.absolutePath) ?: return null
-        return Triple(r.first, r.second.first, r.second.second)
+        ctx.contentResolver.openInputStream(uri)?.use { input ->
+            f.outputStream().use { input.copyTo(it) }
+        } ?: return null
+
+        // 先只读头：机型/解码器写日志，同时也让「这一档 ARW 到底走哪个解码器」
+        // 在真机日志里可查（A7 V 的 Compressed 需要 sony_arw6_load_raw 补丁）。
+        val probe = eng.rawProbe(f.absolutePath)
+        val workPixels = GpuBudget.workPixels(eng, Runtime.getRuntime().maxMemory())
+        Diagnostics.log(
+            "import",
+            "RAW 头：${probe ?: "探测失败"}；设备预算 ${workPixels / 1_000_000} MP" +
+                "（约 ${GpuBudget.estimateEdge(workPixels)} 长边 @3:2），" +
+                "SSBO ${eng.maxStorageBufferRange / 1048576} MiB"
+        )
+
+        // 小图缓冲按 1:1 上限分配，实际写回长度由 outSize 决定。
+        val thumbBuf = FloatArray(IMPORT_PREVIEW_EDGE * IMPORT_PREVIEW_EDGE * 3)
+        val session = eng.decodeRawOpen(
+            f.absolutePath, workPixels, "{\"preview_long_edge\":1280}", thumbBuf
+        ) ?: return null
+        if (session.thumbW <= 0 || session.thumbH <= 0) {
+            Diagnostics.log("import", "小图生成失败（thumb=0），缩略图将退回工作源降采样")
+        }
+        return RawImport(session, Triple(thumbBuf, session.thumbW, session.thumbH))
     } finally {
         runCatching { f.delete() }
     }

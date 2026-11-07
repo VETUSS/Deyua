@@ -1,0 +1,2 @@
+# 补丁文件必须保留原始行尾，否则 git apply / patch -p1 会失败
+*.patch -text -diff
