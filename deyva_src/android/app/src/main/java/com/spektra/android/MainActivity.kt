@@ -2374,8 +2374,13 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                         // 渲染路径每帧都会打 OVSLAYOUT，导出这条路径以前不打，所以
                                         // 出问题时只能靠猜。注意：这一句会按 **live** 档重算布局，
                                         // 必须放在 renderExportFrame 之后，否则会把全尺寸的布局冲掉。
-                                        if (overscanActive && !forceNoOverscan) runCatching {
-                                            Diagnostics.log("export", "EXPLAYOUT " + eng.overscanLayout(sess).take(420))
+                                        // [r40.3] 不再只在片边打开时才打这一行。引擎把每个渲染阶段的
+                                        // 亮度探针攒在一条诊断串里，随片边布局报告一起吐出来；
+                                        // 导出这条路径以前从不索取报告，于是"哪一阶段开始出现横带"
+                                        // 永远查不到。这一句既拿到布局，也顺手把全尺寸这一帧的
+                                        // 阶段探针取出来（tag^8 行剖面，能跨过任意横带）。
+                                        runCatching {
+                                            Diagnostics.log("export", "EXPLAYOUT " + eng.overscanLayout(sess).take(1200))
                                         }
                                         Diagnostics.log("export", "EXPORTDIMS tier=${plan?.tier ?: "full"} " +
                                             "edge=${plan?.liveEdge ?: 0} src=${sourceW}x$sourceH " +
@@ -2420,6 +2425,15 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                             Diagnostics.log("export", "EXPORTCHECK ${fw}x$fh " +
                                                 "段均(0-255)=$bands 全零行=$zeroRows 末非零行=$lastNonZero " +
                                                 "行步=$rowsStep 列步=$colStep")
+                                            // [r40.3] 静默的坏图比失败更糟。整行全 0 只可能来自
+                                            // "这些像素从未被写入"，不是欠曝；一旦超过 2% 就在这里
+                                            // 明说，别让用户过几天才发现照片里有横带。
+                                            val zeroPct = zeroRows.toDouble() * rowsStep / fh
+                                            if (zeroPct > 0.02) Diagnostics.log("export",
+                                                "EXPORTWARN 约 ${
+                                                    "%.0f".format(zeroPct * 100)
+                                                }% 的行整行全 0（$zeroRows 条采样行）——这部分像素从未写入，" +
+                                                "成品会带横带/黑边；请连同本段日志一起反馈")
                                         }
                                         // [r33] 调色必须在 HDR 封装**之前**，而且必须作用在 full 本身
                                         // 而不是放在最后对成品再套一遍：
