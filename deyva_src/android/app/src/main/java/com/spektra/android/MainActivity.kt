@@ -2337,6 +2337,18 @@ fun SpektraScreen(onPickPhoto: () -> Unit, onPickFile: () -> Unit, pendingImport
                                             (plannedCanvasPx * k * k).toLong()
                                         }
 
+                                        // [r40.5] 导出前把渲染池里的空闲块还给驱动。
+                                        //
+                                        // 池只复用、不归还：一块平面出了作用域，显存仍然留着
+                                        // 等下一次同尺寸请求。预览时这是对的取舍，但导出前它
+                                        // 就变成了"这张照片能不能导出"的变量 —— 前面那几十张
+                                        // 缩略图、几次胶片预览留下的块，会和 full 要的块叠在
+                                        // 一起。同一张 ARW 有时能导、有时 2.9 秒 VkResult -4，
+                                        // 差的就是这里。
+                                        val freedBytes = runCatching { eng.trimPool() }.getOrDefault(0L)
+                                        Diagnostics.log("export", "显存整理：释放 " +
+                                            "${freedBytes / 1048576}MiB 空闲块；${poolSummary(eng)}")
+
                                         var fullFrame = renderExportFrame(
                                             plan?.tier ?: "full", plan?.liveEdge ?: 0)
                                         if (fullFrame == null) {
@@ -3156,6 +3168,22 @@ private fun displayStemName(ctx: Context, uri: Uri): String {
 //   area —— 画布 / 帧（≥1，多出来的是片边与齿孔）。
 // 两个倍率都与 tier 尺寸无关，所以拿 live 的布局算 full 的账也是准的。
 private data class OverscanRatios(val area: Double, val kept: Double)
+
+/**
+ * r40.5 一句话说清渲染池现在占了多少显存。
+ *
+ * `spk_memory_report` 里的 pool 段有 total/live/free/frame_high_water 四个数，
+ * 导出失败时这四个数比"崩了"三个字有用得多：`live` 是这次渲染真正要的，
+ * `free` 是池里白占的，`frame_high_water` 是这块芯片历史上同时活过多少。
+ */
+private fun poolSummary(eng: SpektraEngine): String {
+    val s = runCatching { eng.memoryReport() }.getOrNull() ?: return "池 (读不到)"
+    fun n(key: String): Long =
+        Regex("\"$key\"\\s*:\\s*([0-9]+)").find(s)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+    fun mib(v: Long) = if (v < 0) "?" else "${v / 1048576}"
+    return "池 占用=${mib(n("live_bytes"))}MiB 空闲=${mib(n("free_bytes"))}MiB " +
+        "峰值=${mib(n("frame_high_water_bytes"))}MiB"
+}
 
 private fun overscanRatios(
     eng: SpektraEngine, session: Long, srcW: Int, srcH: Int, overscanOn: Boolean,

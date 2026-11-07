@@ -185,6 +185,16 @@ class SpektraEngine(private val context: Context) {
     fun sessionRelease(session: Long) = nativeSessionRelease(session)
     fun warmUp(film: String, print: String): String = nativeWarmUp(enginePtr, film, print)
     fun memoryReport(): String = nativeMemoryReport(enginePtr)
+
+    /**
+     * r40.5 把渲染池里所有空闲缓冲还给驱动，返回释放的字节数。
+     *
+     * 池只做**复用**不做**归还**：一块平面出了作用域，显存仍然留着等下一次
+     * 同尺寸请求。预览时这是省时间的正确取舍，但导出前它就变成了负担 ——
+     * 前面那几十张缩略图和预览留下的块，会和这次 full 渲染要的块叠在一起。
+     */
+    fun trimPool(): Long = nativeTrimPool(enginePtr)
+
     fun lastError(): String = nativeLastError(enginePtr)
 
     /** 渲染进度：引擎正在跑哪一个节点（卡死时看这个就知道卡在哪一步）。 */
@@ -212,6 +222,7 @@ class SpektraEngine(private val context: Context) {
     private external fun nativePrintLutCatalog(enginePtr: Long): String
     private external fun nativeWarmUp(enginePtr: Long, filmStock: String?, printStock: String?): String
     private external fun nativeMemoryReport(enginePtr: Long): String
+    private external fun nativeTrimPool(enginePtr: Long): Long
 
     // ---- RAW 解码（libjni_raw.so，独立于渲染引擎） ----
 

@@ -2,6 +2,7 @@ package com.spektra.android
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -48,10 +49,8 @@ object GpuBudget {
     const val FALLBACK_OVERSCAN_AREA = 1.53
 
     /**
-     * r40.4：与引擎 `pipeline.hpp` 的 `kAutoStripPixels` 必须同值。
-     *
-     * 超过它，引擎自动改走分带执行（峰值内存只跟带高有关）。到那时
-     * 「这台机器一次能渲多少像素」就不再是限制条件，App 也就不该再压尺寸。
+     * r40.4 试过"超 16 MP 交给引擎分带"，r40.5 撤回（分带执行器丢带）。
+     * 这个常量留着只为让日志和旧记录能对上，不再参与判定。
      */
     const val AUTO_STRIP_PX = 16_000_000L
 
@@ -69,6 +68,7 @@ object GpuBudget {
     private const val PREF = "gpu_budget"
     private const val K_BAD = "dead_canvas_px"
     private const val K_GOOD = "best_canvas_px"
+    private const val K_VC = "learned_at_version"
 
     /** 越过死线要退多少：留 20% 余量，避免在"刚好炸"的尺寸上反复试探。 */
     private const val BACKOFF = 0.80
@@ -83,6 +83,19 @@ object GpuBudget {
         val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         deadPx = p.getLong(K_BAD, 0L)
         bestPx = p.getLong(K_GOOD, 0L)
+        // [r40.5] 死线是"某个版本的引擎 + 那一刻的池状态"测出来的，两者都变了
+        // 它就只是一个过时的数字。r40.4 里它把导出压到 19.7 MP，而真正的问题
+        // 从来不是这个尺寸 —— 所以换版本就重测一次，别让上一版的结论继续压着。
+        val vc = runCatching {
+            val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+            else info.versionCode.toLong()
+        }.getOrDefault(0L)
+        if (vc > 0L && vc != p.getLong(K_VC, 0L)) {
+            deadPx = 0L
+            bestPx = 0L
+            p.edit().remove(K_BAD).remove(K_GOOD).putLong(K_VC, vc).apply()
+        }
         prefs = p
     }
 
@@ -182,11 +195,6 @@ object GpuBudget {
         // 会把画布高估一成，从而把导出尺寸白白压低一成）。
         val framePx = srcPx * (if (kept in 0.0..1.0) kept else 1.0)
         val canvasPx = framePx * area
-
-        // [r40.4] 超过这条线，引擎自己按横带跑（`kAutoStripPixels`，两边同值）。
-        // 分带之后峰值只跟带高有关，与帧高无关，所以 App 这边**不要**再拿死线
-        // 去压尺寸 —— 那会把唯一能出全分辨率的路自己堵掉。
-        if (canvasPx > AUTO_STRIP_PX) return null
 
         // 两条上限取小，单位都是**画布**像素：
         //  · 机体上限（驱动值 ∩ 实测死线）；
