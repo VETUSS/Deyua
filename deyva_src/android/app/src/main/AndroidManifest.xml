@@ -4,25 +4,51 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- [r68] 机内相机。取景、对焦、拍照都在应用内完成，不跳系统相机。
+         required=false：没有摄像头的设备（少数平板）照样能装，只是入口会提示不可用。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- 刻度条跨刻度触觉震动（无此权限 vibrate() 会抛 SecurityException 闪退） -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 检查更新：读取 GitHub Release 的 JSON 并下载安装包 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- [r62] 应用内更新：调起系统包安装器。安装仍需用户在系统设置里
+         为本应用打开"安装未知应用"，这条权限只声明意图，不代表可以静默安装。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Deyva"
-        android:theme="@style/Theme.SpektraLab"
+        android:theme="@style/Theme.Deyva"
         android:largeHeap="true"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:enableOnBackInvokedCallback="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:windowSoftInputMode="adjustResize">
+            android:configChanges="orientation|screenSize|keyboardHidden|colorMode"
+            android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- [r48] 出现在系统分享面板：相册里选一张照片 → 分享 → Deyva，
+                 省掉"打开 app、导入、在系统相册里再找一遍"。
+                 singleTask 保证不会因为反复分享而在同一个任务里堆出好几个实例
+                 （每个实例都带一份引擎），第二次分享走 onNewIntent。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
         <!-- 供"导出并共享"临时文件分享 -->

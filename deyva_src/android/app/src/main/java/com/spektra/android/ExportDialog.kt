@@ -107,9 +107,13 @@ data class ProgressStep(val label: String, var done: Boolean = false, var active
 @Composable
 fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
     Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onClick() }
-        .clip(RoundedCornerShape(10.dp)).background(if (sel) Orange else Color.Transparent)
-        .padding(horizontal = 10.dp, vertical = 6.dp)) {
-        Text(label, color = if (sel) Color.White else Dv.label2, fontSize = 11.5f.sp, maxLines = 1,
+        .clip(androidx.compose.foundation.shape.CircleShape)
+        .background(if (sel) Dv.accent else Color.Transparent)
+        .padding(horizontal = 12.dp, vertical = 7.dp)) {
+        // [r114] 选中 = 琥珀实心胶囊 + 深褐字（13:1）。
+        // 这条反色关系只对"有色实心面"成立：琥珀上的字必须是 accentInk，不能用白 ——
+        // 白字在琥珀上只有 2.1:1，r111 那次白底白字的翻车就是同一种错。
+        Text(label, color = if (sel) Dv.accentInk else Dv.label2, fontSize = 12.sp, maxLines = 1,
              overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
              fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
     }
@@ -141,10 +145,10 @@ private fun Modifier.edgeFade(width: Dp = 22.dp): Modifier = drawWithContent {
 /** 段落小标题：左中文名（字距拉开），右侧一句等宽读数（可为空）。 */
 @Composable
 private fun ExportSection(title: String, trailing: String? = null) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+    Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 12.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Dv.paper, fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-            letterSpacing = 1.4.sp)
+        Text(title, color = Dv.label1, fontSize = 13.sp,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
         Spacer(Modifier.weight(1f))
         if (trailing != null) Mono(trailing, color = Dv.label3, size = 10f)
     }
@@ -167,7 +171,14 @@ private fun SegTrack(
     modifier: Modifier = Modifier,
     content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
-    Row(modifier.clip(RoundedCornerShape(Dv.rBtn)).background(Dv.panel).padding(2.dp),
+    // [r122] 白 5.5% 轨 + 白 70% 边 → 亮底上的凹槽。
+    // 这套组合在暗底上是"一个浅槽"，翻到米白之后两样都消失了。
+    Row(modifier.glassWell(
+            radius = Dv.rChip,
+            fill = Color.Black.copy(alpha = 0.05f),
+            depth = 0.09f,
+        )
+        .padding(3.dp),
         verticalAlignment = Alignment.CenterVertically, content = content)
 }
 
@@ -185,8 +196,8 @@ private fun SegCell(
     modifier: Modifier = Modifier, onClick: () -> Unit,
 ) {
     Column(
-        modifier.clip(RoundedCornerShape(9.dp))
-            .background(if (sel) Orange else Color.Transparent)
+        modifier.clip(RoundedCornerShape(Dv.rTile))
+            .background(if (sel) Dv.accent else Color.Transparent)
             .iosTap(enabled = enabled, pressScale = 0.95f, pressDim = 0.85f, haptic = true, onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -194,11 +205,11 @@ private fun SegCell(
         Text(
             label, maxLines = 1,
             color = when {
-                sel -> Color.White
+                sel -> Dv.accentInk        // 琥珀实心上的字（见 SegChip 的说明）
                 !enabled -> Dv.label4
                 else -> Dv.label2
             },
-            fontSize = 10.5f.sp,
+            fontSize = 11.sp,
             fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
                          else androidx.compose.ui.text.font.FontWeight.Medium,
         )
@@ -206,11 +217,11 @@ private fun SegCell(
         Text(
             sub, maxLines = 1,
             color = when {
-                sel -> Color.White.copy(alpha = 0.72f)
+                sel -> Dv.accentInk.copy(alpha = 0.66f)
                 !enabled -> Dv.label4
                 else -> Dv.label4
             },
-            fontSize = 8.sp,
+            fontSize = 11.sp,
         )
     }
 }
@@ -302,49 +313,49 @@ fun ExportPanel(
     }
     val effSize = if (format == ExportFormat.UHDR_JPEG) "全尺寸" else EXPORT_SIZES[size]
 
-    // 结构（r22）：外层定高，**内容滚动、底部按钮钉住**。
+    // 结构（r22 / r112）：外层吃满父级高度，**内容滚动、底部按钮钉住**。
     // 上一版把摘要和「导出」一起放进滚动区 —— 面板在矮屏上要滚到底才看得见主按钮，
     // 没滚到就只剩半截，看起来像"没显示完全"。主操作永远不该需要滚动才能找到。
-    Column(Modifier.fillMaxWidth().heightIn(max = 620.dp).background(Dv.panelRaised)) {
-    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-
-        // ---------- 顶栏 ----------
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp).height(50.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text("导出", color = Dv.paper, fontSize = 17.sp,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, letterSpacing = 0.8.sp)
-            Spacer(Modifier.weight(1f))
-            // 源片真实像素尺寸：比"IMG_xxxxx · 1张"那种当场编的编号有信息量
-            Mono("源片 $imgName", color = Dv.label3, size = 10f)
-            Box(Modifier.size(44.dp).clip(CircleShape)
-                .iosTap(pressDim = 0.5f) { onClose() }
-                .semantics { contentDescription = "关闭" },
-                contentAlignment = Alignment.Center) {
-                Text("×", color = Dv.label2, fontSize = 18.sp)
-            }
-        }
-        Hairline(alpha = 0.07f)
+    //
+    // [r112] 外面那层不再是一个 620dp 上限的 Material 对话框，而是整屏浮层，
+    // 所以这里也从"顶到 620"改成"吃满父级"：滚的只有中间那段，底栏不动。
+    // [r115] 这里原来垫了一层不透明的 panelRaised，把外层的玻璃整块盖住了 ——
+    // 于是"导出"是全仓最不透的一块面。删掉之后，玻璃才真的透出底下的照片。
+    Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+    // [r122] 顶栏从"滚动区的第一项"改成**浮层**。
+    //
+    // r112 起它一直躺在滚动列里，于是往下滑表单时，顶栏会跟着一起滚出去 ——
+    // 一页设置滑到「存储到」时就没有标题、没有返回键了。更要紧的是：玻璃
+    // 只有在**有内容从它下面经过**时才成立，而它躺在列首时，背后永远是空白。
+    //
+    // 现在：内容先录成一个采样源，顶栏浮在它上面。滚动时表单从玻璃底下穿过，
+    // 这才是用户要的"照应下一层"。
+    Box(Modifier.weight(1f).fillMaxWidth()) {
+    val expSrc = rememberLiquidSource()
+    Box(Modifier.fillMaxSize().liquidSource(expSrc)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(top = 66.dp)) {
 
         // ---------- 配方（一行横滑）----------
         // 五个配方在 289dp 宽里放不下，横滑是必然的 —— 但右端必须**淡出**而不是切一刀，
         // 否则最后一个 chip 看着像"显示不全"（上一版就是这样）。
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 9.dp),
+        Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, top = 9.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("配方", color = Dv.label3, fontSize = 10.sp, letterSpacing = 1.2.sp)
+            Text("配方", color = Dv.label3, fontSize = 11.sp, letterSpacing = 1.2.sp)
             Spacer(Modifier.width(10.dp))
             Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).edgeFade(20.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 recipes.forEach { r ->
                     val sel = format == r.format && color == r.color
-                    Box(Modifier.clip(RoundedCornerShape(9.dp))
+                    Box(Modifier.clip(RoundedCornerShape(Dv.rTile))
                         .background(if (sel) Dv.accentSoft else Color.Transparent)
                         .border(1.dp, if (sel) Dv.accent.copy(alpha = 0.55f) else Dv.separator,
-                            RoundedCornerShape(9.dp))
+                            RoundedCornerShape(Dv.rTile))
                         .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) {
                             format = r.format; color = r.color
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp)) {
-                        Text(r.name, color = if (sel) Dv.accent else Dv.label2, fontSize = 10.5f.sp,
+                        Text(r.name, color = if (sel) Dv.accent else Dv.label2, fontSize = 11.sp,
                             fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
                                          else androidx.compose.ui.text.font.FontWeight.Normal,
                             maxLines = 1)
@@ -373,9 +384,9 @@ fun ExportPanel(
             }
         }
         // 选中格式的一句说明（固定两行高，切格式时下面不会上下跳）
-        Text(formatNote(format, heifOk), color = Dv.label3, fontSize = 9.5f.sp, lineHeight = 13.sp,
+        Text(formatNote(format, heifOk), color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
             minLines = 2, maxLines = 2,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
+            modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 6.dp))
         Spacer(Modifier.height(6.dp))
         Hairline(alpha = 0.06f)
 
@@ -386,13 +397,13 @@ fun ExportPanel(
                 SegTrack { EXPORT_SIZES.forEachIndexed { i, s -> SegChip(s, i == size) { size = i } } }
             }
             Text("$targetW × $targetH · ${"%.1f".format(targetW * targetH / 1e6f)} MP",
-                color = Dv.label3, fontSize = 10.sp, fontFamily = Dv.mono,
+                color = Dv.label3, fontSize = 11.sp, fontFamily = Dv.mono,
                 modifier = Modifier.padding(start = 60.dp, top = 2.dp))
             if (nativeW > 0 && nativeH > 0 &&
                 nativeW.toLong() * nativeH > sourceW.toLong() * sourceH * 105 / 100) {
                 Text("相机原生 $nativeW×$nativeH；“全尺寸”= 工作源 $sourceW×$sourceH（本机单块缓冲装不下原生）",
-                    color = Dv.label4, fontSize = 9.5f.sp, lineHeight = 12.sp,
-                    modifier = Modifier.padding(start = 60.dp, end = 16.dp, top = 3.dp))
+                    color = Dv.label3, fontSize = 11.sp, lineHeight = 12.sp,
+                    modifier = Modifier.padding(start = 60.dp, end = Dv.Space.gutter, top = 3.dp))
             }
         }
         // ---------- 色彩（HDR JPEG 主图固定 sRGB、HEIF 不带 ICC —— 都只按 sRGB 出字节）----------
@@ -405,28 +416,35 @@ fun ExportPanel(
         if (heifFixedQuality) {
             ExportRow("质量") {
                 Spacer(Modifier.weight(1f))
-                Text("最高（系统编码器决定）", color = Dv.label2, fontSize = 11.5f.sp)
+                Text("最高（系统编码器决定）", color = Dv.label2, fontSize = 11.sp)
             }
         } else if (lossless) {
             ExportRow("质量") {
                 Spacer(Modifier.weight(1f))
-                Text(if (format == ExportFormat.TIFF) "16 位无损" else "无损", color = Dv.label2, fontSize = 11.5f.sp)
+                Text(if (format == ExportFormat.TIFF) "16 位无损" else "无损", color = Dv.label2, fontSize = 11.sp)
             }
         } else {
             ExportRow("质量") {
                 Spacer(Modifier.weight(1f))
-                Mono("$quality", color = Dv.paper, size = 13f)
+                // [r122] 原来这里是 `color = Dv.paper` —— 那是一个白色常量，
+                // 在米白面板上等于隐形：滑杆右边本该有 0~100 的读数，实际是空的。
+                Mono("$quality", color = Dv.label1, size = 13f)
             }
-            Slider(
-                value = quality.toFloat(), onValueChange = { quality = it.toInt() },
+            // [r122] Material Slider → 玻璃读数杆。
+            //
+            // 上一版是全仓最后一个 Material 控件：一条橙色粗轨 + 橙色方 knob，
+            // 和别处刚做好的"凹陷玻璃槽 + 玻璃珠"完全是两种材料。用户那句
+            // 「拖动条也要做成液态玻璃、风格要统一」指的就是这里。
+            TickerSlider(
+                value = quality.toFloat(),
+                onValueChange = { quality = it.toInt() },
+                onValueChangeFinished = {},
                 valueRange = 1f..100f,
-                colors = SliderDefaults.colors(
-                    thumbColor = Dv.accent, activeTrackColor = Dv.accent,
-                    inactiveTrackColor = Dv.panel,
-                    activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent),
-                // 起点和 ExportRow 的标签列（16 + 44）对齐，收尾回到 16 ——
-                // 上一版是 54/22，滑杆比上面所有控件都短一截、还偏左，看着像没对齐
-                modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+                snapStep = 1f, majorStep = 25f,
+                reduceMotion = false,
+                default = 100f,
+                showReset = false,
+                modifier = Modifier.padding(start = 60.dp, end = Dv.Space.gutter),
             )
         }
 
@@ -439,10 +457,10 @@ fun ExportPanel(
                 NameToken.values().forEach { t ->
                     val on = t in tokens
                     Box(
-                        Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
+                        Modifier.weight(1f).clip(RoundedCornerShape(Dv.rTile))
                             .background(if (on) Dv.accentSoft else Dv.panel)
                             .border(1.dp, if (on) Dv.accent.copy(alpha = 0.50f) else Dv.separator,
-                                RoundedCornerShape(9.dp))
+                                RoundedCornerShape(Dv.rTile))
                             .clickable {
                                 // 至少留一项：关到最后一个时不动（与上游 NamingRule.toggle 同规则）
                                 tokens = if (on) { if (tokens.size > 1) tokens - t else tokens }
@@ -451,7 +469,7 @@ fun ExportPanel(
                             .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(t.label, color = if (on) Dv.accent else Dv.label2, fontSize = 10.sp,
+                        Text(t.label, color = if (on) Dv.accent else Dv.label2, fontSize = 11.sp,
                             maxLines = 1,
                             fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold
                                          else androidx.compose.ui.text.font.FontWeight.Normal)
@@ -459,10 +477,10 @@ fun ExportPanel(
                 }
             }
         }
-        Text("$stem.${format.ext}", color = Dv.label3, fontSize = 10.sp,
+        Text("$stem.${format.ext}", color = Dv.label3, fontSize = 11.sp,
             fontFamily = Dv.mono, maxLines = 1,
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 60.dp, end = 16.dp, top = 4.dp))
+            modifier = Modifier.padding(start = 60.dp, end = Dv.Space.gutter, top = 4.dp))
         // ---------- 存储到 ----------
         ExportRow("存储到") {
             SegTrack {
@@ -473,14 +491,24 @@ fun ExportPanel(
         }
 
         }
-        // ↑ 滚动区到此为止
+        }
+        // ↑ 滚动区到此为止（两次：内层 Column + 外层采样 Box）
+        // ---------- 顶栏：浮在内容之上 ----------
+        DvScreenBar(
+            "导出",
+            // 源片真实像素尺寸：比"IMG_xxxxx · 1张"那种当场编的编号有信息量
+            meta = "源片 $imgName",
+            liquid = expSrc,
+            onBack = onClose,
+        )
+        }
         // ---------- 摘要 + 导出（钉在底部，不随内容滚走）----------
         // 一行实况 + 一整条主按钮：一根手指按得到，不用瞄、也不用先滚到底。
         Hairline(alpha = 0.07f)
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 9.dp, bottom = 12.dp)) {
+        Column(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 10.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("${format.label} · $color · $effSize",
-                    color = Dv.label2, fontSize = 10.5f.sp, maxLines = 1,
+                    color = Dv.label2, fontSize = 11.sp, maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 Spacer(Modifier.weight(1f))
                 Text(
@@ -489,7 +517,7 @@ fun ExportPanel(
                         1 -> "存入「文件」"
                         else -> "打开分享面板"
                     },
-                    color = Dv.label3, fontSize = 9.5f.sp, maxLines = 1)
+                    color = Dv.label3, fontSize = 11.sp, maxLines = 1)
             }
             Spacer(Modifier.height(9.dp))
             Box(Modifier.fillMaxWidth().height(46.dp)
@@ -498,12 +526,12 @@ fun ExportPanel(
                     showing = true
                     onExport(format, color, EXPORT_SIZES[size], quality, saveDest, stem) { showing = false }
                 }
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(Dv.rTile))
                 .background(if (showing) Dv.accent.copy(alpha = 0.55f) else Orange),
                 contentAlignment = Alignment.Center) {
                 Text(if (showing) "冲洗中…" else if (saveDest == 2) "导出并共享" else "导出",
-                    color = Color.White, fontSize = 15.5.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, letterSpacing = 0.6.sp)
+                    color = Dv.accentInk, fontSize = 15.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, letterSpacing = 0.8.sp)
             }
         }
     }
@@ -748,12 +776,12 @@ object Exporter {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
                     put(MediaStore.Images.Media.MIME_TYPE, "image/$ext")
                     if (Build.VERSION.SDK_INT >= 29) {
-                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SpektraLab")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Deyva")
                         put(MediaStore.Images.Media.IS_PENDING, 1)
                     } else {
                         @Suppress("DEPRECATION")
                         val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-                        val f = File(dir, "SpektraLab/$name"); f.parentFile?.mkdirs()
+                        val f = File(dir, "Deyva/$name"); f.parentFile?.mkdirs()
                         put(MediaStore.Images.Media.DATA, f.absolutePath)
                     }
                 }
@@ -765,7 +793,7 @@ object Exporter {
                     resolver.update(uri, values, null, null)
                 }
             } else {
-                val dir = ctx.getExternalFilesDir(null)?.let { File(it, "SpektraLab") } ?: return false to ext
+                val dir = ctx.getExternalFilesDir(null)?.let { File(it, "Deyva") } ?: return false to ext
                 dir.mkdirs()
                 FileOutputStream(uniqueFile(dir, name, ext)).use { it.write(bytes) }
             }
@@ -834,12 +862,12 @@ object Exporter {
                     put(MediaStore.Images.Media.DISPLAY_NAME, fname)
                     put(MediaStore.Images.Media.MIME_TYPE, "image/$ext")
                     if (Build.VERSION.SDK_INT >= 29) {
-                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SpektraLab")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Deyva")
                         put(MediaStore.Images.Media.IS_PENDING, 1)
                     } else {
                         @Suppress("DEPRECATION")
                         val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-                        val f = File(dir, "SpektraLab/$fname"); f.parentFile?.mkdirs()
+                        val f = File(dir, "Deyva/$fname"); f.parentFile?.mkdirs()
                         put(MediaStore.Images.Media.DATA, f.absolutePath)
                     }
                 }
@@ -852,7 +880,7 @@ object Exporter {
                 }
                 true
             } else {
-                val dir = ctx.getExternalFilesDir(null)?.let { File(it, "SpektraLab") } ?: return false
+                val dir = ctx.getExternalFilesDir(null)?.let { File(it, "Deyva") } ?: return false
                 dir.mkdirs()
                 FileOutputStream(uniqueFile(dir, name, ext)).use { it.write(bytes) }
                 true
@@ -938,7 +966,7 @@ object Exporter {
         return null
     }
 
-    // 给 PNG 追加 tEXt 文本块（keyword=SpektraLab，含成片配方）
+    // 给 PNG 追加 tEXt 文本块（keyword=Deyva，含成片配方）
     private fun applyPngText(png: ByteArray, keyword: String, text: String): ByteArray {
         return runCatching {
             // 找 IEND chunk（结尾 12 字节：00 00 00 00 49 45 4E 44 AE 42 60 82）

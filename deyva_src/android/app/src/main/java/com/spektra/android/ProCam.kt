@@ -1,0 +1,1132 @@
+package com.spektra.android
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+/**
+ * 取景界面（r138）。
+ *
+ * 这一版把机内相机从「一台横着拿的塑料小机器」换成了**竖屏的测光/取景台**：
+ * 上半是取景卡（圆角、投影、发丝内沿），卡上压着两层读数 —— 左上曝光四参数
+ * 加一条直方图，卡底是快门/光圈选择器；下半是操作台，四排：画幅与白平衡、
+ * 两根可拖的刻度轨、三颗圆键、底部分段。
+ *
+ * ## 为什么要有「皮肤」
+ *
+ * 同一套版，两层色。浅色是纸（米白、发丝边、投影浅），深色是机背（近黑、
+ * 白 8% 描边、发光弱）。两套不是把颜色反一下：浅色靠**阴影**分层次，深色靠
+ * **描边**分层次 —— 深色界面加阴影只会糊成一团黑。所以 [CamLook] 把
+ * 「这个底色上该用什么来分层」也一起带上了（[CamLook.cardEdge] 与 [CamLook.shadowTint]）。
+ *
+ * ## 渲染
+ *
+ * 用户明确说过「可以加重渲染，不用在乎 app 大小」，所以这里没有走省事的平涂：
+ * 取景卡是两层投影（大范围环境光 + 近距接触影）、每个面板都有内沿高光与外沿发丝、
+ * 刻度轨的游标是带辉光的琥珀色、快门键按下时投影同时收小。全部是实时画的，
+ * 没有一张位图。
+ */
+class CamLook(
+    val dark: Boolean,
+    val page: Color,
+    val card: Color,
+    val sunken: Color,
+    val edge: Color,
+    val ink: Color,
+    val ink2: Color,
+    val ink3: Color,
+    val amber: Color,
+    val glass: Color,
+    val glassEdge: Color,
+    val glassInk: Color,
+    val glassInk2: Color,
+    val histogramWell: Color,
+    val histInk: Color,
+    val shadowTint: Color,
+    /**
+     * 压在取景画面上的**读数**玻璃（r139）。
+     *
+     * 比 [glass] 更透一档：这块片子在画面正中偏上，太实等于拿一块板把构图挡住。
+     * 透明之后靠三样东西保可读性 —— 顶亮底暗的一层膜、一圈发丝边、字自带
+     * 一层 1.5dp 的暗影（见 [CamReadout]）。玻璃感不靠不透明度，靠边和膜。
+     */
+    val hud: Color,
+    val hudEdge: Color,
+)
+
+/** 纸：米白、暖灰、发丝边、浅投影。 */
+val CamLight = CamLook(
+    dark = false,
+    page = Color(0xFFEDEBE4),
+    card = Color(0xFFF8F7F2),
+    sunken = Color(0xFFDCD8CE),
+    edge = Color(0x14000000),
+    ink = Color(0xFF1B1B1A),
+    ink2 = Color(0xFF5E5B55),
+    ink3 = Color(0xFF9D988E),
+    amber = Color(0xFFC2851F),
+    glass = Color(0xE8EBE8E0),
+    glassEdge = Color(0x66FFFFFF),
+    glassInk = Color(0xFF23231F),
+    glassInk2 = Color(0xFF615D56),
+    histogramWell = Color(0xFF807D77),
+    histInk = Color(0xFFFFFFFF),
+    shadowTint = Color(0x3D2B2118),
+    hud = Color(0xA6F3F1EA),
+    hudEdge = Color(0x59FFFFFF),
+)
+
+/** 机背：近黑、白 8% 描边、弱发光。 */
+val CamDark = CamLook(
+    dark = true,
+    page = Color(0xFF070708),
+    card = Color(0xFF1B1B1D),
+    sunken = Color(0xFF121214),
+    edge = Color(0x1FFFFFFF),
+    ink = Color(0xFFF3F2EE),
+    ink2 = Color(0xFF9E9C96),
+    ink3 = Color(0xFF9E9B95),
+    amber = Color(0xFFE0A13A),
+    glass = Color(0x8C0A0A0B),
+    glassEdge = Color(0x24FFFFFF),
+    glassInk = Color(0xFFF4F3EF),
+    glassInk2 = Color(0xB0F4F3EF),
+    histogramWell = Color(0x40000000),
+    histInk = Color(0xFFFFFFFF),
+    shadowTint = Color(0xE6000000),
+    hud = Color(0x5E08080A),
+    hudEdge = Color(0x1FFFFFFF),
+)
+
+// ================================================================ 取景卡
+
+/**
+ * 取景卡：一块挖出来的玻璃。
+ *
+ * 三层：大范围环境影（24dp，很远很淡）+ 近距接触影（3dp，很实）+ 1dp 内沿。
+ * 少一层就会露馅：只有大投影时卡片像漂着，只有接触影时像贴纸。
+ */
+@Composable
+fun CamFinder(look: CamLook, modifier: Modifier, content: @Composable BoxScope.() -> Unit) {
+    val shape = RoundedCornerShape(28.dp)
+    Box(
+        modifier
+            .shadow(
+                elevation = if (look.dark) 18.dp else 26.dp,
+                shape = shape, clip = false,
+                ambientColor = look.shadowTint, spotColor = look.shadowTint,
+            )
+            .shadow(
+                elevation = 2.dp, shape = shape, clip = false,
+                ambientColor = look.shadowTint, spotColor = look.shadowTint,
+            )
+            .clip(shape)
+            .background(Color(0xFF050506)),
+    ) {
+        content()
+        // 内沿：一圈 1dp 的白，只在深色底上读得出"这块玻璃被切过边"。
+        Box(
+            Modifier.matchParentSize().drawWithContent {
+                drawContent()
+                val w = 1.dp.toPx()
+                drawRoundRect(
+                    color = if (look.dark) Color.White.copy(alpha = 0.10f)
+                    else Color.White.copy(alpha = 0.55f),
+                    topLeft = Offset(w / 2f, w / 2f),
+                    size = Size(size.width - w, size.height - w),
+                    cornerRadius = CornerRadius(27.dp.toPx()),
+                    style = Stroke(w),
+                )
+            }
+        )
+    }
+}
+
+/** 压在取景画面上的浮层卡片（曝光读数、测光键）。 */
+@Composable
+fun CamOverlayCard(
+    look: CamLook,
+    modifier: Modifier = Modifier,
+    radius: Dp = 15.dp,
+    fill: Color = look.glass,
+    edge: Color = look.glassEdge,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(radius)
+    Box(modifier.clip(shape).background(fill)) {
+        // 顶亮底暗的一层膜：真玻璃浮在画面上时，上沿总比下沿亮一档。
+        // 读数卡更透之后，这层膜还要负责"把字和画面隔开一点点"。
+        Box(
+            Modifier.matchParentSize().background(
+                Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = if (look.dark) 0.10f else 0.24f), Color.Transparent),
+                )
+            )
+        )
+        content()
+        Box(
+            Modifier.matchParentSize().drawWithContent {
+                drawContent()
+                val w = 1.dp.toPx()
+                drawRoundRect(
+                    color = edge,
+                    topLeft = Offset(w / 2f, w / 2f),
+                    size = Size(size.width - w, size.height - w),
+                    cornerRadius = CornerRadius((radius.value - 0.5f).dp.toPx()),
+                    style = Stroke(w),
+                )
+            }
+        )
+    }
+}
+
+// ================================================================ 直方图
+
+/**
+ * 亮度直方图。
+ *
+ * 画的是**面积**，不是一排柱子：柱子读得出分布，面积读得出"糊在中间"还是
+ * "两头都到"。填充用垂直渐变（顶亮底透），再压一条 40% 的实心，边界才不发虚。
+ */
+@Composable
+fun CamHistogram(bins: IntArray, look: CamLook, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        if (bins.isEmpty() || size.width <= 0f) return@Canvas
+        val n = bins.size
+        val maxV = (bins.maxOrNull() ?: 0).coerceAtLeast(1).toFloat()
+        // 1/3 刻线：读阴影/中间调/高光用，不画网格也能看出三段。
+        listOf(0.25f, 0.5f, 0.75f).forEach { f ->
+            drawLine(
+                color = look.histInk.copy(alpha = 0.09f),
+                start = Offset(size.width * f, 0f),
+                end = Offset(size.width * f, size.height),
+                strokeWidth = 0.7.dp.toPx(),
+            )
+        }
+        val p = Path().apply {
+            moveTo(0f, size.height)
+            for (i in 0 until n) {
+                val v = bins[i] / maxV
+                // 0.06 的底噪：全黑的画面也留一条基线，不然这块地方看着像没画
+                val h = (size.height * (0.06f + v * 0.94f)).coerceIn(0f, size.height)
+                val x = size.width * i / (n - 1).coerceAtLeast(1)
+                // 用二次曲线连点：直方图的高频噪声不该被读成折线图
+                if (i == 0) lineTo(x, size.height - h) else {
+                    val px = size.width * (i - 0.5f) / (n - 1).coerceAtLeast(1)
+                    quadraticTo(px, size.height - h, x, size.height - h)
+                }
+            }
+            lineTo(size.width, size.height)
+            close()
+        }
+        drawPath(
+            p,
+            Brush.verticalGradient(
+                listOf(
+                    look.histInk.copy(alpha = 0.96f),
+                    look.histInk.copy(alpha = 0.48f),
+                )
+            ),
+        )
+        drawPath(p, look.histInk.copy(alpha = 0.40f), style = Stroke(0.8.dp.toPx()))
+    }
+}
+
+// ================================================================ 读数
+
+/**
+ * 一小格读数：上面 7sp 的字距拉开的标签，下面 13.5sp 的值。
+ *
+ * r139 起**整格居中**。旧版是左对齐 + 每格自己定宽，于是四格并排时每列的
+ * 起点都不一样：`f/1.8` 和 `1/6400` 左缘对齐，但 `ISO` 那列却从上一列的
+ * 右边界开始，眼睛看到的是一排长短不齐的线。改成等宽 + 居中之后，四格自动
+ * 排成一张 2×2 的表。
+ */
+@Composable
+fun CamReadout(
+    label: String,
+    value: String,
+    look: CamLook,
+    modifier: Modifier = Modifier,
+    width: Dp = 58.dp,
+    hot: Boolean = false,
+) {
+    Column(modifier.width(width), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            label,
+            color = look.glassInk2,
+            fontSize = 7.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.9.sp,
+            maxLines = 1,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            value,
+            color = if (hot) look.amber else look.glassInk,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            // 玻璃更透之后，浅色画面上白字会发糊；1.5dp 的暗影把字从画面里
+            // 拔出来，又不会像描边那样显脏。
+            style = TextStyle(
+                fontFeatureSettings = Dv.TABULAR,
+                shadow = if (look.dark) {
+                    androidx.compose.ui.graphics.Shadow(
+                        Color.Black.copy(alpha = 0.55f),
+                        Offset(0f, 0.5f),
+                        blurRadius = 3f,
+                    )
+                } else {
+                    androidx.compose.ui.graphics.Shadow(
+                        Color.White.copy(alpha = 0.7f),
+                        Offset(0f, 0.5f),
+                        blurRadius = 3f,
+                    )
+                },
+            ),
+            maxLines = 1,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+// ================================================================ 测光模式键
+
+/**
+ * 取景卡右上角那颗：**测光模式**（r139）。
+ *
+ * 上一版这颗是"AE/AF 锁定"，标签写「中央重点」—— 但第三排左边那颗也是锁定，
+ * 两颗键做同一件事，而"中央重点"四个字看起来像在说测光模式却又不能换模式。
+ *
+ * 现在它只做测光：矩阵 / 中央 / 点测，点一下轮一档。锁定全部交给第三排左边那颗。
+ * 三档在引擎侧是真的有区别（AE 区域 全画面 / 55% / 16%，见 CamEngine.setMeterMode），
+ * 不是换了个字。
+ */
+@Composable
+fun CamMeterModeKey(mode: Int, look: CamLook, onClick: () -> Unit) {
+    // 只写两个字。上一版写"矩阵测光 / 中央测光 / 点测光"四个字塞进 62dp，
+    // 7.5sp 还带字距，挤成一排糊字 —— 圆键里放不下第四个汉字。
+    // "矩阵 / 中央 / 点测"是相机上的通用叫法，两个字反而更快认。
+    val label = when (mode) {
+        1 -> "中央"
+        2 -> "点测"
+        else -> "矩阵"
+    }
+    // 只有点测/中央（真的在"挑一块"）时给一点琥珀，矩阵是默认状态，保持中性
+    val ink = if (mode == 0) look.glassInk else look.amber
+    CamOverlayCard(look, Modifier.size(width = 58.dp, height = 50.dp), radius = 14.dp) {
+        Column(
+            Modifier.fillMaxSize().iosTap(pressScale = 0.94f, pressDim = 0.7f, haptic = true, onClick = onClick),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            ProGlyph(ProIcon.Meter, ink, Modifier.size(16.dp))
+            Spacer(Modifier.height(3.dp))
+            Text(
+                label,
+                color = ink,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+// ================================================================ 快门选择器
+
+/**
+ * 卡底那条：中间是当前快门（大、白底、描边），两边是前后一档（小、灰）。
+ *
+ * 中间那格原来上面一行写的是**光圈**（f/1.8）。手机镜头的光圈是固定的，那个数字
+ * 既不能调也不会变 —— 占着卡上最贵的一格只是装饰。r139 换成**曝光补偿 EV**：
+ * 它是卡面上最该随时看见的一个数（手动时变琥珀），点整格仍然是"快门回自动"。
+ */
+@Composable
+fun CamShutterSelector(
+    look: CamLook,
+    ev: String,
+    evManual: Boolean,
+    shutter: String,
+    prev: String?,
+    next: String?,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onAuto: () -> Unit,
+) {
+    Row(Modifier.height(46.dp), verticalAlignment = Alignment.CenterVertically) {
+        ShutterNeighbor(prev, look, Modifier.width(72.dp).fillMaxHeight(), onPrev)
+        Spacer(Modifier.width(6.dp))
+        val shape = RoundedCornerShape(11.dp)
+        Column(
+            Modifier
+                .width(88.dp)
+                .fillMaxHeight()
+                .shadow(6.dp, shape, clip = false, ambientColor = look.shadowTint, spotColor = look.shadowTint)
+                .clip(shape)
+                .background(Color(0xF7F5EFFF))
+                .border(1.dp, Color.White.copy(alpha = 0.9f), shape)
+                .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true, onClick = onAuto)
+                .padding(vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                shutter,
+                color = Color(0xFF14140F),
+                fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = Dv.TABULAR),
+                maxLines = 1,
+            )
+            Text(
+                ev,
+                color = if (evManual) Color(0xFFB4700F) else Color(0xFF6B6760),
+                fontSize = 9.sp, fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = Dv.TABULAR),
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        ShutterNeighbor(next, look, Modifier.width(72.dp).fillMaxHeight(), onNext)
+    }
+}
+
+@Composable
+private fun ShutterNeighbor(text: String?, look: CamLook, modifier: Modifier, onClick: () -> Unit) {
+    Column(
+        modifier.fillMaxHeight().iosTap(pressDim = 0.4f, onClick = onClick).padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text ?: "·",
+            color = look.glassInk2, fontSize = 11.sp,
+            style = TextStyle(fontFeatureSettings = Dv.TABULAR),
+        )
+    }
+}
+
+/** 取景卡两个下角的取景框角标。 */
+@Composable
+fun CamBrackets(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val arm = 15.dp.toPx()
+        val w = 1.4.dp.toPx()
+        val c = color
+        // 左下
+        drawLine(c, Offset(0f, size.height - arm), Offset(0f, size.height), w)
+        drawLine(c, Offset(0f, size.height), Offset(arm, size.height), w)
+        // 右下
+        drawLine(c, Offset(size.width, size.height - arm), Offset(size.width, size.height), w)
+        drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), w)
+    }
+}
+
+// ================================================================ 操作台零件
+
+/** 圆角胶囊键（画幅、白平衡）。 */
+@Composable
+fun CamPillKey(
+    look: CamLook,
+    modifier: Modifier = Modifier,
+    on: Boolean = false,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier
+            // 立体感三件套（r142，照参考图）：外投影 + 上亮下暗的渐变 + 顶部一道
+            // 高光弧。少任何一件，键就"贴"在底上 —— 参考图里每颗键都是浮起来的。
+            .shadow(
+                elevation = if (look.dark) 7.dp else 5.dp, shape = shape, clip = false,
+                ambientColor = look.shadowTint, spotColor = look.shadowTint,
+            )
+            .clip(shape)
+            .background(Brush.verticalGradient(domeFill(look, on)))
+            .border(1.dp, if (on) look.amber.copy(alpha = 0.7f) else rimInk(look), shape)
+            .iosTap(pressScale = 0.95f, pressDim = 0.8f, haptic = true, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        // 顶部高光：贴着内沿的一段弧，宽度不到半圈 —— 这是"圆润"的来源
+        Box(
+            Modifier.matchParentSize().drawWithContent {
+                drawContent()
+                drawRoundRect(
+                    color = Color.White.copy(alpha = if (look.dark) 0.14f else 0.75f),
+                    topLeft = Offset(0.5.dp.toPx(), 0.5.dp.toPx()),
+                    size = Size(size.width - 1.dp.toPx(), size.height * 0.46f),
+                    cornerRadius = CornerRadius(size.height / 2f),
+                    style = Stroke(1.dp.toPx()),
+                )
+            }
+        )
+        content()
+    }
+}
+
+/** 圆键（闪光、翻转、胶片）。 */
+@Composable
+fun CamRoundKey(
+    look: CamLook,
+    size: Dp,
+    on: Boolean = false,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        Modifier
+            .size(size)
+            .shadow(
+                elevation = if (look.dark) 9.dp else 6.dp, shape = CircleShape, clip = false,
+                ambientColor = look.shadowTint, spotColor = look.shadowTint,
+            )
+            .clip(CircleShape)
+            .background(Brush.verticalGradient(domeFill(look, on)))
+            .border(1.dp, if (on) look.amber.copy(alpha = 0.7f) else rimInk(look), CircleShape)
+            .iosTap(pressScale = 0.93f, pressDim = 0.8f, haptic = true, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        // 顶部高光弧：圆键的"磨过的边"
+        Box(
+            Modifier.matchParentSize().drawWithContent {
+                drawContent()
+                drawArc(
+                    color = Color.White.copy(alpha = if (look.dark) 0.16f else 0.85f),
+                    startAngle = 195f, sweepAngle = 150f, useCenter = false,
+                    topLeft = Offset(1.dp.toPx(), 1.dp.toPx()),
+                    size = Size(this.size.width - 2.dp.toPx(), this.size.height - 2.dp.toPx()),
+                    style = Stroke(1.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        )
+        content()
+    }
+}
+
+/**
+ * 键面的渐变：上亮下暗。参考图上每一颗键的顶边都亮一档、底边压一档，
+ * 这是"凸面"最省事的表达；平涂的背景无论加多少投影都还是"贴纸"。
+ */
+private fun domeFill(look: CamLook, on: Boolean): List<Color> = if (look.dark) {
+    if (on) listOf(Color(0xFF39393E), Color(0xFF1E1E21))
+    else listOf(Color(0xFF2B2B2F), Color(0xFF141416))
+} else {
+    if (on) listOf(Color(0xFFFFFFFF), Color(0xFFF3EDDB))
+    else listOf(Color(0xFFFFFFFF), Color(0xFFF8F5EE))
+}
+
+/** 键的描边：浅色用白（比键面还亮一点），深色用白 12%。 */
+private fun rimInk(look: CamLook): Color =
+    if (look.dark) Color.White.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.95f)
+
+/**
+ * 档位格 —— 三格步进器（r142）。
+ *
+ * ## 为什么把转盘扔掉
+ *
+ * 前几版一直在做"能滑的轮子"（先是三格字、再是滑动窗口、再是连续游标）：
+ * 手势是对的，但它要求**精确拖** —— 手指要在 34dp 的格子里走准，还得记住每格
+ * 对应的档。用户的原话是「很反人类」。轮子适合手感，不适合在 5 寸屏上选一个
+ * 确定的值。
+ *
+ * 这一版回到相机本来的做法：**左一格 / 当前 / 右一格**（和取景卡底下那条
+ * 快门选择器同一个语汇）。用法只有三件事：
+ *
+ *   · 点左 / 右那两格 = 退一档 / 进一档（按下就生效，不用等抬手）；
+ *   · 按住不放 = 每 90ms 继续走一档（长列表不用点二十下）；
+ *   · 点中间那个数 = 回第 0 档（A / 自动）。
+ *
+ * 想快还能横扫：在整格上左右拖，14dp 一档（不显示任何滑动动画，数字直接换）。
+ *
+ * 样式照参考图：格子是一条深色内嵌条，当前值**琥珀色 + 单位后缀**（"28 MM"），
+ * 两侧是灰的小字，下面一排点表示在整段范围里的位置（当前那点变琥珀并升高）。
+ */
+@Composable
+fun CamRailRow(
+    look: CamLook,
+    labels: List<String>,
+    index: Int,
+    caption: String,
+    onIndex: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    unit: String? = null,
+    /** 长按中间那个数时触发（焦段格用它弹出"机身支持的焦段"）。 */
+    onLongPress: (() -> Unit)? = null,
+) {
+    val n = labels.size
+    val i = index.coerceIn(0, (n - 1).coerceAtLeast(0))
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val idxNow by androidx.compose.runtime.rememberUpdatedState(i)
+    val nNow by androidx.compose.runtime.rememberUpdatedState(n)
+    val u = unit ?: caption
+
+    // 按住连发：三格各自按下时把方向写进 hold，抬手清 0。
+    // 连发循环挂在 LaunchedEffect 里（不依赖手势作用域），420ms 后开始，
+    // 每 90ms 一档 —— 手感接近相机上的拨轮。
+    var hold by remember { mutableIntStateOf(0) }
+    var holdAt by remember { mutableLongStateOf(0L) }
+    fun step(dir: Int) {
+        val target = (idxNow + dir).coerceIn(0, (nNow - 1).coerceAtLeast(0))
+        if (target != idxNow) {
+            onIndex(target)
+            Feel.detent(ctx)
+        }
+    }
+
+    // pointerInput 的 lambda 只会被创建一次（key 是 enabled/text），直接捕获 `step`
+    // 会把它**钉死在第一帧**的状态上 —— 那一刻镜头还没打开，`zoomStops` 是空的，
+    // 于是按了永远"什么也没发生"。所有从手势里回调的动作都必须经过一层
+    // rememberUpdatedState，每次读到的才是当前这一帧的闭包。
+    val stepRef = rememberUpdatedState<(Int) -> Unit> { d -> step(d) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(90)
+            val held = android.os.SystemClock.uptimeMillis() - holdAt
+            // 超过 6 秒还没收到抬手，一定是抬手丢了（切后台、手势被打断）——
+            // 主动放手，不让它一直自己点。
+            if (hold != 0 && held > 6000) hold = 0
+            if (hold != 0 && held > 420) {
+                // 走 stepRef：连发循环是 LaunchedEffect(Unit) 起的，只创建一次，
+                // 直接捕获 onIndex 同样会钉在第一帧（那时镜头还没打开）。
+                stepRef.value(hold)
+            }
+        }
+    }
+
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier
+            // r143：**取消横扫**。用户的原话是"焦段这条不要滑动了，就点左右点按"。
+            // 滑动和点按抢同一块区域，慢滑容易被当成点、快速点又容易被当成滑 ——
+            // 两条都在，结果就是"有时候点得动、有时候点不动"。现在只剩点按：
+            // 左右各一格 ±1 档，按住连发，中间回自动。
+            .clip(shape)
+            .background(look.sunken)
+            .border(1.dp, if (look.dark) look.edge else Color(0x0D000000), shape)
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            RailSide(
+                text = if (i > 0) labels[i - 1] else null,
+                dir = -1, look = look, enabled = i > 0,
+                onStep = { stepRef.value(-1) },
+                onHold = { hold = -1; holdAt = android.os.SystemClock.uptimeMillis() },
+                onRelease = { if (hold == -1) hold = 0 },
+                modifier = Modifier.weight(1f),
+            )
+            // 当前值：琥珀 + 单位后缀。点一下回自动；长按时（焦段格）弹出机身焦段表。
+            //
+            // 这里必须自己收手势：`iosTap` 只有点按，接了长按就得让同一个 detector
+            // 同时管两件事，否则两个 pointerInput 会互相吃掉 down —— 那正是以前
+            // "点按有时候没反应"的老毛病。
+            val centerBase = Modifier.weight(1.5f).clip(RoundedCornerShape(9.dp))
+            val centerMod = if (onLongPress == null) {
+                centerBase.iosTap(pressScale = 0.96f, pressDim = 0.75f, haptic = true) {
+                    if (i != 0) { onIndex(0); Feel.toggle(ctx) }
+                }
+            } else {
+                centerBase.pointerInput(i, n) {
+                    detectTapGestures(
+                        onTap = { if (i != 0) { onIndex(0); Feel.toggle(ctx) } },
+                        onLongPress = { Feel.detent(ctx); onLongPress.invoke() },
+                    )
+                }
+            }
+            Row(
+                centerMod.padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                Text(
+                    labels.getOrElse(i) { "—" },
+                    color = look.ink,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = Dv.TABULAR),
+                    maxLines = 1,
+                )
+                if (u.isNotEmpty()) {
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        u,
+                        color = look.ink2,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1,
+                        modifier = Modifier.offset(y = (-2).dp),
+                    )
+                }
+            }
+            RailSide(
+                text = if (i < n - 1) labels[i + 1] else null,
+                dir = 1, look = look, enabled = i < n - 1,
+                onStep = { stepRef.value(1) },
+                onHold = { hold = 1; holdAt = android.os.SystemClock.uptimeMillis() },
+                onRelease = { if (hold == 1) hold = 0 },
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        RailDots(look, i, n, Modifier.fillMaxWidth().height(5.dp))
+    }
+}
+
+/**
+ * 左右那一格：按下立刻走一档（不等抬手 —— 等抬手的那 100ms 就是"迟钝"），
+ * 按住则交给外面的连发循环。
+ */
+@Composable
+private fun RailSide(
+    text: String?,
+    dir: Int,
+    look: CamLook,
+    enabled: Boolean,
+    onStep: () -> Unit,
+    onHold: () -> Unit,
+    onRelease: () -> Unit,
+    modifier: Modifier,
+) {
+    Box(
+        modifier
+            .clip(RoundedCornerShape(9.dp))
+            // key **不能**带上 `text`：一旦这一格的字（也就是档位）变了，节点会被重建，
+            // 正在进行的这次手势连同 `onRelease` 一起被丢掉 —— 连发循环拿不到"抬手"，
+            // 于是它就一直自己点下去（用户看到的就是"点快了它停不下来"）。
+            // 另外整段包 try/finally：取消、异常也必须把 hold 清掉。
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    try {
+                        onStep()
+                        onHold()
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) break
+                        }
+                    } finally {
+                        onRelease()
+                    }
+                }
+            }
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (dir < 0) {
+                ProGlyph(ProIcon.Chevron, look.ink3.copy(alpha = 0.85f), Modifier.size(7.dp))
+                Spacer(Modifier.width(2.dp))
+            }
+            Text(
+                text ?: "",
+                color = if (text != null) look.ink2 else look.ink3.copy(alpha = 0.5f),
+                fontSize = 11.sp,
+                style = TextStyle(fontFeatureSettings = Dv.TABULAR),
+                maxLines = 1,
+            )
+            if (dir > 0) {
+                Spacer(Modifier.width(2.dp))
+                ProGlyph(
+                    ProIcon.Chevron, look.ink3.copy(alpha = 0.85f),
+                    Modifier.size(7.dp).graphicsLayer { rotationZ = 180f },
+                )
+            }
+        }
+    }
+}
+
+/** 一排点：整段有多少档、现在停在哪一档。当前那点变琥珀并升高。 */
+@Composable
+private fun RailDots(look: CamLook, index: Int, count: Int, modifier: Modifier) {
+    Canvas(modifier) {
+        if (count <= 1) return@Canvas
+        val y = size.height - 1.dp.toPx()
+        val step = size.width / (count - 1f)
+        val r = 0.9.dp.toPx()
+        for (k in 0 until count) {
+            val x = step * k
+            if (k == index) {
+                drawLine(
+                    look.amber, Offset(x, y - 4.dp.toPx()), Offset(x, y), 1.6.dp.toPx(),
+                )
+                drawCircle(look.amber, r, Offset(x, y - 5.dp.toPx()))
+            } else {
+                drawCircle(
+                    look.ink3.copy(alpha = if (look.dark) 0.60f else 0.50f),
+                    r, Offset(x, y - 0.5.dp.toPx()),
+                )
+            }
+        }
+    }
+}
+
+/** 中间那颗大快门。 */
+@Composable
+fun CamBigShutter(look: CamLook, enabled: Boolean, onClick: () -> Unit) {
+    val scale by animateFloatAsState(if (enabled) 1f else 0.94f, label = "shutScale")
+    Box(
+        Modifier
+            .size(84.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            // 参考图里这颗是整屏最"高"的东西：投影范围最大、上缘最亮。
+            // 分两层投影（大环境影 + 近接触影）才有"悬在读卡上方"的分量。
+            .shadow(
+                elevation = 22.dp, shape = CircleShape, clip = false,
+                ambientColor = look.shadowTint, spotColor = look.shadowTint,
+            )
+            .shadow(
+                elevation = 4.dp, shape = CircleShape, clip = false,
+                ambientColor = look.shadowTint, spotColor = look.shadowTint,
+            )
+            .clip(CircleShape)
+            .background(
+                Brush.verticalGradient(
+                    if (look.dark) listOf(Color(0xFF3E3E45), Color(0xFF232327))
+                    else listOf(Color(0xFFFFFFFF), Color(0xFFF1ECE1))
+                )
+            )
+            .border(
+                1.dp,
+                if (look.dark) Color.White.copy(alpha = 0.24f) else Color.White,
+                CircleShape,
+            )
+            .iosTap(
+                enabled = enabled, pressScale = 0.94f, pressDim = 0.9f, haptic = true,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        // 顶部高光弧
+        Box(
+            Modifier.matchParentSize().drawWithContent {
+                drawContent()
+                drawArc(
+                    color = Color.White.copy(alpha = if (look.dark) 0.18f else 0.95f),
+                    startAngle = 200f, sweepAngle = 140f, useCenter = false,
+                    topLeft = Offset(1.5.dp.toPx(), 1.5.dp.toPx()),
+                    size = Size(this.size.width - 3.dp.toPx(), this.size.height - 3.dp.toPx()),
+                    style = Stroke(1.2.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        )
+        // 内沿一圈极淡的环：把"实心圆"和"一颗磨过的键"区分开
+        Box(
+            Modifier.fillMaxSize().padding(7.dp)
+                .border(
+                    1.dp,
+                    if (look.dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f),
+                    CircleShape,
+                )
+        )
+        Text(
+            "快门",
+            color = look.ink,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 1.sp,
+        )
+    }
+}
+
+/** 圆键下面那行小字。 */
+@Composable
+fun CamKeyCaption(text: String, look: CamLook, hot: Boolean = false) {
+    Text(
+        text,
+        color = if (hot) look.amber else look.ink3,
+        fontSize = 8.5.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+    )
+}
+
+/** 底部分段控件：一枚会滑的胶囊。 */
+@Composable
+fun CamSegment(
+    look: CamLook,
+    labels: List<String>,
+    index: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val n = labels.size.coerceAtLeast(1)
+    val shape = RoundedCornerShape(50)
+    BoxWithConstraintsCompat(
+        modifier
+            .height(44.dp)
+            .clip(shape)
+            .background(if (look.dark) Color(0xFF141416) else Color(0xFFE2DFD6))
+            .border(1.dp, if (look.dark) look.edge else Color(0x0A000000), shape)
+            .padding(3.dp)
+    ) { w ->
+        val segW = w / n
+        val pos by animateFloatAsState(index.toFloat(), label = "segPos")
+        // 滑块：白底 + 投影（浅色），浅白 12% + 描边（深色）
+        Box(
+            Modifier
+                .width(segW)
+                .fillMaxHeight()
+                .offset(x = segW * pos)
+                .shadow(
+                    elevation = if (look.dark) 0.dp else 2.dp, shape = shape, clip = false,
+                    ambientColor = look.shadowTint, spotColor = look.shadowTint,
+                )
+                .clip(shape)
+                .background(if (look.dark) Color(0xFF2B2B2E) else Color(0xFFFFFFFF))
+                .border(1.dp, if (look.dark) Color.White.copy(alpha = 0.10f) else Color.White, shape)
+        )
+        Row(Modifier.fillMaxSize()) {
+            labels.forEachIndexed { k, label ->
+                Box(
+                    Modifier
+                        .width(segW)
+                        .fillMaxHeight()
+                        .iosTap(pressDim = 0.5f, haptic = true) { onSelect(k) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        color = if (k == index) look.ink else look.ink3,
+                        fontSize = 11.sp,
+                        fontWeight = if (k == index) FontWeight.SemiBold else FontWeight.Normal,
+                        letterSpacing = 0.2.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** `BoxWithConstraints` 的一层薄封装：这里只要一个"宽度"，省掉外部再算一遍。 */
+@Composable
+private fun BoxWithConstraintsCompat(
+    modifier: Modifier,
+    content: @Composable (Dp) -> Unit,
+) {
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
+        content(maxWidth)
+    }
+}
+
+// ================================================================ 小图标
+
+/** 界面里自己画的小图标（不引图标库：一套 100KB 的字体只为几个形状）。 */
+enum class ProIcon { Camera, Grid, Film, Sun, Moon, More, Close, Chevron, Timer, Flash, FlashAuto, Reset, Meter }
+
+@Composable
+fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
+    Canvas(modifier) {
+        val b = size.minDimension
+        val w = (b * 0.075f).coerceAtLeast(1.05f)
+        when (kind) {
+            ProIcon.Camera -> {
+                val h = b * 0.62f
+                val r = h * 0.26f
+                val top = (b - h) / 2f
+                drawRoundRect(
+                    tint, Offset(b * 0.06f, top),
+                    Size(b * 0.88f, h), CornerRadius(r), style = Stroke(w),
+                )
+                // 取景凸起
+                drawLine(
+                    tint, Offset(b * 0.34f, top), Offset(b * 0.34f, top - h * 0.13f), w,
+                )
+                drawLine(
+                    tint, Offset(b * 0.34f, top - h * 0.13f), Offset(b * 0.60f, top - h * 0.13f), w,
+                )
+                drawLine(tint, Offset(b * 0.60f, top - h * 0.13f), Offset(b * 0.60f, top), w)
+                drawCircle(tint, b * 0.155f, Offset(b * 0.5f, b * 0.52f), style = Stroke(w))
+            }
+            ProIcon.Grid -> {
+                val p = b * 0.10f
+                drawRoundRect(
+                    tint, Offset(p, p), Size(b - p * 2, b - p * 2),
+                    CornerRadius(b * 0.12f), style = Stroke(w),
+                )
+                drawLine(tint, Offset(b * 0.5f, p), Offset(b * 0.5f, b - p), w * 0.8f)
+                drawLine(tint, Offset(p, b * 0.5f), Offset(b - p, b * 0.5f), w * 0.8f)
+            }
+            ProIcon.Film -> {
+                // 卷筒：一个矩形，两侧打孔
+                val p = b * 0.14f
+                drawRoundRect(
+                    tint, Offset(p, p * 0.6f), Size(b - p * 2, b - p * 1.2f),
+                    CornerRadius(b * 0.10f), style = Stroke(w),
+                )
+                for (k in 0..2) {
+                    val y = b * 0.26f + k * b * 0.20f
+                    drawRect(tint, Offset(p * 1.5f, y), Size(b * 0.09f, b * 0.07f))
+                    drawRect(tint, Offset(b - p * 1.5f - b * 0.09f, y), Size(b * 0.09f, b * 0.07f))
+                }
+            }
+            ProIcon.Sun -> {
+                drawCircle(tint, b * 0.16f, Offset(b * 0.5f, b * 0.5f), style = Stroke(w))
+                for (k in 0 until 8) {
+                    val a = Math.toRadians(k * 45.0)
+                    val cx = kotlin.math.cos(a).toFloat()
+                    val cy = kotlin.math.sin(a).toFloat()
+                    drawLine(
+                        tint,
+                        Offset(b * 0.5f + cx * b * 0.28f, b * 0.5f + cy * b * 0.28f),
+                        Offset(b * 0.5f + cx * b * 0.40f, b * 0.5f + cy * b * 0.40f),
+                        w,
+                    )
+                }
+            }
+            ProIcon.Moon -> {
+                val p = Path().apply {
+                    addOval(androidx.compose.ui.geometry.Rect(b * 0.16f, b * 0.12f, b * 0.84f, b * 0.88f))
+                }
+                val cut = Path().apply {
+                    addOval(androidx.compose.ui.geometry.Rect(b * 0.34f, b * 0.04f, b * 1.02f, b * 0.80f))
+                }
+                val out = Path().apply {
+                    op(p, cut, androidx.compose.ui.graphics.PathOperation.Difference)
+                }
+                drawPath(out, tint)
+            }
+            ProIcon.More -> {
+                for (k in -1..1) {
+                    drawCircle(tint, w * 0.85f, Offset(b * 0.5f + k * b * 0.26f, b * 0.5f))
+                }
+            }
+            ProIcon.Close -> {
+                drawLine(tint, Offset(b * 0.24f, b * 0.24f), Offset(b * 0.76f, b * 0.76f), w)
+                drawLine(tint, Offset(b * 0.76f, b * 0.24f), Offset(b * 0.24f, b * 0.76f), w)
+            }
+            ProIcon.Chevron -> {
+                drawLine(tint, Offset(b * 0.60f, b * 0.24f), Offset(b * 0.36f, b * 0.5f), w)
+                drawLine(tint, Offset(b * 0.36f, b * 0.5f), Offset(b * 0.60f, b * 0.76f), w)
+            }
+            ProIcon.Timer -> {
+                drawCircle(tint, b * 0.30f, Offset(b * 0.5f, b * 0.56f), style = Stroke(w))
+                drawLine(tint, Offset(b * 0.5f, b * 0.56f), Offset(b * 0.5f, b * 0.38f), w)
+                drawLine(tint, Offset(b * 0.5f, b * 0.56f), Offset(b * 0.62f, b * 0.62f), w)
+                drawLine(tint, Offset(b * 0.38f, b * 0.16f), Offset(b * 0.62f, b * 0.16f), w)
+            }
+            ProIcon.Flash -> {
+                // 闪电：两段折线。上面宽、下面收尖，读起来是"电"不是"三角形"。
+                val p = Path().apply {
+                    moveTo(b * 0.58f, b * 0.06f)
+                    lineTo(b * 0.24f, b * 0.54f)
+                    lineTo(b * 0.47f, b * 0.54f)
+                    lineTo(b * 0.40f, b * 0.94f)
+                    lineTo(b * 0.76f, b * 0.44f)
+                    lineTo(b * 0.53f, b * 0.44f)
+                    close()
+                }
+                drawPath(p, tint)
+            }
+            ProIcon.FlashAuto -> {
+                val p = Path().apply {
+                    moveTo(b * 0.54f, b * 0.04f)
+                    lineTo(b * 0.16f, b * 0.58f)
+                    lineTo(b * 0.42f, b * 0.58f)
+                    lineTo(b * 0.34f, b * 0.96f)
+                    lineTo(b * 0.74f, b * 0.40f)
+                    lineTo(b * 0.48f, b * 0.40f)
+                    close()
+                }
+                drawPath(p, tint)
+                // 右下角一个 A：AUTO 是"会自己决定"，不能只靠颜色区分
+                drawLine(tint, Offset(b * 0.72f, b * 0.94f), Offset(b * 0.82f, b * 0.70f), w * 0.85f)
+                drawLine(tint, Offset(b * 0.82f, b * 0.70f), Offset(b * 0.92f, b * 0.94f), w * 0.85f)
+                drawLine(tint, Offset(b * 0.755f, b * 0.86f), Offset(b * 0.885f, b * 0.86f), w * 0.7f)
+            }
+            ProIcon.Reset -> {
+                // 一圈开口 90° 的弧 + 箭头：逆时针回位的通用写法
+                drawArc(
+                    color = tint,
+                    startAngle = -60f, sweepAngle = 265f, useCenter = false,
+                    topLeft = Offset(b * 0.16f, b * 0.16f),
+                    size = Size(b * 0.68f, b * 0.68f),
+                    style = Stroke(w, cap = StrokeCap.Round),
+                )
+                val ax = b * 0.72f
+                val ay = b * 0.14f
+                drawLine(tint, Offset(ax, ay), Offset(ax - b * 0.16f, ay), w)
+                drawLine(tint, Offset(ax, ay), Offset(ax, ay + b * 0.16f), w)
+            }
+            ProIcon.Meter -> {
+                // 测光：一个取景框 + 框里三个大小不同的点（矩阵/中央/点）
+                val p = b * 0.10f
+                drawRoundRect(
+                    tint, Offset(p, p), Size(b - p * 2, b - p * 2),
+                    CornerRadius(b * 0.14f), style = Stroke(w * 0.9f),
+                )
+                drawCircle(tint, b * 0.30f, Offset(b * 0.5f, b * 0.5f), style = Stroke(w * 0.6f))
+                drawCircle(tint, b * 0.12f, Offset(b * 0.5f, b * 0.5f))
+            }
+        }
+    }
+}

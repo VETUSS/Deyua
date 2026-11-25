@@ -1,4 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <!-- 导出后的临时文件，供"导出并共享"使用 -->
     <cache-path name="spektra_cache" path="." />
+    <!-- [r101] 「已导出胶片」里那条记录的查看副本（files/exports/*_view.jpg）。
+         r50 起列表里的「分享成片 / 打开原图」走的就是这条路径，可 FileProvider 只
+         登记了 cache/ 和 updates/ —— 于是每一次都抛
+             IllegalArgumentException: Failed to find configured root that contains
+             /data/data/<pkg>/files/exports/xxx_view.jpg
+         而调用点只把异常写进诊断日志，屏幕上什么也不发生。用户看到的就是
+         「两个按钮做了个样子，点了没反应」。这一行就是那个缺的根。 -->
+    <files-path name="exports" path="exports/" />
+    <!-- [r62] 应用内下载的更新包。装完即失效，卸载随应用一并清除。
+         path 必须与 UpdateDownload.DIR 一致，否则 FileProvider 会拒绝生成 uri。 -->
+    <external-files-path name="updates" path="updates/" />
 </paths>
