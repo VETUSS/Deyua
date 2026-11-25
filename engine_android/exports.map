@@ -1,0 +1,6 @@
+SPK_1 {
+  global:
+    spk_*;
+  local:
+    *;
+};

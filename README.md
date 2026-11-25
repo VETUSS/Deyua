@@ -1,5 +1,8 @@
 # Deyva / Spektra Android 本地构建根目录
 
+> `test/r148` 分支另附测试版完整源码与安装包，见 `test-builds/README.md`。
+> 该分支不是 Release，`origin/main` 不受影响。
+
 从 `C:/Users/Administrator/WorkBuddy/2026-11-03-00-39-14/deyva_src` + `C:/Android` 整体迁移而来。
 所有源码、工具链、产物都在 D 盘，不再依赖 C 盘。
 
