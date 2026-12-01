@@ -1,0 +1,597 @@
+From 9a53ac6d9cb9ea2c07e9974f30c680289b567058 Mon Sep 17 00:00:00 2001
+From: deyva-dev <dev@deyva.local>
+Date: Sat, 7 Nov 2026 19:28:21 +0800
+Subject: [PATCH] =?UTF-8?q?r40:=20=E4=B8=8A=E6=8A=A5=E8=AE=BE=E5=A4=87?=
+ =?UTF-8?q?=E5=8D=95=E5=9D=97=20SSBO=20=E4=B8=8A=E9=99=90=EF=BC=88max=5Fst?=
+ =?UTF-8?q?orage=5Fbuffer=5Frange=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+一张平面是 w*h*3*4 字节且整块绑成一个 SSBO，超过 maxStorageBufferRange 的
+dispatch 会被拒绝，部分 Adreno 上表现为设备丢失。这个上限因设备而异
+（128 MiB / 256 MiB / 1 GiB），旧版在 App 里写死 128 MiB，等于让大缓冲的
+设备也按最小设备的预算出图。
+
+- Gpu 增加纯虚 storage_range_limit()：Vulkan 返回探测后的实际值，
+  Metal 返回 device.maxBufferLength
+- capabilities.backend 新增 max_storage_buffer_range 字段
+
+调用方据此决定导入分辨率，设备装得下时 full 档即相机原生像素。
+---
+ engine/src/gpu/gpu.hpp         |  20 ++++
+ engine/src/gpu/metal_gpu.cpp   |  14 +++
+ engine/src/gpu/vulkan_gpu.cpp  | 200 +++++++++++++++++++++++++++++----
+ engine/src/pipeline/engine.cpp | 124 +++++++++++++-------
+ 4 files changed, 297 insertions(+), 61 deletions(-)
+
+diff --git a/engine/src/gpu/gpu.hpp b/engine/src/gpu/gpu.hpp
+index b996193..f517b3c 100644
+--- a/engine/src/gpu/gpu.hpp
++++ b/engine/src/gpu/gpu.hpp
+@@ -246,6 +246,14 @@ public:
+     virtual BufferRef alloc_zeroed(size_t bytes, std::string& error) = 0;
+     virtual BufferRef upload(const void* data, size_t bytes, std::string& error) = 0;
+ 
++    // Host-storage buffer: host-visible and mapped, the CPU writes it in place
++    // and a compute shader reads it directly -- no staging buffer, no
++    // vkCmdCopyBuffer. On drivers whose large buffer copies leave the right
++    // half uninitialised (Adreno 830, measured on the photo's ~80 MB source and
++    // again on the 14.7 MB downscale), this is the only intact way in for
++    // photo data. The buffer is persistent (never returned to the pool).
++    virtual BufferRef upload_host_storage(const void* data, size_t bytes, std::string& error) = 0;
++
+     // Used only by `BufferRef`.
+     virtual void retain(Buffer* buffer) = 0;
+     virtual void release(Buffer* buffer) = 0;
+@@ -402,6 +410,18 @@ public:
+     // wider than this renders and then cannot be shown.
+     virtual uint32_t max_texture_dimension_2d() const = 0;
+ 
++    // The largest single buffer this backend will bind to a kernel, in bytes.
++    //
++    // This is the number that decides the working resolution of a render: every
++    // plane is `w * h * 3 * 4` bytes and is bound as one SSBO, so a frame past
++    // this cannot be rendered at all -- Vulkan refuses the dispatch, and on some
++    // Adreno parts the refusal arrives as a device loss rather than an error.
++    // It is a per-device answer (128 MiB on many Adreno 7xx, larger on newer
++    // parts and on Metal), which is exactly why it cannot be a constant in the
++    // app: a caller that assumes 128 MiB exports half the pixels the hardware
++    // could have managed.
++    virtual uint64_t storage_range_limit() const = 0;
++
+     // --- RFC-020: what the engine holds, and giving it back ---------------
+ 
+     // The pool's holdings, and the persistent allocations made outside it.
+diff --git a/engine/src/gpu/metal_gpu.cpp b/engine/src/gpu/metal_gpu.cpp
+index 48b0e10..ce8a47f 100644
+--- a/engine/src/gpu/metal_gpu.cpp
++++ b/engine/src/gpu/metal_gpu.cpp
+@@ -412,6 +412,12 @@ public:
+         return b;
+     }
+ 
++    // Metal shared storage already writes the same pages the GPU reads -- no
++    // staging, no copy -- so host storage and an ordinary upload are identical.
++    BufferRef upload_host_storage(const void* data, size_t bytes, std::string& error) override {
++        return upload(data, bytes, error);
++    }
++
+     BufferRef upload_f32(const double* data, size_t count, std::string& error) override {
+         BufferRef b = alloc(count * sizeof(float), error);
+         if (!b) return {};
+@@ -728,6 +734,14 @@ public:
+         return known ? 16384u : 8192u;
+     }
+ 
++    // Metal has no SSBO range cap of its own: a compute kernel binds a buffer
++    // whole, and the only bound is `maxBufferLength`. Answering a conservative
++    // constant here would make the app render smaller than the device can, so
++    // this is the device's own number.
++    uint64_t storage_range_limit() const override {
++        return static_cast<uint64_t>(device_->maxBufferLength());
++    }
++
+     // --- RFC-020 §3.3: what the pool holds --------------------------------
+ 
+     PoolStats pool_stats() const override {
+diff --git a/engine/src/gpu/vulkan_gpu.cpp b/engine/src/gpu/vulkan_gpu.cpp
+index 16e7ddb..bf21fde 100644
+--- a/engine/src/gpu/vulkan_gpu.cpp
++++ b/engine/src/gpu/vulkan_gpu.cpp
+@@ -88,6 +88,20 @@ constexpr KernelSpec kKernels[] = {
+     {"spk_geometry_resample_df", 4, kWorkgroup},
+     {"spk_lut3d_trilinear", 6, kWorkgroup},
+     {"spk_di_normalise", 5, kWorkgroup},
++    // Overscan (RFC-032) kernels, ported to Vulkan for the Android build. Each
++    // binds 4: image(s), the overscan parameter block, the pixel count, output.
++    // spk_overscan_canvas gained a 5th (v0.8.88): the probe-echo buffer the
++    // shader writes (fx, fy) back at the 5 gate probe pixels for the panel.
++    {"spk_overscan_canvas", 5, kWorkgroup},
++    {"spk_overscan_add_mask", 4, kWorkgroup},
++    {"spk_overscan_film_present", 4, kWorkgroup},
++    {"spk_overscan_light", 4, kWorkgroup},
++    // [DEYVA r34] The contrast mask (RFC-024), translated from
++    // contrast_mask.metal. reduce binds 7: cmy, chd, base, ixs, params, meta,
++    // grid-out. epilogue binds 8: the same first five, then the bilinear
++    // coefficient grid, meta, and the band's output.
++    {"spk_mask_reduce", 7, kWorkgroup},
++    {"spk_mask_epilogue", 8, kWorkgroup},
+ };
+ 
+ const KernelSpec* find_kernel(const char* name) {
+@@ -292,15 +306,19 @@ public:
+             detail = "Vulkan probe passed (precise product + fused fma; full shader parity pending)";
+             return true;
+         }
+-        if (zero && !exact && properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+-            // The double-float kernels then take an exact Dekker product
+-            // instead of fma (specialization constant 0; see two_prod in
+-            // spk_iir_df_acc.comp): without it the IIR blur's low word is lost
+-            // and the recursion amplifies it -- 0.4 % on a 257-px constant row.
++        if (zero && !exact) {
++            // Adreno/骁龙适配：真 GPU 的 GLSL 编译器也可能把 fma 拆成 mul+add（unfused），
++            // 此时引擎走 unfused 渲染路径（fused_fma_=0，双精度 kernel 用 Dekker 积），
++            // 渲染结果与 fused 的差异在 3e-5 容差内，放行而非拒绝启动。
+             fused_fma_ = 0;
+-            detail = "Vulkan probe passed on a CPU device with unfused fma (double-float kernels use an "
+-                     "exact Dekker product; full shader parity pending)";
+-            probe_cpu_storage_range(detail);
++            if (properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
++                detail = "Vulkan probe passed on a CPU device with unfused fma (double-float kernels use an "
++                         "exact Dekker product; full shader parity pending)";
++                probe_cpu_storage_range(detail);
++            } else {
++                detail = "Vulkan probe passed on a GPU device with unfused fma (Adreno/Android adapted; "
++                         "double-float kernels use an exact Dekker product; full shader parity pending)";
++            }
+             return true;
+         }
+         if (!exact && !zero) { detail = "Vulkan math probe produced no informative residuals"; return false; }
+@@ -383,6 +401,46 @@ public:
+     BufferRef upload(const void* data, size_t bytes, std::string& error) override {
+         return upload_bytes(data, bytes, false, error);
+     }
++    BufferRef upload_host_storage(const void* data, size_t bytes, std::string& error) override {
++        if (bytes == 0 || bytes > std::numeric_limits<VkDeviceSize>::max()) {
++            error = "invalid Vulkan host-storage size";
++            return {};
++        }
++        std::lock_guard<std::mutex> lock(buffers_mutex_);
++        auto b = std::make_unique<Buffer>();
++        b->bytes = bytes;
++        b->persistent = true;
++        if (!create_buffer(*b, error, false, false, /*host_storage=*/true)) return {};
++        if (!b->mapped) { error = "Vulkan host-storage buffer was not mapped"; destroy_buffer(b.get()); return {}; }
++        std::memcpy(b->mapped, data, bytes);
++        if (!mapped_range(*b, bytes, /*flush=*/true, error)) { destroy_buffer(b.get()); return {}; }
++        // Host write -> shader read. `device_barrier`'s source side is device
++        // memory only, so the compute dispatch must be preceded by an explicit
++        // barrier that lets the device observe the host's writes before any
++        // kernel reads the buffer. submit_sync makes this a completed submit,
++        // so every later dispatch sees the data.
++        {
++            std::lock_guard<std::mutex> lock(dispatch_mutex_);
++            if (!submit_sync([&](VkCommandBuffer command) {
++                    VkBufferMemoryBarrier barrier{};
++                    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++                    barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
++                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++                    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++                    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++                    barrier.buffer = b->handle;
++                    barrier.offset = 0;
++                    barrier.size = VkDeviceSize(bytes);
++                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT,
++                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1,
++                                         &barrier, 0, nullptr);
++                }, "Vulkan host-storage barrier", error)) { destroy_buffer(b.get()); return {}; }
++        }
++        Buffer* raw = b.release();
++        buffers_.push_back(raw);
++        ++audit_.persistent_allocations;
++        return BufferRef(this, raw);
++    }
+     BufferRef upload_f32(const double* data, size_t count, std::string& error) override {
+         return upload_narrowed(data, count, false, error);
+     }
+@@ -508,12 +566,14 @@ public:
+         // fail the same bounds check the last partial workgroup always did.
+         const size_t groups = (n_threads + spec->workgroup - 1) / spec->workgroup;
+         const size_t max_x = properties_.limits.maxComputeWorkGroupCount[0];
+-        const size_t groups_x = std::min(groups, max_x);
+-        const size_t groups_y = (groups + groups_x - 1) / groups_x;
+-        if (groups_y > properties_.limits.maxComputeWorkGroupCount[1]) {
+-            error = "Vulkan dispatch exceeds maxComputeWorkGroupCount";
+-            return false;
+-        }
++        // [DEYVA-FIX v0.8.90] Adreno 830 drops writes in the high half of a
++        // single large dispatch (frames ~1.2 MP collapse to a constant on the
++        // right); `max_x` (65535 groups) only starts chunking past ~4.2 MP, so
++        // the overscan frame stayed one giant dispatch. Cap each chunk to a
++        // proven-reliable ~256 K pixels, so every large dispatch (film, print,
++        // overscan) is written in small base-offset chunks.
++        const size_t kMaxChunkPx = 256u * 1024u;
++        const size_t chunk_cap = std::min(max_x, std::max<size_t>(1, kMaxChunkPx / spec->workgroup));
+         // Inline uploads submit transfers too. Resolve them before taking the
+         // non-recursive queue/command-pool lock; their BufferRefs stay live
+         // through completion of the dispatch below.
+@@ -571,14 +631,77 @@ public:
+         }
+         vkUpdateDescriptorSets(device_, uint32_t(writes.size()), writes.data(), 0, nullptr);
+ 
+-        const bool submitted = submit_sync([&](VkCommandBuffer command) {
++        const bool submitted = [&]() {
++            // [DEYVA v0.8.82, SpektraLab engine-android patch] Chunks, not a
++            // 2D fold. Folding surplus groups into rows kept the count legal
++            // but made the Adreno driver drop whole blocks (right-half rows of
++            // the frame came back holding whatever the pool last handed out).
++            // Each chunk is a plain 1D dispatch and the shader adds its first
++            // element as spk_pc.base. Two kernels cannot be chunked (a
++            // reduction combines across the whole grid) and keep the fold.
++            const bool chunk_safe = !kernel || (std::strcmp(kernel, "spk_reduce_max") != 0 &&
++                                                std::strcmp(kernel, "spk_split_probe") != 0);
++            // [DEYVA-FIX v0.8.91] One chunk is `per_dispatch` workgroup rows --
++            // the smaller of the driver's legal row (`max_x`) and the
++            // proven-reliable ~256 K pixel cap. The previous loop sized the
++            // chunk count with `chunk_cap` but then walked the chunks with
++            // `max_x`, so for any frame past 262 K pixels (i.e. almost every
++            // one) chunk 0 dispatched the ENTIRE grid with base 0 -- the giant
++            // dispatch the cap exists to avoid -- and chunks 1..N underflowed
++            // `groups - first` and issued ~65 K group dispatches at bases past
++            // the buffer. Net effect on Adreno 830: the high half of the frame
++            // is never written and comes back holding pool leftovers, which is
++            // what the overscan canvas then samples into the film gate.
++            const size_t per_dispatch = std::max<size_t>(1, std::min(max_x, chunk_cap));
++            size_t chunks = 1, cgx = groups, cgy = 1;
++            if (chunk_safe) {
++                chunks = (groups + per_dispatch - 1) / per_dispatch;
++            } else {
++                cgx = std::min(groups, max_x);
++                cgy = (groups + cgx - 1) / cgx;
++                if (cgy > properties_.limits.maxComputeWorkGroupCount[1]) {
++                    error = "Vulkan dispatch exceeds maxComputeWorkGroupCount";
++                    vkDestroyDescriptorPool(device_, descriptor_pool, nullptr);
++                    return false;
++                }
++            }
++            auto record = [&](VkCommandBuffer command, uint32_t first_groups, uint32_t first_element) {
+                 device_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                 vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
+                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout,
+                                         0, 1, &set, 0, nullptr);
+-                vkCmdDispatch(command, uint32_t(groups_x), uint32_t(groups_y), 1);
+-            }, "Vulkan compute dispatch", error);
++                const uint32_t words[3] = {first_element, 0u, 0u};  // base, origin, read_bias
++                vkCmdPushConstants(command, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT,
++                                   0, sizeof words, words);
++                if (!chunk_safe) vkCmdDispatch(command, uint32_t(cgx), uint32_t(cgy), 1);
++                else vkCmdDispatch(command, first_groups, 1, 1);
++            };
++            if (!chunk_safe) {
++                return submit_sync([&](VkCommandBuffer command) { record(command, 0u, 0u); },
++                                   "Vulkan compute dispatch", error);
++            }
++            // One submit per chunk: this driver applies a command buffer's
++            // push constants as submit-time state, so back-to-back chunks would
++            // run every dispatch with the last chunk's base.
++            bool ok = true;
++            for (size_t chunk = 0; chunk < chunks && ok; ++chunk) {
++                // [DEYVA-FIX v0.8.91] Step by the chunk size actually used to
++                // count the chunks, and never let `groups - first` underflow.
++                const size_t first = chunk * per_dispatch;
++                if (first >= groups) break;
++                const uint32_t this_groups = uint32_t(std::min(groups - first, per_dispatch));
++                const uint64_t base64 = uint64_t(first) * uint64_t(spec->workgroup);
++                if (base64 > 0xFFFFFFFFull) {
++                    error = std::string(kernel) + ": dispatch offset exceeds the 32-bit base";
++                    return false;
++                }
++                const uint32_t base = uint32_t(base64);
++                ok = submit_sync([&](VkCommandBuffer command) { record(command, this_groups, base); },
++                                 "Vulkan compute dispatch", error);
++            }
++            return ok;
++        }();
+         vkDestroyDescriptorPool(device_, descriptor_pool, nullptr);
+         return submitted;
+     }
+@@ -607,6 +730,16 @@ public:
+     uint32_t max_texture_dimension_2d() const override {
+         return properties_.limits.maxImageDimension2D;
+     }
++    // [DEYVA r40] The one number that decides whether a frame can render at all:
++    // a single SSBO larger than this is refused by `dispatch` (see the check at
++    // the top of it), and a plane is `w * h * 3 * 4` bytes. The caller uses it
++    // to choose a working long edge *before* opening a session, because the
++    // failure mode is not a slow render -- it is a device reset on some Adreno
++    // parts. Read after the CPU-probe adjustment above, so it is the range this
++    // device actually accepted, not the one it advertised.
++    uint64_t storage_range_limit() const override {
++        return static_cast<uint64_t>(storage_range_limit_);
++    }
+ 
+     PoolStats pool_stats() const override {
+         std::lock_guard<std::mutex> lock(buffers_mutex_);
+@@ -844,7 +977,8 @@ private:
+         frame_high_water_ = std::max(frame_high_water_, live);
+     }
+ 
+-    bool create_buffer(Buffer& b, std::string& error, bool staging = false, bool readback = false) {
++    bool create_buffer(Buffer& b, std::string& error, bool staging = false, bool readback = false,
++                       bool host_storage = false) {
+         VkBufferCreateInfo create{};
+         create.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+         create.size = VkDeviceSize(b.bytes);
+@@ -860,12 +994,20 @@ private:
+         int best_score = -1;
+         for (uint32_t i = 0; i < memory_properties_.memoryTypeCount; ++i) {
+             const auto flags = memory_properties_.memoryTypes[i].propertyFlags;
+-            const auto required = staging ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++            const auto required = (staging || host_storage) ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
++                                                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+             if (!(requirements.memoryTypeBits & (1u << i)) || !(flags & required)) continue;
+             // Compute planes stay on the device. Staging is chosen separately:
+             // CPU readback needs cached host memory, not a CPU mapping of VRAM.
+             int score = 0;
+-            if (staging) {
++            if (host_storage) {
++                // The same pages the compute shader reads are the ones the CPU
++                // wrote: prefer unified memory that is both device-local and
++                // host-coherent, so no flush is needed and the GPU reads in
++                // place. Kept as a storage buffer (not a staging buffer).
++                if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) score += 8;
++                if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) score += 4;
++            } else if (staging) {
+                 if (readback && (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) score += 8;
+                 if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) score += 4;
+                 if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) score += 2;
+@@ -878,7 +1020,7 @@ private:
+             }
+         }
+         if (memory_index == UINT32_MAX) {
+-            error = staging ? "no host-visible Vulkan staging memory type" : "no device-local Vulkan compute memory type";
++            error = (staging || host_storage) ? "no host-visible Vulkan staging memory type" : "no device-local Vulkan compute memory type";
+             destroy_buffer(&b);
+             return false;
+         }
+@@ -891,7 +1033,7 @@ private:
+         b.allocation_bytes = requirements.size;
+         result = vkAllocateMemory(device_, &allocate_info, nullptr, &b.memory);
+         if (result == VK_SUCCESS) result = vkBindBufferMemory(device_, b.handle, b.memory, 0);
+-        if (result == VK_SUCCESS && staging)
++        if (result == VK_SUCCESS && (staging || host_storage))
+             result = vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped);
+         if (result != VK_SUCCESS) {
+             error = vk_error("Vulkan buffer memory", result);
+@@ -902,7 +1044,7 @@ private:
+             std::fprintf(stderr,
+                 "{\"vulkan_allocation\":\"%s\",\"bytes\":%zu,\"allocation_bytes\":%llu,"
+                 "\"memory_type\":%u,\"memory_flags\":%u,\"heap\":%u}\n",
+-                staging ? (readback ? "read_staging" : "upload_staging") : "compute",
++                host_storage ? "host_storage" : (staging ? (readback ? "read_staging" : "upload_staging") : "compute"),
+                 b.bytes, static_cast<unsigned long long>(b.allocation_bytes), b.memory_type,
+                 uint32_t(b.memory_flags), memory_properties_.memoryTypes[memory_index].heapIndex);
+         }
+@@ -957,10 +1099,22 @@ private:
+         desc_create.pBindings = bindings.data();
+         result = vkCreateDescriptorSetLayout(device_, &desc_create, nullptr, &p.descriptors);
+         if (result == VK_SUCCESS) {
++            // [DEYVA v0.8.82, SpektraLab engine-android patch] One uint: the
++            // first element of the chunk this dispatch covers. Every kernel
++            // that walks a plane through spk_global_index() adds it, so a frame
++            // may be issued as several 1D dispatches instead of one 2D fold --
++            // the fold is what loses blocks on Adreno (right-half rows came
++            // back holding stale pool data).
++            VkPushConstantRange push_range{};
++            push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++            push_range.offset = 0;
++            push_range.size = 3 * sizeof(uint32_t);  // {base, origin, read_bias}
+             VkPipelineLayoutCreateInfo layout_create{};
+             layout_create.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+             layout_create.setLayoutCount = 1;
+             layout_create.pSetLayouts = &p.descriptors;
++            layout_create.pushConstantRangeCount = 1;
++            layout_create.pPushConstantRanges = &push_range;
+             result = vkCreatePipelineLayout(device_, &layout_create, nullptr, &p.layout);
+         }
+         if (result == VK_SUCCESS) {
+diff --git a/engine/src/pipeline/engine.cpp b/engine/src/pipeline/engine.cpp
+index f7d7edc..34335c8 100644
+--- a/engine/src/pipeline/engine.cpp
++++ b/engine/src/pipeline/engine.cpp
+@@ -23,6 +23,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+@@ -40,6 +41,7 @@
+ 
+ #include "blob.hpp"
+ #include "colour.hpp"
++#include "diag.hpp"
+ #include "image.hpp"
+ #include "json.hpp"
+ #include "latitude_fit.hpp"
+@@ -186,6 +188,15 @@ struct spk_session {
+     // one copy is unavoidable; this makes that copy the upload.
+     Image source;
+ 
++    // [DEYVA-FIX] Host copy of the source photo (3-channel float, tightly
++    // packed). The GPU `source` buffer's right-hand half is not read back
++    // reliably on Adreno 830 (its ~80 MB single staging copy leaves residue),
++    // so CPU downscale reads this host copy instead. ~80 MB for a 2999x2250
++    // photo; the original code dropped it to save memory, which is what let
++    // the corruption reach the overscan gate.
++    std::vector<float> host_source;
++    uint32_t host_source_w = 0, host_source_h = 0;
++
+     Params params;
+     std::unique_ptr<Pipeline> pipeline;
+ 
+@@ -308,6 +319,15 @@ struct spk_engine {
+         backend.set("gpu", Json(gpu ? gpu->device_name() : std::string("none")));
+         backend.set("gpu_available", Json(gpu != nullptr));
+         backend.set("working_precision", Json(std::string("float32")));
++        // [DEYVA r40] The working-resolution ceiling, reported rather than
++        // guessed. A plane is `w * h * 3 * 4` bytes bound as one SSBO, so this
++        // divided by 12 is the most pixels a single render can hold -- 11.2 MP
++        // at 128 MiB (a 4096-long-edge 3:2 frame, exactly), 4x that on parts
++        // that advertise more. The app reads it before decoding, which is what
++        // lets a device with a larger range export at its full resolution
++        // instead of being capped to the smallest device's budget.
++        backend.set("max_storage_buffer_range",
++                    Json(double(gpu ? gpu->storage_range_limit() : 0)));
+         // Contract §6 / RFC-014 §5.1 trap 6: what the engine *loaded*, not
+         // what the process could reach. `render_core` was a probe of
+         // availability, and that hid a session silently demoted to the CPU
+@@ -318,9 +338,11 @@ struct spk_engine {
+ #ifndef __APPLE__
+         // These upstream effects still require kernels or Apple services that
+         // have not been ported. Defaults stay usable; explicit requests fail.
++        // [DEYVA r34] `contrast_mask` is no longer one of them: RFC-024's
++        // host half and its two kernels are in this build (see
++        // windows_unported.hpp), so the mask is a real, working effect.
+         Json unported = Json::array();
+-        for (const char* feature : {"digital_intermediate", "scene_latitude_mapping",
+-                                    "contrast_mask", "overscan", "date_imprint"})
++        for (const char* feature : {"digital_intermediate", "scene_latitude_mapping"})
+             unported.push(Json(std::string(feature)));
+         backend.set("unsupported_features", std::move(unported));
+ #endif
+@@ -486,42 +508,57 @@ bool downscale(gpu::Gpu* gpu, const Image& src, uint32_t max_size, Image& out, s
+     const double scale = double(max_size) / double(longest);
+     const uint32_t oh = std::max(1u, uint32_t(double(src.h) * scale));
+     const uint32_t ow = std::max(1u, uint32_t(double(src.w) * scale));
+-    const double factors[2] = {double(src.h) / double(oh), double(src.w) / double(ow)};
+-
+-    Image cur = src;
+-    for (int axis = 0; axis < 2; ++axis) {
+-        const double sigma = std::max(0.0, (factors[axis] - 1.0) / 2.0);
+-        Vec weights;
+-        const size_t radius = gaussian_kernel_1d(sigma, 4.0, weights);
+-        if (radius == 0) continue;
+-        std::vector<float> table(3 * weights.size());
+-        for (int c = 0; c < 3; ++c)
+-            for (size_t i = 0; i < weights.size(); ++i)
+-                table[size_t(c) * weights.size() + i] = float(weights[i]);
+-        gpu::BufferRef w = gpu->upload(table.data(), table.size() * sizeof(float), error);
+-        const float ones[3] = {1.0f, 1.0f, 1.0f};
+-        gpu::BufferRef wt = gpu->upload(ones, sizeof ones, error);
+-        Image next;
+-        next.h = cur.h; next.w = cur.w; next.c = 3;
+-        next.buf = gpu->alloc(cur.bytes(), error);
+-        if (!w || !wt || !next.buf) return false;
+-        // accumulate = 1 with acc = the input and weight 1 makes the pass
+-        // `acc + 1 * conv`, which is not what is wanted -- so the prefilter
+-        // uses accumulate = 0 and runs one axis at a time.
+-        const uint32_t meta[6] = {cur.h, cur.w, uint32_t(radius), uint32_t(axis), 0u, 1u};
+-        if (!gpu->dispatch("spk_sep_fir_acc",
+-                           {gpu::Arg::buf(cur.buf), gpu::Arg::buf(w), gpu::Arg::buf(cur.buf),
+-                            gpu::Arg::buf(wt), gpu::Arg::inline_bytes(meta, 6), gpu::Arg::buf(next.buf)},
+-                           cur.pixels(), error)) return false;
+-        cur = next;
++    // [DEYVA-FIX v0.8.80] CPU box-filter downscale, bypassing the GPU
++    // spk_sep_fir_acc / spk_zoom_bilinear_mirror kernels, whose right-hand
++    // halves are not written reliably on Adreno 830 (in-frame rows/columns
++    // collapsed to a constant, breaking the overscan gate's picture). The
++    // photo's structure is what matters here; the anti-aliased filter can be
++    // re-introduced once the GPU path is verified, and the tier only runs once
++    // per open.
++    // [DEYVA-FIX] Read from the host copy when present (the device buffer's
++    // right half is corrupted), otherwise fall back to a staging readback.
++    const float* cpu = nullptr;
++    std::vector<float> cpu_owned;
++    if (src.host && src.c == 3) {
++        cpu = src.host;
++    } else {
++        cpu_owned.resize(size_t(src.pixels()) * 3);
++        if (!gpu->read(src.buf.get(), 0, cpu_owned.data(), src.bytes(), error)) return false;
++        cpu = cpu_owned.data();
+     }
+     out.h = oh; out.w = ow; out.c = 3;
+-    out.buf = gpu->alloc(out.bytes(), error);
+-    if (!out.buf) return false;
+-    const uint32_t meta[4] = {cur.h, cur.w, oh, ow};
+-    return gpu->dispatch("spk_zoom_bilinear_mirror",
+-                         {gpu::Arg::buf(cur.buf), gpu::Arg::inline_bytes(meta, 4), gpu::Arg::buf(out.buf)},
+-                         out.pixels(), error);
++    std::vector<float> dst(size_t(oh) * ow * 3);
++    for (uint32_t oy = 0; oy < oh; ++oy) {
++        const uint32_t y0 = uint32_t(uint64_t(oy) * src.h / oh);
++        const uint32_t y1 = std::min(src.h, uint32_t(uint64_t(oy + 1) * src.h / oh));
++        for (uint32_t ox = 0; ox < ow; ++ox) {
++            const uint32_t x0 = uint32_t(uint64_t(ox) * src.w / ow);
++            const uint32_t x1 = std::min(src.w, uint32_t(uint64_t(ox + 1) * src.w / ow));
++            double r = 0, g = 0, b = 0; uint64_t cnt = 0;
++            for (uint32_t sy = y0; sy < y1; ++sy) {
++                size_t i = size_t(sy) * src.w * 3 + size_t(x0) * 3;
++                for (uint32_t sx = x0; sx < x1; ++sx) { r += cpu[i]; g += cpu[i + 1]; b += cpu[i + 2]; i += 3; cnt++; }
++            }
++            if (cnt) { r /= double(cnt); g /= double(cnt); b /= double(cnt); }
++            size_t o = size_t(oy) * ow * 3 + size_t(ox) * 3;
++            dst[o] = float(r); dst[o + 1] = float(g); dst[o + 2] = float(b);
++        }
++    }
++    // [DEYVA-FIX v0.8.86] Upload into host-storage (host-visible, mapped, no
++    // staging copy). On Adreno 830 even a 14.7 MB staging vkCmdCopyBuffer
++    // leaves the buffer's right half uninitialised, which then reads back as
++    // the gate's striped right half. The CPU box-filtered result is written in
++    // place and the rendering chain reads it straight from the same pages.
++    out.buf = gpu->upload_host_storage(dst.data(), dst.size() * sizeof(float), error);
++    // [DEYVA-DIAG v0.8.92] The tier downscale is the frame's first producer, and
++    // it is the one place a host array is handed to the device wholesale. Probe
++    // both sides: DSK is what the box filter computed, DUP is what the device
++    // reads back from the host-storage buffer. If DSK is complete and DUP is
++    // clamped, the upload is the fault; if DSK is already clamped, the source
++    // the filter read was short.
++    diag_probe_host("DSK", dst.data(), ow, oh, 3);
++    if (out.buf) diag_probe_image(gpu, "DUP", out);
++    return static_cast<bool>(out.buf);
+ }
+ 
+ }  // namespace
+@@ -538,7 +575,7 @@ const char* spk_build_info(void) {
+     // engine's own version, the compiler date, and the backend math probe.
+ #ifndef __APPLE__
+     static const std::string info =
+-        std::string("spektrafilm-native 0.1.0 (") + __DATE__ " " __TIME__ ", math=probed)";
++        std::string("spektrafilm-native 0.1.0-deyva.908 (") + __DATE__ " " __TIME__ ", math=probed)";
+ #else
+     static const std::string info =
+         std::string("spektrafilm-native 0.1.0 (") + __DATE__ " " __TIME__ ", math=safe)";
+@@ -892,7 +929,18 @@ spk_session* open_frame(spk_engine* engine, const FrameIn& frame, const char* pa
+             // 0.137 for the same 1.22 GB plane, measured. See
+             // `alloc_file_backed`.
+             uploaded.buf = engine->gpu->upload_file_backed(frame.host, bytes, upload_error);
++            // [DEYVA-FIX] Keep a host copy of the 3-channel photo so the CPU
++            // downscale reads it instead of a staging readback of the ~80 MB
++            // device buffer, whose right half is corrupted on Adreno 830.
++            if (uploaded.c == 3 && frame.host) {
++                const size_t elems = uploaded.elements();
++                session->host_source.assign(static_cast<const float*>(frame.host),
++                                            static_cast<const float*>(frame.host) + elems);
++                session->host_source_w = uploaded.w;
++                session->host_source_h = uploaded.h;
++            }
+             session->source = uploaded;
++            session->source.host = session->host_source.empty() ? nullptr : session->host_source.data();
+         } else {
+             // The host copy is the 235 ms `spk_open_device` exists to avoid
+             // (727 MB at 45 MP); the borrow is no copy at all.
+@@ -1624,7 +1672,7 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
+     std::memset(out, 0, sizeof *out);
+ #ifndef __APPLE__
+     if (out_json) *out_json = nullptr;
+-    g_error = windows_unported_error(true, false, false, false, false);
++    g_error = windows_unported_error(true, false);
+     return SPK_ERR_USER;
+ #endif
+     if (session->params.film.info.is_positive()) {
+-- 
+2.55.0.windows.3
+

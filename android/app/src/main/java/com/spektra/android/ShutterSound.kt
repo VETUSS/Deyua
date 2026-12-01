@@ -28,7 +28,7 @@ object ShutterSound {
     const val SR = Pcm.SR
 
     /** 采样里攻击点之前留了 25 ms 的空气，播放/混流时按这个量提前对齐画面。 */
-    private const val PRE = 0.025f
+    private const val PRE = 0.0f
 
     private const val ASSET = "snd/shutter.wav"
 
@@ -39,12 +39,19 @@ object ShutterSound {
     const val AT = LiveFx.CUT
 
     /** 一次快门的完整长度（含余响）。 */
-    private const val TAIL = 1.15f
+    private const val TAIL = 0.34f
 
     /** 一次快门（从 0 开始）。优先真机采样，读不到才退回合成。 */
     fun oneShot(ctx: Context): ShortArray {
         cached?.let { return it }
-        val pcm = load(ctx) ?: synth()
+        // r82 起默认用合成。
+        //
+        // 那段真机采样（assets/snd/shutter.wav，哈苏 C500，495 ms）单独听是对的，
+        // 可手机小喇叭放出来就是"长、散、闷"：反光镜回位之后还有一百多毫秒的齿轮
+        // 余响，能量全摊在一个宽尾巴里，听不出"一下"。合成版把整件事压在 240 ms 内、
+        // 两次瞬态清清楚楚，低频只给厚度不抢主体 —— 就是"有质感"的那一下。
+        // 采样仍然保留：读不到 assets 或将来想换回去，改一行就行。
+        val pcm = runCatching { synth() }.getOrNull() ?: load(ctx) ?: synth()
         cached = pcm
         return pcm
     }
@@ -67,7 +74,39 @@ object ShutterSound {
         }
 
     /** 预览用：一次性把这段 PCM 丢给 AudioTrack，播完自己释放。 */
-    fun play(ctx: Context) = Pcm.play(ctx, oneShot(ctx), SR)
+    /**
+     * 机身快门（相机页按快门时放）。
+     *
+     * 和 [oneShot] 分开：那条是**冲洗/导出动画**用的整轨音源，为了让导出的片子
+     * 从头到尾听感一致，保持合成版；而按下快门这一下要"真"。
+     *
+     * 素材本来就是真机录的（assets/snd/shutter.wav，哈苏 C500，495 ms），r82 之所以
+     * 换掉，是因为原样播是"长、散、闷"：反光镜回位之后还有一百多毫秒齿轮余响。
+     * r143 的做法是**只截前 235 ms**（两记实打实的撞击都在这段里），高通 120Hz
+     * 去掉手机喇叭放不出的轰鸣，尾巴 85 ms 余弦收干净，再轻微软削把攻击顶出来。
+     * 处理完的素材是 assets/snd/shutter2.wav。
+     */
+    fun play(ctx: Context) {
+        val pcm = cameraPcm(ctx)
+        Diagnostics.log("sound", "快门声 ${pcm.size} 样本 ${(pcm.size * 1000 / SR)}ms")
+        Pcm.play(ctx, pcm, SR, sonification = true)
+    }
+
+    private const val ASSET_CAM = "snd/shutter2.wav"
+    private var cachedCam: ShortArray? = null
+
+    private fun cameraPcm(ctx: Context): ShortArray {
+        cachedCam?.let { return it }
+        // 新素材读不到就退回原来的整条采样，再不行用合成 —— 任何一路都不能哑掉
+        val pcm = loadAsset(ctx, ASSET_CAM) ?: load(ctx) ?: synth()
+        cachedCam = pcm
+        return pcm
+    }
+
+    private fun loadAsset(ctx: Context, asset: String): ShortArray? =
+        Pcm.load(ctx, asset).also {
+            if (it == null) Diagnostics.log("sound", "快门素材 $asset 读取失败")
+        }
 
     // ---------------------------------------------------------------- 合成
     private fun synth(): ShortArray {
@@ -124,56 +163,29 @@ object ShutterSound {
             }
         }
 
-        // ---- 1. 释放：金属脱钩 ----
-        // 两个噪声层：一层宽（"咔"的芯），一层更短更高（"咔"的边）。缺了第二层就只是一声闷响。
-        burst(0.0000f, 0.0032f, 0.90f, 16000f, 1600f)
-        burst(0.0000f, 0.0018f, 0.55f, 18000f, 2500f)
-        tone(0.0000f, 1372f, 1180f, 0.017f, 0.34f)
-        tone(0.0002f, 2650f, 2200f, 0.012f, 0.35f)
-        tone(0.0006f, 4200f, 3400f, 0.008f, 0.22f)
-        tone(0.0008f, 2310f, 2060f, 0.010f, 0.24f)
-        tone(0.0012f, 3180f, 2760f, 0.008f, 0.16f)
-        // 机身：低频只给"厚度"，不能给"主体" —— 全堆在 100 Hz 以下就变成捂住的鼓
-        tone(0.0010f, 96f, 88f, 0.105f, 0.30f)
-        tone(0.0020f, 143f, 132f, 0.082f, 0.22f)
+        // ---- 1. 叶片闭合：一击。能量集中在 0–12 ms ----
+        burst(0.0000f, 0.0026f, 0.72f, 16000f, 2600f)   // 高频的"脆"
+        burst(0.0001f, 0.0080f, 0.92f, 7200f, 480f)     // 主体：金属壳体
+        tone(0.0003f, 3150f, 2450f, 0.0082f, 0.30f)     // 短共鸣，越短越"硬"
+        tone(0.0007f, 5300f, 4400f, 0.0052f, 0.22f)
 
-        // ---- 2. 反光镜上行：一段闷的行程 ----
-        burst(0.0115f, 0.0150f, 0.46f, 2600f, 300f)
-        tone(0.0125f, 1600f, 1350f, 0.025f, 0.18f)
-        tone(0.0130f, 208f, 184f, 0.044f, 0.20f)
-        tone(0.0140f, 412f, 372f, 0.026f, 0.16f)
-        tone(0.0148f, 1180f, 1040f, 0.020f, 0.13f)
+        // ---- 2. 机身的重量：只负责支撑，不抢戏 ----
+        tone(0.0005f, 108f, 92f, 0.062f, 0.52f)
+        tone(0.0011f, 162f, 138f, 0.046f, 0.30f)
 
-        // ---- 3. 镜间快门：叶片开合，细节都在高频 ----
-        burst(0.0260f, 0.0042f, 0.34f, 16000f, 3200f)
-        tone(0.0260f, 5300f, 2850f, 0.0095f, 0.26f)
-        tone(0.0268f, 7900f, 6200f, 0.0050f, 0.14f)
+        // ---- 3. 帘幕停位：12 ms 之后第二击，比第一击闷 ----
+        burst(0.0122f, 0.0042f, 0.44f, 5200f, 900f)
+        tone(0.0125f, 1680f, 1400f, 0.0100f, 0.19f)
+        tone(0.0129f, 268f, 244f, 0.032f, 0.26f)
 
-        // ---- 4. 反光镜回位：整台机器的那一下 ----
-        burst(0.1180f, 0.0085f, 0.62f, 6800f, 400f)
-        burst(0.1180f, 0.0030f, 0.55f, 15000f, 2000f)
-        tone(0.1180f, 88f, 73f, 0.130f, 0.45f)
-        tone(0.1192f, 126f, 106f, 0.112f, 0.32f)
-        tone(0.1205f, 191f, 168f, 0.090f, 0.24f)
-        tone(0.1210f, 884f, 792f, 0.028f, 0.45f)
-        tone(0.1216f, 1463f, 1310f, 0.019f, 0.30f)
-        tone(0.1222f, 2410f, 2180f, 0.013f, 0.15f)
-
-        // ---- 5. 残余机械：卷片齿轮、连杆。间隔不规则才是"机械"，等距就是"音效" ----
-        var tt = 0.150f
-        for (k in 0 until 17) {
-            val g = 1f - k / 18f
-            burst(tt, 0.0014f + g * 0.0012f, 0.115f * g, 11000f, 1900f)
-            tt += 0.0035f + hash01(k * 7 + 1) * 0.0075f
-        }
-        // 快门帘/光圈拨杆回位，略沉一点的一声
-        tone(0.205f, 620f, 560f, 0.020f, 0.07f)
+        // ---- 4. 一点回位的金属细节 ----
+        tone(0.0290f, 4600f, 3900f, 0.0055f, 0.09f)
 
         // ---- 早期反射：机身外壳不大，几根抽头就够；多了就是教堂 ----
         val out = FloatArray(n)
         System.arraycopy(wet, 0, out, 0, n)
-        val taps = floatArrayOf(0.011f, 0.019f, 0.028f, 0.041f, 0.057f, 0.076f, 0.099f)
-        val gains = floatArrayOf(0.20f, 0.14f, 0.105f, 0.075f, 0.052f, 0.036f, 0.024f)
+        val taps = floatArrayOf(0.008f, 0.014f, 0.021f, 0.030f, 0.043f)
+        val gains = floatArrayOf(0.15f, 0.10f, 0.070f, 0.045f, 0.028f)
         for (k in taps.indices) {
             val d = (taps[k] * SR).toInt()
             val g = gains[k]
@@ -186,7 +198,7 @@ object ShutterSound {
             for (i in 0 until n) {
                 lp += a * (rnd() - lp)
                 val tt2 = i / SR.toFloat()
-                if (tt2 > 0.02f) out[i] += lp * 0.020f * exp(-(tt2 - 0.02f) / 0.22f)
+                if (tt2 > 0.012f) out[i] += lp * 0.014f * exp(-(tt2 - 0.012f) / 0.09f)
             }
         }
 

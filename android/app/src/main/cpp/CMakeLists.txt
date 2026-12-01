@@ -36,7 +36,9 @@ include("${UPSTREAM}/engine/cmake/LibRaw.cmake")
 add_library(jni_raw SHARED
     jni_raw.cpp
     "${UPSTREAM}/engine/src/io/raw_decoder.cpp"
-    "${UPSTREAM}/engine/src/io/raw_headroom.cpp")
+    "${UPSTREAM}/engine/src/io/raw_headroom.cpp"
+    lens_correct.cpp
+    raw_black.cpp)
 target_include_directories(jni_raw PRIVATE "${UPSTREAM}/engine/src" ${UPSTREAM_INCLUDE})
 target_compile_features(jni_raw PUBLIC cxx_std_20)
 target_link_libraries(jni_raw PRIVATE spk_libraw spektrafilm_engine)

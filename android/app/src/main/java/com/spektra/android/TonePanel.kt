@@ -67,6 +67,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import androidx.compose.foundation.border
 
 /**
  * 「影调」页（r33 / 曲线 r43.1）—— Layer 2 扫描侧调色的界面。
@@ -164,24 +165,25 @@ fun ToneTab(
             }
         }
 
-        Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 12.dp)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight()) {
 
             // ================= 曲线标题行 =================
             // 一行标题带通道切换：RGB / R / G / B。通道色直接用在曲线和控制点上，
             // 切到红通道时整条线变红 —— 这是"你在改哪条曲线"最省字的说法。
             // 整行左半（标题 + 收起箭头）是收起开关，右半的通道 chip 与复位各管各的。
             Row(
-                Modifier.fillMaxWidth().padding(top = 2.dp).height(38.dp),
+                Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter)
+                    .height(46.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    Modifier.clip(RoundedCornerShape(8.dp))
+                    Modifier.clip(RoundedCornerShape(Dv.rTile))
                         .iosTap(pressDim = 0.55f, haptic = true) { setCurveOpen(collapsed) }
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                        .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("曲线", color = Dv.paper, fontSize = 13.sp, fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.6.sp)
+                    Text("曲线", color = Dv.label1, fontSize = Dv.Type.title.sp, fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.2.sp)
                     Spacer(Modifier.width(6.dp))
                     // 收起时把曲线"缩"成一个小图形，标题行也还能看出形状 ——
                     // 只写"曲线 ⌄"的话，收起来以后这一页就完全没有曲线了。
@@ -199,8 +201,13 @@ fun ToneTab(
                     Chevron(down = !collapsed, reduceMotion = reduceMotion)
                 }
                 Spacer(Modifier.width(6.dp))
+                // [r132] 通道切换：四个 chip 常驻显示（无任何 if / 开关 / 隐藏逻辑），
+                // 由 chan 驱动 points / setPoints / chanTint / 直方图四处联动。
+                // 用 crisp 模式：r131 的真凸透镜玻璃把 11sp 的小字拧弯冲淡，看上去
+                // 像空白玻璃块 —— 用户反馈的"色相/通道按钮不见了"就是这么来的。
+                // 现在字在玻璃之上、一眼可读，玻璃边缘照旧受光。
                 listOf("RGB" to 0, "R" to 1, "G" to 2, "B" to 3).forEach { (label, i) ->
-                    DvChip(label, chan == i, { chan = i }, size = 10)
+                    DvChip(label, chan == i, { chan = i }, size = 11, crisp = true)
                 }
                 Spacer(Modifier.weight(1f))
                 // 复位按钮常驻（未改动时压暗、不可点）。只在 dirty 时出现的话，
@@ -212,7 +219,7 @@ fun ToneTab(
                         if (dirty) { setPoints(Layer2.LINEAR); onCommit() }
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp)) {
-                    Text("复位", color = if (dirty) Dv.label2 else Dv.label4, fontSize = 10.5f.sp)
+                    Text("复位", color = if (dirty) Dv.label2 else Dv.label4, fontSize = 11.sp)
                 }
             }
 
@@ -256,10 +263,10 @@ fun ToneTab(
                     Text(
                         curveHint(points),
                         color = if (Layer2.isLinear(points)) Dv.label4 else chanTint.copy(alpha = 0.75f),
-                        fontSize = 9.5f.sp, lineHeight = 13.sp, maxLines = 1,
+                        fontSize = 11.sp, lineHeight = 13.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, softWrap = false,
                         modifier = Modifier.fillMaxWidth().height(22.dp)
-                            .padding(start = 2.dp, top = 2.dp),
+                            .padding(start = Dv.Space.gutter, top = 2.dp),
                     )
                 }
             }
@@ -285,9 +292,9 @@ fun ToneTab(
                 // ---------- 0 · 白平衡 ----------
                 Section("白平衡", "white balance", 0, 0 in open, ::toggle,
                     trailing = { Dot(cfg.touched(0)) }) {
-                    Text("与冲洗出来的色温叠乘，不重新冲洗 —— 拖动是实时的",
-                        color = Dv.label3, fontSize = 10f.sp, lineHeight = 14.sp,
-                        modifier = Modifier.padding(bottom = 2.dp))
+                    Text("与冲洗色温叠乘，拖动实时预览",
+                        color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                        modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
                     ParamBlock("色温", "%+.0f".format(cfg.temp), note = "← 冷 / 暖 →") {
                         TickerSlider(value = cfg.temp, onValueChange = { onChange(cfg.copy(temp = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
@@ -499,8 +506,9 @@ private fun CurveEditor(
 
     Box(
         Modifier.fillMaxWidth().height(height)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Dv.root)
+            // [r122] 直方图容器改成凹槽：r121 是"白 3.5% 填充 + 白 70% 描边"，
+            // 在米白面板上既看不见底、也看不见边，整块直方图像是画在空气里。
+            .glassWell(radius = Dv.rCard, fill = Color.Black.copy(alpha = 0.05f), depth = 0.08f)
             .onSizeChanged { box = it },
     ) {
         Canvas(
@@ -620,14 +628,16 @@ private fun CurveEditor(
             }
 
             // ---- 网格 ----
+            // [r122] 白 5.5% → 黑 5%：翻亮之后白色网格线在米白底上等于不存在，
+            // 曲线图变成一张没有刻度的白纸。
             for (i in 1..3) {
                 val gx = l + w * i / 4f
-                drawLine(Color.White.copy(alpha = 0.055f), Offset(gx, t), Offset(gx, t + h), 1f)
+                drawLine(Color.Black.copy(alpha = 0.05f), Offset(gx, t), Offset(gx, t + h), 1f)
                 val gy = t + h * i / 4f
-                drawLine(Color.White.copy(alpha = 0.055f), Offset(l, gy), Offset(l + w, gy), 1f)
+                drawLine(Color.Black.copy(alpha = 0.05f), Offset(l, gy), Offset(l + w, gy), 1f)
             }
             // ---- 参考对角线（未调时的样子）----
-            drawLine(Color.White.copy(alpha = 0.12f), Offset(l, t + h), Offset(l + w, t),
+            drawLine(Dv.Surface.active, Offset(l, t + h), Offset(l + w, t),
                 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 5f), 0f))
 
             // ---- 另外三条通道的曲线（只在 RGB 视图里，极淡）----
@@ -652,9 +662,9 @@ private fun CurveEditor(
             if (dragIdx >= 0 && dragIdx * 2 + 1 < points.size) {
                 val cx = l + w * points[dragIdx * 2]
                 val cy = t + h * (1f - points[dragIdx * 2 + 1])
-                drawLine(Color.White.copy(alpha = 0.16f), Offset(cx, t), Offset(cx, t + h), 1f,
+                drawLine(Dv.Surface.active, Offset(cx, t), Offset(cx, t + h), 1f,
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 4f), 0f))
-                drawLine(Color.White.copy(alpha = 0.16f), Offset(l, cy), Offset(l + w, cy), 1f,
+                drawLine(Dv.Surface.active, Offset(l, cy), Offset(l + w, cy), 1f,
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 4f), 0f))
             }
 
@@ -682,10 +692,10 @@ private fun CurveEditor(
         // 平时不显示（挡住直方图），手指按下才出现 —— 和相机取景框里的数值一样。
         readout?.let { (inV, outV) ->
             Box(Modifier.align(Alignment.TopStart).padding(8.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(androidx.compose.foundation.shape.CircleShape)
                 .background(Color.Black.copy(alpha = 0.62f))
-                .padding(horizontal = 7.dp, vertical = 3.dp)) {
-                Text("输入 $inV · 输出 $outV", color = tint, fontSize = 10.sp,
+                .padding(horizontal = 9.dp, vertical = 3.dp)) {
+                Text("输入 $inV · 输出 $outV", color = tint, fontSize = 11.sp,
                     fontWeight = FontWeight.Medium)
             }
         }
@@ -751,7 +761,7 @@ private fun ColorBalance(
     }
 
     Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("色彩平衡", color = Dv.label2, fontSize = 12.5f.sp, letterSpacing = 0.4.sp)
+        Text("色彩平衡", color = Dv.label2, fontSize = 13.sp, letterSpacing = 0.4.sp)
         Spacer(Modifier.width(10.dp))
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
             DvChip("阴影", zone == 0, { zone = 0 }, size = 10)
@@ -762,7 +772,7 @@ private fun ColorBalance(
     // 当前档的三项是否动过 —— 用一行极小的字说明，比给每个 chip 加角标干净
     val zoneDirty = abs(hue) + abs(sat) + abs(lum) > 0.01f
     if (zoneDirty) {
-        Text("这一档已调整", color = Dv.accent.copy(alpha = 0.7f), fontSize = 9f.sp,
+        Text("这一档已调整", color = Dv.accent.copy(alpha = 0.7f), fontSize = 11.sp,
             modifier = Modifier.padding(start = 2.dp, top = 1.dp))
     }
     Spacer(Modifier.height(2.dp))

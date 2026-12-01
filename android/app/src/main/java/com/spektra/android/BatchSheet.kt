@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -39,92 +40,85 @@ fun BatchSheet(
     onStop: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Box(Modifier.fillMaxSize().background(Color(0xF00B0A09))) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
-            Spacer(Modifier.height(18.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("取消", color = Dv.label2, fontSize = 14.sp,
-                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                        .iosTap(pressDim = 0.6f) { if (!running) onClose() }
-                        .padding(horizontal = 6.dp, vertical = 4.dp))
-                Spacer(Modifier.weight(1f))
-                Text("批量冲洗", color = Dv.paper, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.weight(1f))
-                Text(
-                    if (running) "冲洗中" else "开始",
-                    color = if (uris.isEmpty() || running) Dv.label4 else Dv.accent,
-                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                        .iosTap(pressDim = 0.6f) {
-                            if (running) onStop() else if (uris.isNotEmpty()) onStart()
-                        }
-                        .padding(horizontal = 6.dp, vertical = 4.dp))
+    Box(Modifier.fillMaxSize().background(Dv.root)) {
+        Column(Modifier.fillMaxSize()) {
+            // [r113] 和相册 / 观片台 / 导出同一根屏级栏：返回 · 标题 · 右侧一个动词。
+            DvScreenBar(
+                "批量冲洗",
+                meta = if (uris.isEmpty()) null else "${uris.size} 张",
+                onBack = { if (!running) onClose() },
+            ) {
+                if (running) {
+                    Box(Modifier.height(34.dp).border(1.dp, Dv.accent.copy(alpha = 0.55f))
+                        .iosTap(pressDim = 0.7f) { onStop() }
+                        .padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                        Text("停止", color = Dv.accent, fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
+                    }
+                } else {
+                    DvPrimaryButton("开始", enabled = uris.isNotEmpty()) { onStart() }
+                }
             }
 
-            Spacer(Modifier.height(10.dp))
             Text(
                 "当前这套设置会原样套到每一张：胶片、相纸、片边、影调与配方。" +
                     "每张都从原片重新冲洗，不是复制第一张的结果。",
-                color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp
+                color = Dv.label3, fontSize = 12.sp, lineHeight = 18.sp,
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter,
+                    top = 16.dp, bottom = 12.dp),
             )
-            Spacer(Modifier.height(12.dp))
+            Hairline(alpha = 0.07f)
 
             if (uris.isEmpty()) {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("还没有选照片", color = Dv.label2, fontSize = 13.sp)
+                    Column(horizontalAlignment = Alignment.Start) {
+                        Text("还没有选照片", color = Dv.label1, fontSize = 22.sp,
+                            fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(6.dp))
-                        Text("一次最多 50 张", color = Dv.label4, fontSize = 10.5f.sp)
-                        Spacer(Modifier.height(16.dp))
-                        Box(
-                            Modifier.clip(RoundedCornerShape(12.dp))
-                                .background(Dv.accent.copy(alpha = 0.18f))
-                                .iosTap(pressDim = 0.7f, haptic = true) { onPick() }
-                                .padding(horizontal = 18.dp, vertical = 11.dp)
-                        ) {
-                            Text("选择照片", color = Dv.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                        }
+                        Text("一次最多 50 张", color = Dv.label3, fontSize = 13.sp)
+                        Spacer(Modifier.height(20.dp))
+                        DvPrimaryButton("选择照片") { onPick() }
                     }
                 }
             } else {
                 LazyColumn(Modifier.weight(1f)) {
                     itemsIndexed(uris) { i, _ ->
+                        val st = states.getOrNull(i) ?: "等待"
                         Row(
-                            Modifier.fillMaxWidth().padding(vertical = 9.dp),
+                            Modifier.fillMaxWidth().height(48.dp)
+                                .padding(start = Dv.Space.gutter, end = Dv.Space.gutter),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("${i + 1}", color = Dv.label4, fontSize = 11.sp,
-                                modifier = Modifier.width(26.dp))
+                            Mono("%02d".format(i + 1), color = Dv.label3, size = 11f,
+                                modifier = Modifier.width(30.dp))
+                            Text("照片 ${i + 1}", color = Dv.label1,
+                                fontSize = Dv.Type.body.sp, modifier = Modifier.weight(1f))
                             Text(
-                                "照片 ${i + 1}",
-                                color = Dv.label1, fontSize = 12.5.sp, modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                states.getOrNull(i) ?: "等待",
+                                st,
                                 color = when {
-                                    states.getOrNull(i)?.startsWith("已") == true -> Dv.accent
-                                    states.getOrNull(i)?.startsWith("失败") == true -> Dv.red
+                                    st.startsWith("已") -> Dv.label1
+                                    st.startsWith("失败") -> Dv.red
                                     else -> Dv.label3
                                 },
-                                fontSize = 10.5f.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Hairline(alpha = 0.05f)
                     }
                 }
-                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("共 ${uris.size} 张", color = Dv.label3, fontSize = 11.sp)
+                Hairline(alpha = 0.08f)
+                Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Mono("共 ${uris.size} 张", color = Dv.label3, size = 11f)
                     Spacer(Modifier.weight(1f))
-                    Text("重新选择", color = Dv.label2, fontSize = 11.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                            .iosTap(pressDim = 0.6f) { if (!running) onPick() }
+                    Text("重新选择", color = Dv.label2, fontSize = 12.sp,
+                        modifier = Modifier.iosTap(pressDim = 0.6f) { if (!running) onPick() }
                             .padding(horizontal = 10.dp, vertical = 6.dp))
                 }
             }
-            Spacer(Modifier.height(12.dp))
         }
     }
 }
-
 
 /**
  * 写一张 JPEG 到「照片 / Pictures/Deyva」，返回是否成功。

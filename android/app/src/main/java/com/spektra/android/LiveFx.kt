@@ -64,6 +64,81 @@ object LiveFx {
      */
     const val STILL_AT = 4.4f
 
+    /**
+     * 时间轴重映射：把 [LOOP] 那 5.6 秒的**叙事**压进一个更短的输出窗口。
+     *
+     * 为什么要这个：微信朋友圈的实况照片只走 3 秒（Apple Live Photo 是这个长度，
+     * 安卓各家相机的动态照片实测 2.99～3.0 秒），超过就整张退回静态封面。可是
+     * r92 那版直接把窗口裁成「2.6 s → 5.6 s」，恰好把对焦、快门、反光镜全砍了，
+     * 只留下黑场、出片和一段静止 —— 那就是"3 秒导出来根本没有动画"。
+     *
+     * 正确做法不是裁，是**重新编排**：给每个叙事节拍分配一段新的时长，让 3 秒里
+     * 仍然是完整的一镜到底（对焦 → 快门 → 反光镜 → 落定 → 黑场 → 出片 → 停留）。
+     * 节拍上做变速而不是删除，所以动作一个都不少，只是该快的快、该留的留。
+     *
+     * 映射是分段线性的，[srcOf] 把输出时刻换成原时间轴上的时刻，[outOf] 反过来。
+     */
+    class Warp(private val outSec: Float, private val keys: FloatArray) {
+        val seconds: Float get() = outSec
+
+        init {
+            require(keys.size >= 4 && keys.size % 2 == 0) { "关键帧必须是 (src, out) 成对出现" }
+        }
+
+        private val n = keys.size / 2
+
+        /** 输出时刻 → 原时间轴时刻。 */
+        fun srcOf(t: Float): Float {
+            if (t <= 0f) return keys[0]
+            for (i in 1 until n) {
+                val o = keys[i * 2 + 1]
+                if (t <= o) {
+                    val o0 = keys[(i - 1) * 2 + 1]
+                    val s0 = keys[(i - 1) * 2]
+                    val s1 = keys[i * 2]
+                    val d = o - o0
+                    return if (d <= 1e-6f) s1 else s0 + (s1 - s0) * (t - o0) / d
+                }
+            }
+            return keys[(n - 1) * 2]
+        }
+
+        /**
+         * 原时间轴时刻 → 输出时刻。封面时刻要用它：XMP 里的
+         * `PresentationTimestampUs` 是**这段视频**里的位置，不是原时间轴上的位置。
+         *
+         * 关键帧只有十来个，按段解一次就行，没必要为了一帧做二分。
+         */
+        fun outOf(s: Float): Float {
+            if (s <= keys[0]) return 0f
+            for (i in 1 until n) {
+                val s1 = keys[i * 2]
+                if (s <= s1) {
+                    val s0 = keys[(i - 1) * 2]
+                    val o0 = keys[(i - 1) * 2 + 1]
+                    val o1 = keys[i * 2 + 1]
+                    val d = s1 - s0
+                    return if (d <= 1e-6f) o1 else o0 + (o1 - o0) * (s - s0) / d
+                }
+            }
+            return outSec
+        }
+
+        /**
+         * 每一段的**播放速度**（原时长 ÷ 输出时长）。诊断用：日志里能看出哪一段被
+         * 加速、哪一段留了原速，出问题时不必靠猜。
+         */
+        fun speeds(): String = buildString {
+            for (i in 1 until n) {
+                val ds = keys[i * 2] - keys[(i - 1) * 2]
+                val dOut = keys[i * 2 + 1] - keys[(i - 1) * 2 + 1]
+                if (i > 1) append('/')
+                append("%.2f".format(ds / dOut))
+            }
+        }
+    }
+
+
     // ---------------------------------------------------------------- 观片台的时间参数
     /** 灯亮的时刻。之前是"没开灯"，之后是曝光事件。LightboxSound 直接引用它。 */
     const val LIGHT_ON = 0.95f
@@ -1780,5 +1855,58 @@ object LiveFx {
             c.drawRect(r, p)
         }
     }
+
+    /**
+     * 取景器：3 秒版。
+     *
+     * 分配（原 5.6 s → 输出 3.0 s）：
+     * ```
+     *  0.00 → 1.05  对焦          0.38 s   2.76×  （过程快放，眼睛只认"由虚到实"）
+     *  1.05 → 1.567 咬住、按快门   0.26 s   1.99×  （接近原速，压一下紧张感）
+     *  1.567→ 1.867 快门 + 反光镜  0.20 s   1.50×  （全片最重要的一下，只轻推）
+     *  1.867→ 2.333 反光镜回弹     0.40 s   1.17×  （几乎原速，顿挫要看得出来）
+     *  2.333→ 3.130 定格、沉黑     0.30 s   2.66×  （静止段快进）
+     *  3.130→ 3.260 黑场转场       0.06 s   2.17×
+     *  3.260→ 4.400 成片升起       0.80 s   1.43×
+     *  4.400→ 5.600 成片停留       0.60 s   2.00×  （留够 0.6 s 看清那张片）
+     * ```
+     * 快门那一下留在 1.5× 是有意的：反光镜位移总共不到 0.15 s，30 fps 下原本只有
+     * 4～5 帧，再压缩就退回"跳一格"。
+     *
+     * 定义放在文件末尾：这里要引用上面那一串时间常量，而 Kotlin 的对象初始化是
+     * 按声明顺序来的 —— 写在前面会报"must be initialized"。
+     */
+    val WECHAT_3S_VIEW = Warp(
+        3.0f, floatArrayOf(
+            0.00f, 0.00f,
+            FOCUS_END, 0.38f,
+            CUT, 0.64f,
+            PEAK, 0.84f,
+            SETTLED, 1.24f,
+            BLACK_END, 1.54f,
+            REVEAL_END, 1.60f,
+            STILL_AT, 2.40f,
+            LOOP, 3.00f,
+        )
+    )
+
+    /**
+     * 观片台：3 秒版。
+     *
+     * 观片台的节拍比取景器少（开灯 → 过曝 → 回落到常曝光 → 灯管嗡鸣一直在），
+     * 所以不需要逐拍编排，只在开灯那一下留一点时间，其余近似匀速。
+     */
+    val WECHAT_3S_PRINT = Warp(
+        3.0f, floatArrayOf(
+            0.00f, 0.00f,
+            LIGHT_ON, 0.55f,
+            1.60f, 0.92f,
+            3.00f, 1.62f,
+            STILL_AT, 2.32f,
+            LOOP, 3.00f,
+        )
+    )
+
+    fun wechatWarp(style: Int): Warp = if (style == PRINT) WECHAT_3S_PRINT else WECHAT_3S_VIEW
 
 }

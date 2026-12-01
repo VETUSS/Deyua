@@ -1,8 +1,8 @@
 Deyva · 胶片模拟冲洗
 Copyright (C) 2026 Vetus
 
-本应用不是从零写起的引擎，它站在两个开放作品上。以下是这两份作品的
-署名与许可，以及它们要求随每份副本一起分发的内容。
+本应用不是从零写起的引擎，它建立在若干开放作品之上。以下是它们的
+署名与许可，以及要求随每份副本一起分发的内容。
 
 ================================================================================
 一、引擎与应用程序
@@ -25,9 +25,13 @@ spektrafilm —— https://github.com/andreavolpato/spektrafilm
 作者：Andrea Volpato
 许可：CC BY-SA 4.0
 
-随包分发的 profile 中，28 个与上游逐字节一致，未经修改。spektrafilm 项目
-另行补充的实测黑白 profile 由 Hanze Qiu 提供。此外 Deyva 还收录了若干
-上游资源目录中未包含的 profile（Cinestill 50D/800T 等），同属该数据集。
+随包分发 131 份 profile。其中 102 份取自 SpektraLab 的 engine/resources_product/profiles
+（2026-11-19 目录，未作任何修改），包括 2026-11-19 新增的 93 支据厂商公开数据表拟合的
+乳剂：Fujifilm《Professional Data Guide》AF3-207U、Kodak 各片种技术公报（F-4016、
+F-4017、E-190 等）、HARMAN/Ilford 技术资料。逐文件的来源、拟合方法与残差记在
+notices/SPEKTRAFILM-PROFILES.md，那一段同时是 CC BY-SA 4.0 要求的署名。
+
+其余 29 份为本项目自行整理（Cinestill、Endura 系列相纸、Vision 印片等），同属该数据集。
 
 按 CC BY-SA 4.0 的要求：使用与再分发须署名原作者、保留本许可、衍生作品
 以相同许可分发。这些 profile 与 LUT 是开放数据，请勿对其加设技术限制。
@@ -51,8 +55,49 @@ LibRaw 0.22.2            LGPL-2.1（RAW 解码）
    GPL-3.0 的源码提供义务一并履行。这也是 LibRaw 以静态方式链接进
    libjni_raw.so 仍然合规的原因。
 
+lensfun 镜头校正数据库（精简衍生版）  LGPL-3.0（代码）/ CC BY-SA 3.0（数据）
+   https://github.com/lensfun/lensfun
+   本项目从上游数据库的 XML 标定数据中提取畸变曲线（ptlens / poly3），
+   转成 assets/lensfun_db.json（1401 支镜头，364 KB）。没有复制 XML 原文。
+   该衍生数据按 CC BY-SA 3.0 同样署名、同许可分发。
+
+   许可证全文：notices/LENSFUN-LGPL-3.0.txt、notices/LENSFUN-CC-BY-SA-3.0.txt
+
+   说明：我们没有链接 lensfun 库，只使用其公开数据库的数据并按其公式
+   自行实现径向校正（cpp/lens_correct.cpp）。数据的 CC BY-SA 3.0 义务
+   由本节署名与同许可声明履行。
+
 ================================================================================
-四、关于签名校验
+四、字体
+================================================================================
+
+Deyva Serif（基于朱雀仿宋 / Zhuque Fangsong 技术预览版）
+https://github.com/TrionesType/zhuque
+Copyright 2023 JadeFoci（原字体版权）
+许可：SIL Open Font License 1.1
+
+用于冲洗面板上的**片名**一行（例如 "Portra 800 · Push 1 增感"）。面板里其余
+文字用的是系统无衬线与等宽字体，只有片名是这套仿宋 —— 三种字体各管一件事。
+
+本应用分发的是**修改版**，改动如下：
+
+  1. 子集化 —— 只保留拉丁字母、中英标点与 CJK 基本区的字形（11274 字），
+     其余字形从文件中移除，用于控制安装包体积；
+  2. 改名 —— OFL 1.1 要求修改版不得沿用原字体名，故 family / full / 
+     PostScript 名已改为 "Deyva Serif"，文件中不再出现原字体名。
+
+字体文件：res/font/deyva_serif.ttf。
+
+OFL 1.1 允许随软件一起打包、修改与再分发，要求保留本版权与许可声明、
+修改版不得使用原字体名（Reserved Font Name）、且不得单独售卖字体本身。
+本应用不单独售卖该字体。
+
+原字体版权声明：Copyright 2023 JadeFoci。
+
+许可证全文：notices/OFL-1.1.txt
+
+================================================================================
+五、关于签名校验
 ================================================================================
 
 Deyva 会读出自身 APK 的签名证书指纹与安装来源，用来区分官方构建与二次打包。

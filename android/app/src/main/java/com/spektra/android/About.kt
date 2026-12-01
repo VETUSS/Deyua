@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -169,7 +170,7 @@ object BuildIntegrity {
  * 要求署名原作者并保留许可 —— 这些以前只写在 README 里，随包没有，等于没做。
  */
 @Composable
-fun AboutSheet(ctx: Context, onDismiss: () -> Unit) {
+fun AboutSheet(ctx: Context, liquid: LiquidSource? = null, onDismiss: () -> Unit) {
     val report = remember { BuildIntegrity.check(ctx) }
     val version = remember {
         runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: ""
@@ -206,41 +207,24 @@ fun AboutSheet(ctx: Context, onDismiss: () -> Unit) {
         }
     }
 
-    Box(
-        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))
-            .iosTap(pressDim = 1f) { onDismiss() }
-    ) {
-        Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .clip(RoundedCornerShape(topStart = Dv.rSheet, topEnd = Dv.rSheet))
-                .background(Dv.panel).padding(bottom = 10.dp)
-        ) {
-            Box(Modifier.fillMaxWidth().height(26.dp), contentAlignment = Alignment.Center) {
-                SheetGrabber(active = false)
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("DEYVA", color = Dv.label1, fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold, letterSpacing = 2.4.sp)
-                Spacer(Modifier.weight(1f))
-                Text(if (version.isBlank()) "" else "v$version",
-                    color = Dv.label3, fontSize = 10.5f.sp, letterSpacing = 0.4.sp)
-            }
-            Text("胶片模拟冲洗 · 作者 Vetus", color = Dv.label3, fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 18.dp))
+    // [r112] 换 DvSheet：把手 / 标题 / 关闭这三样和「更多」「删除确认」现在是同一份代码。
+    // 上一版这里自己写了一遍，标题 15sp 字距 2.4，而「更多」是 15sp 字距 1.0 —— 两张表
+    // 前后脚打开，标题会"跳"一下字号间距。
+    DvSheet("关于", meta = if (version.isBlank()) null else "v$version", liquid = liquid, onDismiss = onDismiss) {
+        Text("胶片模拟冲洗 · 作者 Vetus", color = Dv.label3, fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = Dv.Space.gutter))
 
             Spacer(Modifier.height(12.dp))
             BuildBadge(report)
             Spacer(Modifier.height(10.dp))
 
             Text(
-                "签名与安装来源用于区分官方构建与二次打包。校验不通过不影响任何功能 —— " +
-                    "Deyva 以 GPL-3.0 分发，你有权运行自己修改的版本。\n" +
-                    "更新在应用内下载，落盘后按发布页给出的 SHA-256 校验，通过才交给系统安装。",
-                color = Dv.label2, fontSize = 10.5f.sp, lineHeight = 15.sp,
-                modifier = Modifier.padding(horizontal = 18.dp),
+                "校验用于区分官方与二次打包，不影响功能。Deyva 以 GPL-3.0 分发；\n" +
+                    "更新在应用内下载并按 SHA-256 校验。",
+                // [r122] 这段是玻璃上的长正文。label2 的暖灰压在模糊照片上会
+                // 掉到 4:1 以下，读起来像"字被水泡过"。正文一律用 label1 的 86%。
+                color = Dv.label1.copy(alpha = 0.86f), fontSize = 12.sp, lineHeight = 17.sp,
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter),
             )
 
             Spacer(Modifier.height(8.dp))
@@ -314,14 +298,14 @@ fun AboutSheet(ctx: Context, onDismiss: () -> Unit) {
                 Text(
                     line,
                     color = if ((st as? UpdState.Note)?.fail == true) Dv.red else Dv.label3,
-                    fontSize = 10.5f.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 4.dp),
+                    fontSize = 11.sp, lineHeight = 15.sp,
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp),
                 )
             }
             (st as? UpdState.Working)?.let { w ->
                 Box(
                     Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 8.dp)
-                        .height(2.dp).clip(RoundedCornerShape(1.dp))
+                        .height(3.dp).clip(androidx.compose.foundation.shape.CircleShape)
                         .background(Dv.label3.copy(alpha = 0.14f))
                 ) {
                     Box(
@@ -339,6 +323,11 @@ fun AboutSheet(ctx: Context, onDismiss: () -> Unit) {
             ActionRow("许可证全文 · CC BY-SA 4.0") {
                 notice = "spektrafilm profiles & LUTs" to readNotice(ctx, "SPEKTRAFILM-CC-BY-SA-4.0.txt")
             }
+            // [r136.1] 片名那一行用的是随包分发的思源宋体。OFL 1.1 要求许可副本随
+            // 字体一起分发 —— assets 里放着是一半，能在这里读到才是完整的一半。
+            ActionRow("许可证全文 · SIL OFL 1.1") {
+                notice = "Noto Serif SC（思源宋体）" to readNotice(ctx, "OFL-1.1.txt")
+            }
             ActionRow("署名与依赖说明") {
                 notice = "Notices" to readNotice(ctx, "NOTICE.txt")
             }
@@ -350,7 +339,7 @@ fun AboutSheet(ctx: Context, onDismiss: () -> Unit) {
                         "本应用以 GPL-3.0-or-later 分发，发布前必须在 BuildIntegrity.SOURCE_URL " +
                         "填入源码仓库地址，或在安装包旁附上源码。\n\n" +
                         "相关条款：GPL-3.0 第 6 条 Conveying Non-Source Forms。\n\n" +
-                        "当前签名证书 SHA-256：\n" + (report.signer ?: "（读取失败）")
+                        "当前签名证书 SHA-256：\n" + (report.signer ?: "读取失败")
                 } else {
                     runCatching {
                         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -359,8 +348,6 @@ fun AboutSheet(ctx: Context, onDismiss: () -> Unit) {
             }
             Hairline(alpha = 0.06f)
             ActionRow("关闭") { onDismiss() }
-            Spacer(Modifier.height(2.dp))
-        }
     }
 
     notice?.let { (title, body) ->
@@ -429,19 +416,19 @@ private fun BuildBadge(r: BuildIntegrity.Report) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(6.dp).height(6.dp)
-                .clip(RoundedCornerShape(3.dp)).background(tint))
+                .clip(RoundedCornerShape(Dv.rTile)).background(tint))
             Spacer(Modifier.width(7.dp))
-            Text(r.title, color = tint, fontSize = 12.5f.sp,
+            Text(r.title, color = tint, fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp)
             Spacer(Modifier.weight(1f))
-            Text(r.installer ?: "侧载", color = Dv.label3, fontSize = 10.sp, maxLines = 1)
+            Text(r.installer ?: "侧载", color = Dv.label3, fontSize = 11.sp, maxLines = 1)
         }
         Spacer(Modifier.height(3.dp))
-        Text(r.detail, color = Dv.label3, fontSize = 10.5f.sp, lineHeight = 15.sp)
+        Text(r.detail, color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp)
         r.signer?.let {
             Spacer(Modifier.height(3.dp))
             Text("${it.take(16)}…${it.takeLast(8)}", color = Dv.label3,
-                fontSize = 9.5f.sp, letterSpacing = 0.3.sp)
+                fontSize = 11.sp, letterSpacing = 0.3.sp)
         }
     }
 }
@@ -455,29 +442,18 @@ private fun BuildBadge(r: BuildIntegrity.Report) {
 @Composable
 private fun NoticeSheet(title: String, body: String, onBack: () -> Unit) {
     val chunks = remember(body) { body.lines().chunked(24).map { it.joinToString("\n") } }
-    Box(
-        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f))
-            .iosTap(pressDim = 1f) { onBack() }
-    ) {
-        Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(520.dp)
-                .clip(RoundedCornerShape(topStart = Dv.rSheet, topEnd = Dv.rSheet))
-                .background(Dv.panel)
-        ) {
-            Box(Modifier.fillMaxWidth().height(26.dp), contentAlignment = Alignment.Center) {
-                SheetGrabber(active = false)
+    // [r115] 这是全仓最后一个**自己手搓的底部表**（r113 把其余的都换成了 DvSheet，
+    // 这里漏了）：只有上圆角、贴底通栏、实色面板 —— 和别处的浮起卡片是两种东西，
+    // 从"关于"点进许可全文，界面会突然退回到上一代。现在走同一个容器。
+    DvSheet(title, onDismiss = onBack, opaque = true) {
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp).padding(horizontal = 18.dp)) {
+            items(chunks) { c ->
+                Text(c, color = Dv.label2, fontSize = 11.sp, lineHeight = 15.sp)
             }
-            Text(title, color = Dv.label1, fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
-            LazyColumn(Modifier.weight(1f).padding(horizontal = 18.dp)) {
-                items(chunks) { c ->
-                    Text(c, color = Dv.label2, fontSize = 10.sp, lineHeight = 14.5.sp)
-                }
-            }
-            ActionRow("返回") { onBack() }
-            Spacer(Modifier.height(2.dp))
         }
+        Spacer(Modifier.height(4.dp))
+        ActionRow("返回") { onBack() }
+        Spacer(Modifier.height(2.dp))
     }
 }
 

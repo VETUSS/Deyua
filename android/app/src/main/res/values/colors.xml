@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- r14：与 Compose 侧 Dv.root 完全同色。系统栏/窗口底色若留纯黑，
-         会在暖炭黑的画布上压出一道冷黑色的边，一眼就能看出"两块不同的黑"。 -->
-    <color name="deyva_root">#FF0B0A08</color>
+         会在画布上压出一道不同色的边，一眼就能看出"两块不同的底"。
+         r121 整代翻亮：这里是米白 #F3EFE7，和 Dv.root 逐位一致。 -->
+    <color name="deyva_root">#FFF3EFE7</color>
 </resources>

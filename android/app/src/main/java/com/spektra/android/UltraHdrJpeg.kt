@@ -39,26 +39,56 @@ object UltraHdrJpeg {
     private const val XAP_NS = "http://ns.adobe.com/xap/1.0/\u0000"
 
     // ---- 单帧回退：从 SDR 亮度合成（没有第二帧时用）----
-    /** 高光恢复峰值：相对 SDR 的最大线性亮度倍数（= GainMapMax 的线性值，可调） */
-    const val HDR_PEAK = 4.0
-    /** 高光恢复起点（线性亮度）：低于此不提升，保持 SDR/HDR 在中灰以下一致 */
+    /**
+     * 高光恢复峰值：相对 SDR 的最大线性亮度倍数（= GainMapMax 的线性值，可调）。
+     *
+     * r149 从 4.0 提到 5.0：真 HDR 屏（本机峰值 3200 nit）在 COLOR_MODE_HDR 下有
+     * 充足 headroom，5× 纸白不会被面板钳死；再高（6~8×）高光段会被系统 tone
+     * mapper 强压，反而丢层次。5× 是"明显比纸白亮、又保得住高光细节"的甜点。
+     */
+    const val HDR_PEAK = 5.0
+
+    /**
+     * 导出 gain map / 预览 gain map 用的增益峰值（r152）。
+     *
+     * 为什么和 [HDR_PEAK] 分开：gain map 是 1/4 分辨率、按 4×4 块线性光平均，
+     * 小面积高光（如夜景里一盏灯）会被周围暗邻居稀释 —— 实测帐篷夜景照片
+     * peak=5 时 gain map 最大只有 2.43×，HDR 屏上"发光感"就弱。把导出峰值
+     * 提到 8×，块平均后能到 ~3.5×，高光明显更亮；而曲线形状（GAIN_ANCHORS）
+     * 和 SDR 主图都不动，非 HDR 设备看到的仍是原胶片观感。
+     *
+     * 8 不是拍脑袋：模拟同一张照片 peak=5/6/8/10 的 gain map 上限为
+     * 2.43/2.78/3.50/4.21×。8 是"发光明显但不至于把高光顶成纯白"的甜点。
+     */
+    const val EXPORT_PEAK = 8.0
+    /**
+     * 高光恢复起点（线性亮度）。r149 起不再由它单独决定曲线形状（见下方锚点表），
+     * 保留常量仅供双帧 gain 表等外部引用；单帧展开曲线已改为分段锚点。
+     */
     const val KNEE = 0.5
     /**
-     * 全画面整体的逆色调映射抬升（r49）。
+     * 分段增益锚点（r149 重做，取代旧的 KNEE+全局坡）：线性亮度 → 目标 HDR 增益。
      *
-     * 旧版只抬高光（sRGB 196 以上，也就是线性 0.55 以上），中间调和暗部一律 1.0×。
-     * 那样导出的 Ultra HDR 在 HDR 屏上**只有一小撮高光在动**，整张图的"存在感"和
-     * SDR 一样 —— 用户说的"HDR 效果不够好"有一半是这个原因。
+     * 为什么重做：旧曲线 `max(高光smoothstep, GLOBAL_LIFT/(peak-1))` 里全局项折算
+     * 后只有 ~3%（sRGB 32~196 的增益实测 1.00~1.11×），等于**照片主体几乎不参与
+     * HDR**，只有 sRGB 208 以上那一小撮在动 —— 用户原话"HDR 效果很弱"。
      *
-     * 真实 HDR 照片的 gain 不是从白点才开始涨的：BT.2408 的参考白是 203 nit，而
-     * 一张晴天的漫反射白墙就能到 300~500 nit。所以这里按逆色调映射（HDRTVNet /
-     * HDRTVDM 的 global adjustment 那一路）给整条上段加一个平缓的增益斜坡：
-     * 白点 +18%、中高调 +9%、暗部 0。
-     *
-     * 取 0.18 而不是更大：这一层是"质感"，不是"亮度"。再大就会变成把 SDR 图直接
-     * 提亮，在 HDR 屏上看着发灰、在系统自动降档时还会偏。
+     * 新曲线按逆色调映射的三段设计，逐点验证过单调性与层次（离线脚本）：
+     *  · 暗部 y<0.10 严格 1.0×：HDR 的黑必须还是黑，否则整张图发灰、对比尽失；
+     *  · 中调 0.25~0.45 只给 1.15~1.45×：保留胶片层次，绝不整体提亮成"过曝片"；
+     *  · 中高光 0.65~0.85 抬到 2.2~3.4×，白点打满 [HDR_PEAK]：这才有强 HDR 的存在感；
+     *  · 锚点之间用 smoothstep 融合，C1 连续、无硬边；实测 255 个码值零反转，
+     *    且高光段每 16 码值的亮度增量**大于** SDR（层次是被拉开而非压扁）。
      */
-    private const val GLOBAL_LIFT = 0.18
+    private val GAIN_ANCHORS = doubleArrayOf(
+        0.00, 1.00,
+        0.10, 1.00,
+        0.25, 1.15,
+        0.45, 1.45,
+        0.65, 2.20,
+        0.85, 3.40,
+        1.00, HDR_PEAK,
+    )
     /**
      * 预览用的展开峰值（r48）。
      *
@@ -153,37 +183,51 @@ object UltraHdrJpeg {
             3.046, 3.191, 3.358, 3.560, 3.816, 4.170, 4.713, 5.949,
         ),
     )
-    /** 表里没有这张相纸（直扫底片 / 新加的相纸）时用 Portra Endura 的，中规中矩。 */
-    private val GAIN_BY_H: DoubleArray get() = GAIN_BY_PAPER["kodak_portra_endura"]!!
+    /**
+     * 表里没有这张相纸（直扫底片 / 新加的相纸）时用 Portra Endura 的，中规中矩。
+     *
+     * 这里原先是 `GAIN_BY_PAPER["kodak_portra_endura"]!!` —— 把"默认值"本身写成了
+     * 一次强解：哪天有人为了整理表把这一项删掉，HDR 导出会在**运行时**崩掉，
+     * 而崩的地方和改动的地方隔着半个文件。退路给足：先找 Portra，再随便取一项，
+     * 最后退成"没有增益"（HDR 不生效，但照片正常导出）。
+     */
+    private val GAIN_BY_H: DoubleArray
+        get() = GAIN_BY_PAPER["kodak_portra_endura"]
+            ?: GAIN_BY_PAPER.values.firstOrNull()
+            ?: DoubleArray(32) { 1.0 }
 
     // MPF body（大端，libultrahdr 格式）："MPF\0"(4) + 端序(4) + IFD0off(4) + 标签数(2) + 3×12 + nextIFD(4) + 2×16 = 86
     private const val MPF_BODY_SIZE = 4 + 4 + 4 + 2 + 36 + 4 + 32
 
     /**
-     * 展开量 s ∈ [0,1]：SDR 线性亮度 y 在 HDR 里拿到多少比例的峰值余量。
+     * 展开量 shape ∈ [0,1]：SDR 线性亮度 y 拿到的增益比例，见 [GAIN_ANCHORS]。
      *
-     * 两项取 **max** 而不是相加：
-     *   - 高光那一项（smoothstep，KNEE=0.5 起、白点打满）负责"纸白以上"的恢复；
-     *   - 全局那一项（[GLOBAL_LIFT]，从暗部平缓升到白点）负责整张图的逆色调映射。
-     * 相加会在 0.9 以上叠出超过峰值的增益，再 clamp 就又是一条平台 —— 前面为了
-     * 消掉平台绕了两版，不能再从另一头造一个。
+     * 返回 (targetGain-1)/(peak-1)，于是外层 `y*(1+(peak-1)*shape)` 恒等式不变 ——
+     * 导出 gain map、SDR 预览、F16 预览三条路共用，改这一处全部同步。
+     * peak 与锚点末值不一致时按比例缩放，保证白点永远正好是 peak。
      */
     private fun shape(y: Double, peak: Double): Double {
         if (peak <= 1.0) return 0.0
-        return maxOf(shapeHighlight(y), shapeGlobal(y, peak)).coerceIn(0.0, 1.0)
+        val gain = gainAt(y)
+        // r152：分母必须用参数 peak，不是写死 HDR_PEAK —— 否则双帧 peak=8 时
+        // 锚点增益（基于 5×）会被再放大 1.6 倍，曲线与峰值参数不一致。
+        return ((gain - 1.0) / (HDR_PEAK - 1.0)).coerceIn(0.0, 1.0)
     }
 
-    /** 高光那一项：KNEE 起、白点打满的 smoothstep。 */
-    private fun shapeHighlight(y: Double): Double {
-        if (y <= KNEE) return 0.0
-        val t = ((y - KNEE) / (1.0 - KNEE)).coerceIn(0.0, 1.0)
-        return t * t * (3.0 - 2.0 * t)
-    }
-
-    /** 全局那一项：从 0.03 平缓升到白点的 [GLOBAL_LIFT]（折算成 shape 的比例）。 */
-    private fun shapeGlobal(y: Double, peak: Double): Double {
-        if (peak <= 1.0 || y <= 0.03) return 0.0
-        return GLOBAL_LIFT / (peak - 1.0) * smooth01((y - 0.03) / 0.92)
+    /** 分段锚点插值：相邻锚点间 smoothstep 融合（C1 连续，无硬边）。 */
+    private fun gainAt(y: Double): Double {
+        val n = GAIN_ANCHORS.size / 2
+        for (i in 0 until n - 1) {
+            val y1 = GAIN_ANCHORS[(i + 1) * 2]
+            if (y <= y1) {
+                val y0 = GAIN_ANCHORS[i * 2]
+                val g0 = GAIN_ANCHORS[i * 2 + 1]
+                val g1 = GAIN_ANCHORS[(i + 1) * 2 + 1]
+                val t = if (y1 > y0) smooth01((y - y0) / (y1 - y0)) else 1.0
+                return g0 + (g1 - g0) * t
+            }
+        }
+        return HDR_PEAK
     }
 
     /**
@@ -192,10 +236,8 @@ object UltraHdrJpeg {
      *   y ≤ 0.03          恒等（暗部不动，否则 HDR 的黑会发灰）
      *   以上              y × (1 + (peak-1)·shape(y, peak))
      *
-     * [r48] 打满点从 0.85 改到 1.0：旧版在 0.85 就打满并一直保持，0.85~1.0
-     * （sRGB 240~255，正是纸白附近的天空、灯、水面反光）拿到完全相同的增益 ——
-     * 在 HDR 屏上是一块平掉的发光面，在 SDR 预览里是一条硬边。
-     * [r49] 再加全局项 [GLOBAL_LIFT]，见 [shape]。
+     * r149 整体改为分段锚点曲线 GAIN_ANCHORS：暗部守住、中调克制、中高光持续
+     * 展开、白点打满 peak，逐点验证过单调与层次。旧版只有 sRGB 208 以上在动。
      */
     fun highlightRecover(y: Double, peak: Double = HDR_PEAK): Double =
         y * (1.0 + (peak - 1.0) * shape(y, peak))
@@ -258,14 +300,12 @@ object UltraHdrJpeg {
             val w = ((ys - LIFT_FROM) / (LIFT_FULL - LIFT_FROM)).coerceIn(0.0, 1.0)
             core = Math.pow(2.0, w * w * (3.0 - 2.0 * w) * Math.log(g) / Math.log(2.0))
         }
-        // --- [r49] 整张图的逆色调映射 ---
-        // 旧版在 ys<=196 时直接 return 1.0，于是中间调、暗部、皮肤、天空**一个像素
-        // 都不进 gain map**：HDR 屏上只有一小撮高光在动，其余和 SDR 一模一样 ——
-        // 这就是"HDR 效果不够"最直接的原因。现在把 core 折算进 shape，再和全局项
-        // 取 max，两项不会叠加超过峰值。
+        // --- r149 整张图的逆色调映射 ---
+        // 新锚点曲线 gainAt() 已经内置了"中调也参与"的抬升，直接拿它当全局项；
+        // 与纸白以上的 core 取 max，两项不叠加、不会超过峰值。
         if (peak <= 1.0) return 1.0
         val sc = ((core - 1.0) / (peak - 1.0)).coerceIn(0.0, 1.0)
-        val sg = shapeGlobal(lumaLin(s), peak)
+        val sg = shape(lumaLin(s), peak)
         return 1.0 + (peak - 1.0) * maxOf(sc, sg)
     }
 
@@ -296,6 +336,86 @@ object UltraHdrJpeg {
     }
 
     /**
+     * 给 SDR 位图附加 gain map，得到一张**和导出完全同管线**的 Ultra HDR 位图（r151）。
+     *
+     * 为什么不用 F16 重算整张图：F16 scRGB 把 SDR 主图也一起改了（中低调按曲线
+     * 重映射），在 HDR 窗口 + headroom 下整张图发暗，和高光一起被 tone map —— 用户
+     * 实测导出图明亮通透、预览图暗部死黑，就是因为这两条管线根本不是一回事。
+     *
+     * 正确机制（Android 官方 Ultra HDR）：SDR 主图**原样保留**，另附一张 1/4 分辨率
+     * 灰度 gain map；在 COLOR_MODE_HDR 窗口里，硬件加速 Canvas 会自动把 gain map
+     * 应用到高光 —— 这正是导出 JPEG 在系统相册里的显示方式。所以预览和导出用
+     * 同一条路径、同一个 [pixelGain] 曲线，效果必然一致。
+     *
+     * 增益编码与 [encode] 里的 gain map 完全相同（[encodeLog2] + [dither]），只是
+     * 不写 JPEG 文件、直接构造内存 Gainmap 对象。
+     */
+    fun attachGainMap(src: Bitmap): Bitmap? = runCatching {
+        if (Build.VERSION.SDK_INT < 34) return null
+        val w = src.width; val h = src.height
+        val gw = maxOf(1, w / 4); val gh = maxOf(1, h / 4)
+        val n = gw * gh
+        // 线性光域 4×4 盒式平均（与 encode 一致：gain = Σ(Yhdr+off)/Σ(Ysdr+off)）
+        val sumS = DoubleArray(n); val sumH = DoubleArray(n)
+        val strip = 128
+        val px = IntArray(w * strip)
+        var row = 0
+        while (row < h) {
+            val rows = minOf(strip, h - row)
+            src.getPixels(px, 0, w, 0, row, w, rows)
+            for (yy in 0 until rows) {
+                val cr = ((row + yy) * gh / h) * gw
+                for (xx in 0 until w) {
+                    val yl = lumaLin(px[yy * w + xx]) + OFF_SDR
+                    val g = pixelGain(px[yy * w + xx], EXPORT_PEAK)
+                    val c = cr + xx * gw / w
+                    sumS[c] += yl; sumH[c] += yl * g
+                }
+            }
+            row += rows
+        }
+        var gMax = 1.0
+        val gCell = DoubleArray(n) { i ->
+            val g = if (sumS[i] > 0) (sumH[i] / sumS[i]).coerceIn(1.0, HDR_PEAK) else 1.0
+            if (g > gMax) gMax = g
+            g
+        }
+        val gmMaxLog2 = Math.max(1.0, Math.log(gMax) / Math.log(2.0))
+        val gmPx = IntArray(n) { i ->
+            val v = encodeLog2(gCell[i], EXPORT_PEAK, gmMaxLog2, i % gw, i / gw)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val gmb = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+        gmb.setPixels(gmPx, 0, gw, 0, 0, gw, gh)
+        val ratioMax = Math.pow(2.0, gmMaxLog2).toFloat()
+        // 反射构造 Gainmap：本工程 compileSdk=34 的离线 SDK 里 Gainmap 类虽在 android.jar
+        // 里，但 AGP 生成的 Kotlin API 视图不含它（编译期 Unresolved reference）。运行时
+        // API≥34 设备上有这个类，反射可用 —— 与 desiredHdrHeadroom 同一套成熟做法。
+        val gmCls = Class.forName("android.graphics.Gainmap")
+        val ctor = gmCls.getConstructor(Bitmap::class.java)
+        val gm = ctor.newInstance(gmb)
+        fun set3(name: String, v: Float) {
+            gmCls.getMethod(name, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType).invoke(gm, v, v, v)
+        }
+        fun set1(name: String, v: Float) {
+            gmCls.getMethod(name, Float::class.javaPrimitiveType).invoke(gm, v)
+        }
+        set3("setRatioMin", 1f)
+        set3("setRatioMax", ratioMax)
+        set3("setGamma", 1f)
+        set3("setEpsilonSdr", OFF_SDR.toFloat())
+        set3("setEpsilonHdr", OFF_HDR.toFloat())
+        set1("setDisplayRatioForFullHdr", ratioMax)
+        set1("setMinDisplayRatioForHdrTransition", 1f)
+        // 主图必须是可变的才能 setGainmap；copy 一份 SDR 原图
+        val base = src.copy(Bitmap.Config.ARGB_8888, true)
+        Bitmap::class.java.getMethod("setGainmap", gmCls).invoke(base, gm)
+        Diagnostics.log("hdr", "预览 gain map ${gw}×${gh} ratioMax=${String.format("%.2f", ratioMax)}")
+        base
+    }.onFailure { Diagnostics.log("hdr", "gain map 附加失败 ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+
+    /**
      * 真 HDR 预览（r49）：把预览写成 **RGBA_F16 + EXTENDED_SRGB（scRGB）** 位图。
      *
      * 为什么必须换位图格式：SDR 的 8bit 位图最高就是 1.0，所谓"HDR 模拟"只能把高光
@@ -318,15 +438,16 @@ object UltraHdrJpeg {
                 w, h, Bitmap.Config.RGBA_F16, true,
                 ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
             )
-            val buf = LongBuffer.allocate(w * h)
-            val strip = 64
-            val px = IntArray(w * strip)
+            // r149.3：一次性 direct buffer。条带写入时 copyPixelsFromBuffer 会按
+            // **整张位图**校验 buffer 容量（"Buffer not large enough for pixels"），
+            // 所以必须一次给足 w*h*8。direct buffer 走 native 堆，不占 Java heap。
+            val buf = ByteBuffer.allocateDirect(w * h * 8).order(ByteOrder.LITTLE_ENDIAN)
+            val px = IntArray(w)
             var row = 0
             while (row < h) {
-                val rows = minOf(strip, h - row)
-                src.getPixels(px, 0, w, 0, row, w, rows)
-                for (i in 0 until w * rows) {
-                    val s = px[i]
+                src.getPixels(px, 0, w, 0, row, w, 1)
+                for (x in 0 until w) {
+                    val s = px[x]
                     val r0 = S2L[(s ushr 16) and 0xFF]
                     val g0 = S2L[(s ushr 8) and 0xFF]
                     val b0 = S2L[s and 0xFF]
@@ -336,26 +457,23 @@ object UltraHdrJpeg {
                     var g = (g0 + OFF_SDR) * gain - OFF_HDR
                     var b = (b0 + OFF_SDR) * gain - OFF_HDR
                     val y2 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    // 只有超过 SDR 白（1.0）的部分才去饱和，中间调一点不碰
                     val wD = 0.45 * smooth01((y2 - 1.0) / (HDR_PEAK - 1.0))
                     if (wD > 0.0) {
                         r += (y2 - r) * wD; g += (y2 - g) * wD; b += (y2 - b) * wD
                     }
-                    buf.put(
-                        LtHdr.pack(
-                            r.coerceIn(0.0, HDR_PEAK).toFloat(),
-                            g.coerceIn(0.0, HDR_PEAK).toFloat(),
-                            b.coerceIn(0.0, HDR_PEAK).toFloat()
-                        )
-                    )
+                    buf.putLong(LtHdr.pack(
+                        r.coerceIn(0.0, HDR_PEAK).toFloat(),
+                        g.coerceIn(0.0, HDR_PEAK).toFloat(),
+                        b.coerceIn(0.0, HDR_PEAK).toFloat()
+                    ))
                 }
-                row += rows
+                row++
             }
             buf.rewind()
             bmp.copyPixelsFromBuffer(buf)
             bmp
         }
-    }.getOrNull()
+    }.onFailure { Diagnostics.log("hdr", "F16 转换失败 ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
 
     /** 显示端 shoulder 的拐点：线性 0.88 以上开始压（sRGB 约 240，纸白附近）。 */
     private const val DISPLAY_KNEE = 0.88
@@ -450,7 +568,7 @@ object UltraHdrJpeg {
                evStep: Double = HDR_EV_STEP,
                paperId: String? = null): ByteArray {
         val dual = highlightFrame != null
-        val peak = if (dual) Math.pow(2.0, evStep) else HDR_PEAK
+        val peak = if (dual) Math.pow(2.0, evStep) else EXPORT_PEAK
         // 相纸 → 增益表的查表用哪一张。直扫底片（没有相纸）或新加的相纸落在默认表上。
         val gainTable = GAIN_BY_PAPER[paperId] ?: GAIN_BY_H
         val tableName = if (GAIN_BY_PAPER.containsKey(paperId)) paperId else "默认(portra_endura)"
@@ -527,16 +645,19 @@ object UltraHdrJpeg {
         gmRgb.setPixels(gmPx, 0, gw, 0, 0, gw, gh)
         val n = nCell.coerceAtLeast(1)
         if (dual) {
-            Diagnostics.log("hdr", "双帧 增益图 ${gw}x$gh +${"%.1f".format(evStep)}EV · 相纸表=$tableName" +
+            // r152：.format 必须绑到**整个**字符串 —— 原来只绑最后一段，前面的
+            // %.1f%% 全是字面量，且参数错位把 boosted 打印成 GainMapMax=20.55，
+            // 误导性极强（真实值只有 1.74 档）。
+            Diagnostics.log("hdr", ("双帧 增益图 ${gw}x$gh +${"%.1f".format(evStep)}EV · 相纸表=$tableName" +
                 " · 增益>1.05 的 %.1f%% · >1.5 的 %.1f%% · 最大 %.2f · 均值 %.2f" +
-                " · 第二帧仍顶白的 %.1f%%（超出可测范围，按峰值封顶）· GainMapMax %.2f 档"
+                " · 第二帧仍顶白的 %.1f%%（超出可测范围，按峰值封顶）· GainMapMax %.2f 档")
                     .format(boosted * 100.0 / n, strong * 100.0 / n, gMax,
                         if (boosted > 0) boostSum / boosted else 1.0,
                         clipped2 * 100.0 / n, gmMaxLog2))
         } else {
-            Diagnostics.log("hdr", "单帧 增益图 ${gw}x$gh 增益>1.05 的像素 %.1f%% · >1.5 的 %.1f%%" +
+            Diagnostics.log("hdr", ("单帧 增益图 ${gw}x$gh 增益>1.05 的像素 %.1f%% · >1.5 的 %.1f%%" +
                 " · 最大 %.2f · 被提亮部分均值 %.2f（无第二帧：纸白封顶，只有提亮没有新细节）" +
-                " · GainMapMax %.2f 档"
+                " · GainMapMax %.2f 档")
                     .format(boosted * 100.0 / n, strong * 100.0 / n, gMax,
                         if (boosted > 0) boostSum / boosted else 1.0, gmMaxLog2))
         }

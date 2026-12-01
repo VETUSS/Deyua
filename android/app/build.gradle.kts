@@ -14,8 +14,8 @@ android {
         applicationId = "com.spektra.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 992
-        versionName = "0.8.125-r69"
+        versionCode = 1213
+        versionName = "0.8.348-r171.9.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -69,8 +69,12 @@ dependencies {
     // "本机不支持"。Jetpack 版同一套实现，但只用公开的 MediaMuxer/MediaCodec。
     // 以本地 jar 引入（AAR 的 minSdk=28 会污染 manifest merger，jar 不会）。
     implementation(files("libs/heifwriter.jar"))
-    implementation("androidx.activity:activity-compose:1.9.1")
-    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.activity:activity-compose:1.9.3")
+    // [r115] 2024.06.00 → 2024.09.03（Compose 1.7.3）。
+    // 液态玻璃需要 `androidx.compose.ui.graphics.layer.GraphicsLayer`（1.7 才公开）
+    // 和 `GraphicsLayer.record()` / `drawLayer()` —— 1.6 的旧 GraphicsLayer API
+    // 拿不到「把一块已绘制内容录下来当纹理」的能力，做不出真·背景模糊。
+    implementation(platform("androidx.compose:compose-bom:2024.09.03"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")

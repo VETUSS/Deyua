@@ -1,0 +1,71 @@
+#version 450
+
+// spk_scene_latitude.comp -- RFC-023 Scene Latitude Mapping. Vulkan port of
+// scene_latitude.metal. One pointwise kernel before filming.expose.upsample:
+// a positive scalar gain per pixel on the stop axis, applied to the linear RGB.
+// Arithmetic is line-for-line the Metal kernel and core/latitude_fit.cpp::delta.
+//
+// Bindings (Pipeline::node_scene_latitude): 0 rgb in, 1 p[19], 2 n[1], 3 rgb out.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input  { float value[]; } input_data;
+layout(set = 0, binding = 1, std430) readonly buffer Params { float value[]; } params;
+layout(set = 0, binding = 2, std430) readonly buffer Count  { uint  value[]; } count;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float value[]; } output_data;
+
+layout(push_constant) uniform SpkDispatch { uint base; uint origin; uint read_bias; } spk_pc;
+uint spk_global_index() {
+    return spk_pc.base + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+}
+
+// g_m(D) - D, forms that do not cancel near the knee. Same as Metal.
+float slm_departure(float D, float H, float m) {
+    if (!(D > 0.0)) return 0.0;
+    if (m == 2.0) {
+        float r = sqrt(H * H + D * D);
+        return -(D * D * D) / (r * (H + r));
+    }
+    if (m == 1.0) return -(D * D) / (H + D);
+    return D * (H / pow(pow(H, m) + pow(D, m), 1.0 / m) - 1.0);
+}
+
+void main() {
+    uint i = spk_global_index();
+    if (i >= count.value[0]) return;
+    float r = input_data.value[3u * i], g = input_data.value[3u * i + 1u], b = input_data.value[3u * i + 2u];
+    float cr = max(r, 0.0), cg = max(g, 0.0), cb = max(b, 0.0);
+
+    float v;
+    uint norm = uint(params.value[6]);
+    if (norm == 1u) v = params.value[7] * cr + params.value[8] * cg + params.value[9] * cb;
+    else if (norm == 2u) v = max(cr, max(cg, cb));
+    else {
+        float s2 = cr * cr + cg * cg + cb * cb;
+        v = s2 > 0.0 ? (cr * cr * cr + cg * cg * cg + cb * cb * cb) / s2 : 0.0;
+    }
+
+    float k = 1.0;
+    if (v > 0.0 && !isinf(v) && !isnan(v)) {
+        float n_ref = params.value[10];
+        float E = clamp(log2(max(v, n_ref * exp2(-24.0)) / n_ref), -24.0, 24.0);
+        float d = 0.0;
+        float Kh = params.value[0], Hh = params.value[1];
+        float Ks = params.value[2], Hs = params.value[3];
+        if (params.value[13] > 0.0) {
+            uint w = uint(params.value[11]), h = uint(params.value[12]);
+            float along = w >= h
+                ? (float(i % w) + 0.5) / float(w)
+                : (float(i / w) + params.value[18] + 0.5) / float(h);
+            if (along >= params.value[13]) {
+                Kh = params.value[14]; Hh = params.value[15];
+                Ks = params.value[16]; Hs = params.value[17];
+            }
+        }
+        if (Hh > 0.0 && E > Kh) d = slm_departure(E - Kh, Hh, params.value[4]);
+        else if (Hs > 0.0 && E < Ks) d = -slm_departure(Ks - E, Hs, params.value[4]);
+        if (d > 0.0) { float L = params.value[5]; d = d * L / sqrt(L * L + d * d); }
+        k = clamp(exp2(d), exp2(-30.0), exp2(30.0));
+        }
+    output_data.value[3u * i] = r * k;
+    output_data.value[3u * i + 1u] = g * k;
+    output_data.value[3u * i + 2u] = b * k;
+}

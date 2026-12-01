@@ -51,7 +51,7 @@ internal object Pcm {
      * 在部分机型上 setBufferSizeInBytes 会直接失败 —— 然后就是"观片台没声音"，
      * 而且失败是静默的，最难查。流模式只按 250 ms 的缓冲滚动写，多大都能播。
      */
-    fun play(ctx: Context, pcm: ShortArray, sr: Int = SR) {
+    fun play(ctx: Context, pcm: ShortArray, sr: Int = SR, sonification: Boolean = false) {
         val minBuf = AudioTrack.getMinBufferSize(
             sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(sr / 4 * 2)
@@ -59,7 +59,13 @@ internal object Pcm {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        // 快门走系统"音效"流：它跟着铃声/通知音量，而不是媒体音量。
+                        // 之前一律用 USAGE_MEDIA，媒体音量压到 0 时快门就彻底没声了
+                        // （用户报的"快门声直接变成没有了"，一半是这个）。
+                        .setUsage(
+                            if (sonification) AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+                            else AudioAttributes.USAGE_MEDIA
+                        )
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build()
                 )

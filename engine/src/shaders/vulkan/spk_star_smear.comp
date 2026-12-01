@@ -1,0 +1,88 @@
+#version 450
+
+// [r101] 星芒的单条射线：沿一条线做**双向指数拖尾**。
+//
+// 星芒是衍射，不是高斯扩散 —— 沿射线方向的强度是 exp(-r / L)，中心一处尖、
+// 尾巴拖得很长；横跨射线的方向极窄。所以它不能用 IIR/FIR 的高斯核做：高斯在
+// 核尺度上就把能量摊平了，射线会变成一条淡而均匀的光带。这里的递推
+//
+//     y[i] = x[i] + a * y[i-1],      a = exp(-1 / L)
+//
+// 的正向解恰好就是 x[i] + a x[i-1] + a^2 x[i-2] + ... —— 一个单侧指数尾。
+// 反向再扫一遍，两侧都有了，两条尾巴取平均就是核 a^|r|（中心正好等于 x）：
+//
+//     out[i] = (f[i] + b[i]) / 2
+//
+// 一条线一个 invocation（和 spk_iir_df_acc 一样的分工），所以整帧是 O(N)，
+// 与 L 无关：拉多长的射线都是同一趟。
+//
+// [r101] 为什么必须先减掉一个"本行亮度"再用它做递推：
+//
+// a^|r| 的核和是 (1+a)/(1-a) —— L = 86 px 时是 343。r99 的写法把这张核直接
+// 乘上系数加到原图上，等于把整幅图连亮度带**直流量**一起放大了 343 倍：一张
+// 平均 0.05 的片子会变成 5.0，全白。所以 r99/r100 的星芒"一开就过曝、拖到最小
+// 也过曝"，拖的只是系数，直流增益一直摆在那儿。
+//
+// 屏幕上该看见的是"亮点长出细线"，不是"整幅变亮"。而直流量恰恰是**不该产生
+// 射线**的那一部分：一整片亮天空、一堵白墙，没有理由在中间长出一条线。所以
+// 每条线先量一个自身的亮度水平（均值），把低于 `knee × 均值` 的部分全部按 0
+// 处理，再做递推。这样：
+//
+//   · 均匀或缓变的一大片亮面 → x - knee*mean <= 0 → 一条射线都不长，整幅亮度不变；
+//   · 点光源（太阳、灯泡、水面反光）→ 远高于本行均值 → 满幅长出十字射线；
+//   · 结果与画面整体曝光无关（拐点跟着本行均值走），换一张片子不用重调。
+//
+// 一次只做一个方向；水平与垂直两条各调一次，host 侧相加就是十字星芒。
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float value[]; } image_data;
+layout(set = 0, binding = 1, std430) buffer Output { float value[]; } output_data;
+layout(set = 0, binding = 2, std430) readonly buffer Meta { uint value[]; } meta;
+// tail.value[0] = a = exp(-1/L)，tail.value[1] = 拐点倍数（相对本行均值）
+layout(set = 0, binding = 3, std430) readonly buffer Tail { float value[]; } tail;
+
+// vulkan_gpu.cpp folds a dispatch past maxComputeWorkGroupCount[0] into rows of
+// workgroups; this is the 1D index it means.
+layout(push_constant) uniform SpkDispatch { uint base; uint origin; uint read_bias; } spk_pc;
+uint spk_global_index() {
+    return spk_pc.base + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+}
+
+void main() {
+    uint gid = spk_global_index();
+    uint height = meta.value[0], width = meta.value[1], axis = meta.value[2];
+    uint threads = axis == 0u ? width * 3u : height * 3u;
+    if (gid >= threads) return;
+
+    uint line = gid / 3u, channel = gid % 3u;
+    uint length = axis == 0u ? height : width;
+    uint stride = axis == 0u ? width * 3u : 3u;
+    uint base = axis == 0u ? line * 3u + channel : line * width * 3u + channel;
+    float a = tail.value[0];
+    float knee = tail.value[1];
+
+    // 本行的亮度水平。只用这一行自己的像素，所以不需要额外的 pass，也不会把
+    // 别处的亮部算进来。`length` 至少是 1（调用方保证），不会除零。
+    float sum = 0.0;
+    for (uint i = 0u; i < length; ++i) sum += image_data.value[base + i * stride];
+    float cut = knee * (sum / float(length));
+
+    // Forward: 0 to length-1. The recurrence seeds at 0, so a ray simply stops
+    // at the frame edge instead of wrapping -- a star filter's rays are cut off
+    // by the frame, they do not bounce off it.
+    float acc = 0.0;
+    for (uint i = 0u; i < length; ++i) {
+        uint idx = base + i * stride;
+        float x = max(image_data.value[idx] - cut, 0.0);
+        acc = x + a * acc;
+        output_data.value[idx] = acc;
+    }
+    // Backward, averaging the two tails: the two sweeps together are the
+    // symmetric kernel a^|r| with out[centre] == x.
+    acc = 0.0;
+    for (uint i = length; i > 0u; --i) {
+        uint idx = base + (i - 1u) * stride;
+        float x = max(image_data.value[idx] - cut, 0.0);
+        acc = x + a * acc;
+        output_data.value[idx] = 0.5 * (output_data.value[idx] + acc);
+    }
+}

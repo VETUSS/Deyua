@@ -123,7 +123,7 @@ fun OverscanFrameEditor(
 
     val tm = rememberTextMeasurer()
     val ink = remember {
-        TextStyle(color = Color(0xBFE9E7E1), fontSize = 7.sp, fontWeight = FontWeight.Medium)
+        TextStyle(color = Color(0xBFE9E7E1), fontSize = 11.sp, fontWeight = FontWeight.Medium)
     }
     val head = if (stockLabel.isBlank()) "DEYVA 400" else stockLabel.uppercase()
     val textA = remember(format, head) {
@@ -160,7 +160,7 @@ fun OverscanFrameEditor(
                         Text("取景", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         Text(
                             "${osFormatLabel(format)} · 整屏拖动 · 双指缩放",
-                            color = Dv.label3, fontSize = 10.sp
+                            color = Dv.label3, fontSize = 11.sp
                         )
                     }
                     Spacer(Modifier.weight(1f))
@@ -270,7 +270,7 @@ fun OverscanFrameEditor(
                 Column(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp)) {
                     Text(
                         "片幅",
-                        color = Dv.label3, fontSize = 10.5.sp,
+                        color = Dv.label3, fontSize = 11.sp,
                         modifier = Modifier.padding(start = 16.dp, bottom = 5.dp)
                     )
                     // 每张卡片直接画出该片幅的片子：门多大、留多少边、有没有齿孔，
@@ -298,7 +298,7 @@ fun OverscanFrameEditor(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "画面可拖到片门之外 · 双指任意位置缩放 · 缩到最小即铺满片门",
-                        color = Dv.label3, fontSize = 10.5.sp,
+                        color = Dv.label3, fontSize = 11.sp,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -328,6 +328,14 @@ internal fun osGateMm(format: String): Pair<Float, Float> = when (format) {
     "120_6x9" -> 84f to 56f
     "120_6x12" -> 112f to 56f
     "120_6x17" -> 168f to 56f
+    // [r112] 电影画幅。以前这里没有分支，五种摄影机负片全落进 else，被当成 135 的
+    // 36.25×24.3 —— 取景台给 Super 16 画的框是 3:2，成片却是 16:9，门洞位置全错。
+    // 数值与 MainActivity.osGateRatio 用的是同一组（SMPTE 149/109/BH-1866/145）。
+    "8_super" -> 5.79f to 4.01f
+    "16_super" -> 12.35f to 7.50f
+    "35_4perf" -> 24.89f to 18.67f
+    "65_5perf" -> 52.63f to 23.01f
+    "65_15perf" -> 70.41f to 52.63f
     else -> 36.25f to 24.3f
 }
 
@@ -336,6 +344,12 @@ internal fun osGateAcrossMm(format: String): Float = when (format) {
     "135_half", "135_xpan" -> 24f
     "110" -> 13f
     "aps" -> 16.7f
+    // 电影负片：跨片宽的那一边是画格的"高"（65mm 15 孔除外 —— 它横着走）
+    "8_super" -> 4.01f
+    "16_super" -> 7.50f
+    "35_4perf" -> 24.89f
+    "65_5perf" -> 23.01f
+    "65_15perf" -> 52.63f
     else -> if (osIs120(format)) 56f else 24.3f
 }
 
@@ -350,6 +364,9 @@ internal fun osFilmMm(format: String): Float = when {
     osIs120(format) -> 61f
     format == "110" -> 16f
     format == "aps" -> 24f
+    format == "8_super" -> 8f
+    format == "16_super" -> 16f
+    format == "65_5perf" || format == "65_15perf" -> 65f
     else -> 35f
 }
 
@@ -363,6 +380,10 @@ internal fun osAlongMm(format: String): Float = when {
     format == "135_half" -> 0.45f
     format == "110" -> 0.45f
     format == "aps" -> 3.6f
+    // 电影摄影机的片基比 135 窄，边留 0.9 会把齿孔带切掉一半
+    format == "8_super" -> 0.35f
+    format == "16_super" -> 0.6f
+    format == "65_5perf" || format == "65_15perf" -> 1.6f
     else -> 0.9f
 }
 
@@ -382,9 +403,17 @@ internal fun osVertical(format: String, picLandscape: Boolean): Boolean {
     return abs(picW - across) < abs(picH - across)
 }
 
+/**
+ * 片边面板与取景台共用的片幅清单（[r112]）。
+ *
+ * 以前这里是 12 项，Panels 里另写了一份 17 项 —— 于是"片边"面板能选 Super 8 /
+ * Super 16 / 35mm 4P / 65mm 5P / 65mm 15P，取景台和"复制上一张片边"却认不出这五个 id，
+ * 落到 else 当成 135。现在只有这一份清单，另一个调用点直接读它。
+ */
 internal fun osFormatList(): List<String> = listOf(
     "135", "135_half", "135_xpan", "110", "aps",
-    "120_645", "120_6x6", "120_6x7", "120_6x8", "120_6x9", "120_6x12", "120_6x17"
+    "120_645", "120_6x6", "120_6x7", "120_6x8", "120_6x9", "120_6x12", "120_6x17",
+    "8_super", "16_super", "35_4perf", "65_5perf", "65_15perf",
 )
 
 internal fun osFormatShort(format: String): String = when (format) {
@@ -399,6 +428,11 @@ internal fun osFormatShort(format: String): String = when (format) {
     "120_6x9" -> "6×9"
     "120_6x12" -> "6×12"
     "120_6x17" -> "6×17"
+    "8_super" -> "S8"
+    "16_super" -> "S16"
+    "35_4perf" -> "4P"
+    "65_5perf" -> "5P"
+    "65_15perf" -> "15P"
     else -> "135"
 }
 
@@ -422,13 +456,24 @@ internal fun osFormatOfShort(short: String): String? = when (short) {
     "6×9" -> "120_6x9"
     "6×12" -> "120_6x12"
     "6×17" -> "120_6x17"
+    "S8" -> "8_super"
+    "S16" -> "16_super"
+    "4P" -> "35_4perf"
+    "5P" -> "65_5perf"
+    "15P" -> "65_15perf"
     else -> null
 }
 
-/** 顶栏那句：一眼看清现在选的是哪个模板 */
+/** 顶栏那句 / 面板那一行：一眼看清现在选的是哪个模板 */
 internal fun osFormatLabel(format: String): String = when (format) {
     "110" -> "110 13×17"
     "aps" -> "APS 16.7×30"
+    // [r112] 电影负片不套"135 xxx"那层前缀 —— 它们是摄影机片，不是 35mm 照相片。
+    "8_super" -> "Super 8"
+    "16_super" -> "Super 16"
+    "35_4perf" -> "35mm 4P"
+    "65_5perf" -> "65mm 5P"
+    "65_15perf" -> "65mm 15P"
     else -> when {
         osIs120(format) -> "120 ${osFormatShort(format)}"
         format == "135" -> "135"
@@ -574,7 +619,7 @@ private fun FormatCard(
         Text(
             osFormatShort(format),
             color = if (selected) Orange else Dv.label1,
-            fontSize = 10.sp, fontWeight = FontWeight.Medium,
+            fontSize = 11.sp, fontWeight = FontWeight.Medium,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp)
         )
     }

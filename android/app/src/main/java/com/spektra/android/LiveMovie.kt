@@ -76,6 +76,27 @@ object LiveMovie {
     private const val MAX_VIDEO = 1440
 
     /**
+     * 实况照片的两种时长。
+     *
+     * 微信朋友圈的实况照片只走 3 秒（Apple Live Photo 就是这个长度，安卓各家相机的
+     * 动态照片实测 2.99～3.0 秒），超了整张退回静态封面。可是"为了合规把 5.6 s 裁成
+     * 3 s"是错的：裁掉的那一头正好是对焦、快门、反光镜 —— 剩下的只有黑场和静止，
+     * 用户看到的就是"3 秒版没有动画"。
+     *
+     * 所以实况这边不裁，走 [LiveFx.Warp]：把 5.6 s 的**叙事**重新编排进 3.0 s，
+     * 节拍一个不少。要不要压进 3 秒由用户在「实况时长」里选（见 LiveStudio），
+     * 默认微信 3 秒，另一档是完整 5.6 秒（相册、系统分享、其他平台都吃得下）。
+     */
+    data class LiveLength(val id: String, val label: String, val wechat: Boolean) {
+        companion object {
+            val LIST = listOf(
+                LiveLength("wechat", "微信 3 秒", true),
+                LiveLength("full", "完整 5.6 秒", false),
+            )
+        }
+    }
+
+    /**
      * OPPO 相册的"暗号"：Exif `UserComment` 里的 `oplus_8388608`。
      *
      * 大小写踩过两次：r63 写小写、r64 改成大写（当时以为固件是逐字节比较）。实测跑通的
@@ -99,6 +120,9 @@ object LiveMovie {
 
     /**
      * @param livePhoto true → 存成动态照片（JPEG + MP4）；false → 存成 MP4 视频
+     * @param warp 实况照片的时间轴重映射。null = 按 [seconds] 原样铺开（独立视频、
+     *   以及用户选了「完整 5.6 秒」的实况）。非 null 时视频长度变成 [LiveFx.Warp.seconds]，
+     *   帧和声音都按映射取 —— 视频是长的还是短的，叙事都是完整的那一镜。
      * @param gate 成片里门洞的位置（[LiveFx.gateFracFor]）：取景器动画只看门洞里的像，
      *   最后一帧才把带片边的那张成片整张放出来。null = 这张没开片边。
      * @param onProgress 0…1，回调在编码线程上，调用方自己切主线程
@@ -106,6 +130,7 @@ object LiveMovie {
     fun export(
         ctx: Context, photo: Bitmap, style: Int, seed: Int,
         quality: Quality, seconds: Float = LiveFx.LOOP, livePhoto: Boolean,
+        warp: LiveFx.Warp? = null,
         gate: RectF? = null,
         metaLine: String = "", onProgress: (Float) -> Unit = {},
         shouldStop: () -> Boolean = { false },
@@ -119,8 +144,22 @@ object LiveMovie {
             val videoEdge = minOf(stillEdge, MAX_VIDEO)
             val v = fitEven(photo.width, photo.height, videoEdge)
 
+            // 输出时长与取帧方式：独立视频 / 完整实况都是恒等映射，微信实况是重映射。
+            val useWarp = if (livePhoto) warp else null
+            val outSec = useWarp?.seconds ?: seconds
+            val srcAt: (Float) -> Float = if (useWarp != null) ({ useWarp.srcOf(it) }) else ({ it })
+            // 封面时刻：**这段视频里**成片出现的位置。写 0 会让相册在开头取帧，拿到的是
+            // 取景器那一格；微信那条链路上，封面时刻不对还会顺带被判"格式不标准"。
+            val stillAt = if (useWarp != null) useWarp.outOf(LiveFx.STILL_AT) else LiveFx.STILL_AT
+            val stillUs = (
+                stillAt.coerceIn(0f, (outSec - 1f / FPS).coerceAtLeast(0f)) * 1_000_000f
+                ).toInt()
+
             tmp = File(ctx.cacheDir, "live_${System.currentTimeMillis()}.mp4")
-            val encoded = encodeMp4(ctx, photo, style, seed, v.first, v.second, seconds, tmp, gate, onProgress, shouldStop)
+            val encoded = encodeMp4(
+                ctx, photo, style, seed, v.first, v.second, outSec, tmp, gate,
+                onProgress, shouldStop, srcAt = srcAt,
+            )
             if (!encoded.ok) return encoded
 
             val hasSound = encoded.detail == "aac"
@@ -130,12 +169,12 @@ object LiveMovie {
 
             if (!livePhoto) {
                 val uri = saveVideo(ctx, tmp, "Deyva_Live_$stamp.mp4")
-                    ?: return Result(false, "写入相册失败（存储空间或权限）")
-                Diagnostics.log("live", "视频已保存 ${v.first}x${v.second} ${seconds}s ${uri}")
+                    ?: return Result(false, "写入相册失败，请检查存储空间或权限")
+                Diagnostics.log("live", "视频已保存 ${v.first}x${v.second} ${outSec}s ${uri}")
                 val capped = stillEdge > videoEdge
                 return Result(true, "视频已保存到相册",
                     uri.toString(),
-                    "${v.first}×${v.second} · ${"%.1f".format(seconds)} 秒$soundNote" +
+                    "${v.first}×${v.second} · ${"%.1f".format(outSec)} 秒$soundNote" +
                         if (capped) "（视频按 ${videoEdge} px 长边编码，保证速度与体积）" else "")
             }
 
@@ -153,22 +192,28 @@ object LiveMovie {
             val mp4 = tmp.readBytes()
             val jpeg = bos.toByteArray()
             // 布局是统一的（见 [attachMotionPhoto]）：XMP 在前、116 字节 Exif 在后，无 MPF。
-            // 主图时刻真机写 0，靠"文件末尾 − 视频长度"定位，所以不再需要 STILL_AT。
-            val out = attachMotionPhoto(jpeg, mp4, s.first, s.second)
+            // 视频起点靠"文件末尾 − 视频长度"回推；主图时刻写的是**这一段里**成片出现的
+            // 位置（1.8 s），相册取封面时拿到的就是成片，而不是取景器那一格。
+            val out = attachMotionPhoto(jpeg, mp4, s.first, s.second, stillUs)
             // 写完立刻把自己写的字节读回来核一遍：相册认不认最终取决于文件里到底有什么，
             // 而这一行是唯一能随日志回传、又不必让用户发原件的证据。
             // 视频起点是**拼接后**的 JPEG 部分长度（jpeg.size + xmp + exif），拿原始
             // jpeg.size 去算会从 JPEG 正文里开始解析 box 链。
-            val check = audit(out, out.size - mp4.size, mp4.size)
-            val uri = saveImage(ctx, out, "$baseName.jpg")
-                ?: return Result(false, "写入相册失败（存储空间或权限）")
+            val check = audit(out, out.size - mp4.size, mp4.size, stillUs)
+            // MVIMG_ 是 Google 给动态照片的命名约定：部分相册（小米、三星、Google 相册）
+            // 会先按文件名认一次，认到了再去读 XMP。改名不改内容，但对第三方合成出来的
+            // 文件是白拿的一层兼容，所以实况照片带上它；独立视频不加。
+            val uri = saveImage(ctx, out, "MVIMG_$baseName.jpg")
+                ?: return Result(false, "写入相册失败，请检查存储空间或权限")
             Diagnostics.log(
                 "live", "动态照片已保存 ${s.first}x${s.second} jpeg=${out.size} mp4=${mp4.size}" +
-                    " layout=unified comment=$TOKEN" +
+                    " len=${"%.1f".format(outSec)}s" +
+                    (if (useWarp != null) " warp=[${useWarp.speeds()}]" else " warp=none") +
+                    " still=${stillUs}us layout=unified comment=$TOKEN" +
                     (if (metaLine.isBlank()) "" else " meta=$metaLine") + " $check $uri"
             )
             return Result(true, "动态照片已保存到相册", uri.toString(),
-                "${s.first}×${s.second} · ${"%.1f".format(seconds)} 秒$soundNote · ${fmtSize(out.size)}")
+                "${s.first}×${s.second} · ${"%.1f".format(outSec)} 秒$soundNote · ${fmtSize(out.size)}")
         } catch (e: Exception) {
             Diagnostics.log("live", "导出异常 ${e.message}")
             return Result(false, "导出失败：${e.message}")
@@ -251,17 +296,32 @@ object LiveMovie {
         fun audioRest() = audioUpTo(Long.MAX_VALUE)
     }
 
+    /**
+     * @param seconds 输出视频的长度（秒）。帧号 i 对应输出时刻 i / FPS。
+     * @param srcAt 输出时刻 → 原动画时间轴上的时刻。独立视频是恒等映射；实况照片走
+     *   [LiveFx.Warp]，于是"3 秒里跑完整叙事"和"5.6 秒原样"用的是同一段代码，
+     *   只有这个函数不一样。画面和声音都按它取样，声画才对得上。
+     */
     private fun encodeMp4(
         ctx: Context, photo: Bitmap, style: Int, seed: Int, w: Int, h: Int, seconds: Float,
         out: File, gate: RectF?, onProgress: (Float) -> Unit, shouldStop: () -> Boolean,
+        srcAt: (Float) -> Float = { it },
     ): Result {
         val total = (seconds * FPS).toInt().coerceAtLeast(1)
         // 音轨按场景分：取景器是快门（落在 CUT），观片台是灯箱开灯（落在 LIGHT_ON 前 0.14 s）。
         // r58 之前两个场景共用快门声 —— 观片台里那声"咔"砸在曝光回落中间，既不同步也不对题。
         // 编不出来（个别机型没有 AAC 编码器）就退化成无声视频，不能因为一个声音让整条导出失败。
-        val pcm = if (style == LiveFx.PRINT) LightboxSound.clip(ctx, seconds)
-        else ShutterSound.clip(ctx, seconds)
-        val audio = runCatching { encodeAac(pcm, Pcm.SR) }.getOrNull()
+        //
+        // 声音也要跟着 srcAt 走：3 秒版是变速的，快门事件落在**输出轴**的 0.64 s。
+        // 若仍按原速播那 3 秒音频，快门声会在 1.567 s 处响 —— 画面早就出片了。
+        // 所以整段原声先按 [LiveFx.LOOP] 编好，再逐样本按同一个映射重采样。
+        val pcmAll = if (style == LiveFx.PRINT) LightboxSound.clip(ctx, LiveFx.LOOP)
+        else ShutterSound.clip(ctx, LiveFx.LOOP)
+        val pcm = resample(pcmAll, seconds, srcAt)
+        // 重采样后如果**根本没有声音事件**（个别片幅下快门声落在窗口外），就不要挂一条
+        // 全零的 AAC 轨 —— 既白占体积，也少一个让微信挑刺的由头。
+        val silent = pcm.all { it == 0.toShort() }
+        val audio = if (silent) null else runCatching { encodeAac(pcm, Pcm.SR) }.getOrNull()
         var codec: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var mux: Mux? = null
@@ -309,7 +369,8 @@ object LiveMovie {
 
             for (i in 0 until total) {
                 if (shouldStop()) return Result(false, "已取消")
-                val t = i.toFloat() / FPS
+                // 画面按整条时间轴取：截段只是"少画前面几秒"，不是把动画从头再放一遍。
+                val t = srcAt(i.toFloat() / FPS)
                 LiveFx.draw(canvas, w, h, style, t, photo, seed, gate)
                 bmp.getPixels(argb, 0, w, 0, 0, w, h)
                 val pts = i * frameUs
@@ -368,6 +429,29 @@ object LiveMovie {
             runCatching { codec?.release() }
             if (mux?.started == true) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
+        }
+    }
+
+    /**
+     * 按 [srcAt] 把原声重采样到 [outSec] 秒。
+     *
+     * 线性插值而不是取最近样本：3× 加速段里最近邻会把 48 kHz 抽成 16 kHz，快门那一下
+     * 的瞬态会被抽成"咔咔"两下。插值多一次乘加，代价可以忽略。
+     */
+    private fun resample(pcm: ShortArray, outSec: Float, srcAt: (Float) -> Float): ShortArray {
+        val sr = Pcm.SR
+        val n = (outSec * sr).toInt().coerceAtLeast(1)
+        if (pcm.isEmpty()) return ShortArray(n)
+        val last = pcm.size - 1
+        return ShortArray(n) { i ->
+            val src = srcAt(i.toFloat() / sr) * sr
+            val k = src.toInt()
+            if (k >= last) pcm[last]
+            else if (k <= 0) pcm[0]
+            else {
+                val f = src - k
+                (pcm[k] * (1f - f) + pcm[k + 1] * f).toInt().coerceIn(-32768, 32767).toShort()
+            }
         }
     }
 
@@ -560,19 +644,24 @@ object LiveMovie {
      *     小写 `oplus_8388608\0`。原先自建的是 UNDEFINED 类型 + 8 字节字符集前缀 +
      *     大写 O —— 三样都和实测模板不一样。
      *
-     * XMP 只写新式字段（`GCamera:MotionPhoto*` + `Container:Directory`），不写
-     * `MicroVideo*`：真机产物没有；而小米从 HyperOS 3 起也已改为只要 XMP 规范就认。
-     * 时间戳一律写 0、Primary 的 `Item:Length` 也写 0 —— 读取方按"文件末尾 − 视频长度"
-     * 回推视频起点，静图长度和中间填充都不参与定位，所以不必回填长度、也不会陷入
-     * "改一个字符长度又变"的回填死循环。
+     * XMP 写**两套**字段：新式的 `GCamera:MotionPhoto*` + `Container:Directory`，
+     * 以及老式的 `GCamera:MicroVideo*`。r67 起我们只写新式那一套（理由是真机产物里
+     * 没有旧字段），相册是认的；但**微信不认** —— 它读的仍是 MicroVideo 那一组偏移。
+     * 两套同时写是 Google 官方解析器允许的（多余字段被忽略），MotionPhotoConverter
+     * 等工具也是这么做的，所以对相册没有副作用，对微信是必需项。
+     *
+     * Primary 的 `Item:Length` 仍写 0：读取方按"文件末尾 − 视频长度"回推视频起点，
+     * 静图长度和中间填充都不参与定位，所以不必回填长度、也不会陷入"改一个字符长度
+     * 又变"的回填死循环。`Item:Padding` 两条都显式写 0（有些解析器缺这个属性就
+     * 直接判"格式不完整"）。
      *
      * @param width 静图宽高，回填进 Exif 模板的 ImageWidth / ImageLength
      */
     private fun attachMotionPhoto(
-        jpeg: ByteArray, mp4: ByteArray, width: Int, height: Int,
+        jpeg: ByteArray, mp4: ByteArray, width: Int, height: Int, stillUs: Int,
     ): ByteArray {
         val ins = jfifEndOffset(jpeg)
-        val body = splice(jpeg, ins, xmpSegment(mp4.size), oppoExif(width, height))
+        val body = splice(jpeg, ins, xmpSegment(mp4.size, stillUs), oppoExif(width, height))
         val out = ByteArray(body.size + mp4.size)
         System.arraycopy(body, 0, out, 0, body.size)
         System.arraycopy(mp4, 0, out, body.size, mp4.size)
@@ -591,12 +680,12 @@ object LiveMovie {
      *  3. Exif 里有暗号；
      *  4. XMP 有 `GCamera:MotionPhoto="1"`、Primary / MotionPhoto 两项、`VideoLength`；
      *  5. `JPEG 长度 + 视频长度 = 文件总长`；
-     *  6. 没有多余的 MPF 段、没有 `MicroVideo*` 旧字段。
+     *  6. 没有多余的 MPF 段；`MicroVideo*` 与 `Item:Padding` 都在（微信那一组判据）。
      *
      * 另外把尾部 MP4 的 box 链记下来（`moov` 在 `mdat` 之后是 MediaMuxer 的默认行为，
      * 只记录不判错，但位置本身有诊断价值）。
      */
-    private fun audit(j: ByteArray, jpegLen: Int, videoLen: Int): String {
+    private fun audit(j: ByteArray, jpegLen: Int, videoLen: Int, stillUs: Int): String {
         val bad = ArrayList<String>(3)
         val segs = ArrayList<String>(3)
         var xmp: String? = null
@@ -642,7 +731,11 @@ object LiveMovie {
             if (!xmp.contains("Item:Semantic=\"Primary\"")) bad.add("无Primary项")
             if (!xmp.contains("Item:Semantic=\"MotionPhoto\"")) bad.add("无MotionPhoto项")
             if (!xmp.contains("OpCamera:VideoLength=\"$videoLen\"")) bad.add("VideoLength≠$videoLen")
-            if (xmp.contains("MicroVideo")) bad.add("含MicroVideo旧字段")
+            // 微信读的是这一组；缺一项它就按"格式不标准"退回静态图。
+            if (!xmp.contains("GCamera:MicroVideo=\"1\"")) bad.add("无MicroVideo")
+            if (!xmp.contains("GCamera:MicroVideoOffset=\"$videoLen\"")) bad.add("MicroVideoOffset≠$videoLen")
+            if (!xmp.contains("GCamera:MicroVideoPresentationTimestampUs=\"$stillUs\"")) bad.add("封面时刻≠$stillUs")
+            if (!xmp.contains("Item:Padding=\"0\"")) bad.add("无Padding")
         }
         if (jpegLen + videoLen != j.size) bad.add("长度不自洽")
 
@@ -787,7 +880,7 @@ object LiveMovie {
      * 视频那一条**不写 `Item:Padding`** —— 真机的 MotionPhoto 项也没有这个属性，
      * 它的长度是按隐式填充算的；我们按"末尾 − 长度"定位，写不写都不影响，就照真机。
      */
-    private fun xmpSegment(videoLen: Int): ByteArray {
+    private fun xmpSegment(videoLen: Int, stillUs: Int): ByteArray {
         val x = """<x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about=""
@@ -797,8 +890,12 @@ object LiveMovie {
     xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
    GCamera:MotionPhoto="1"
    GCamera:MotionPhotoVersion="1"
-   GCamera:MotionPhotoPresentationTimestampUs="0"
-   OpCamera:MotionPhotoPrimaryPresentationTimestampUs="0"
+   GCamera:MotionPhotoPresentationTimestampUs="$stillUs"
+   GCamera:MicroVideo="1"
+   GCamera:MicroVideoVersion="1"
+   GCamera:MicroVideoOffset="$videoLen"
+   GCamera:MicroVideoPresentationTimestampUs="$stillUs"
+   OpCamera:MotionPhotoPrimaryPresentationTimestampUs="$stillUs"
    OpCamera:MotionPhotoOwner="oplus"
    OpCamera:OLivePhotoVersion="2"
    OpCamera:VideoLength="$videoLen">
@@ -808,7 +905,7 @@ object LiveMovie {
       <Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/>
      </rdf:li>
      <rdf:li rdf:parseType="Resource">
-      <Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="$videoLen"/>
+      <Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="$videoLen" Item:Padding="0"/>
      </rdf:li>
     </rdf:Seq>
    </Container:Directory>

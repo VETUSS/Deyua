@@ -1,8 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Deyva" parent="android:Theme.Material.NoActionBar">
+    <!--
+      r121：父主题从 Dark Material 换成 Light，系统栏全部透明。
+
+      两个理由：
+      1. 界面翻成米白之后，系统栏如果还按深色画，顶上会压出一条黑带（真机上
+         就是这样：状态栏一整条黑，下面是米白，像两块不同的屏拼起来）。
+      2. Light 主题让系统组件的默认前景色（输入框光标、选择手柄、CursorDrawable）
+         跟着变深 —— 深色主题下它们在米白背景上几乎看不见。
+    -->
+    <style name="Theme.Deyva" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/deyva_root</item>
         <item name="android:statusBarColor">@color/deyva_root</item>
         <item name="android:navigationBarColor">@color/deyva_root</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>

@@ -42,10 +42,28 @@ import androidx.compose.ui.unit.dp
  * 权限缺失 / 设备无马达时静默降级，绝不抛异常（老机器上 VIBRATOR_SERVICE 可能为 null）。
  */
 object Haptics {
+    /**
+     * 四档触觉（r107 重排）。
+     *
+     * 以前名义上也是四档，但 `warn` 和 `detent` 在 API 29+ **映射到同一个效果**
+     * （都是 EFFECT_CLICK）—— 也就是说"危险操作更重"这件事从来没实现过，删照片和
+     * 卡进档位震感完全相同。四档必须选四个真能分辨的系统效果：
+     *
+     * | 语义 | 效果 | 用在 |
+     * |---|---|---|
+     * | [tick]   | EFFECT_TICK        | 选中、跨档 —— 最轻，只表示"收到了" |
+     * | [detent] | EFFECT_CLICK       | 卡进档位（回位、tap 定位）—— 比 tick 实 |
+     * | [edge]   | 18ms @ 180 幅度     | 撞到值域端点 —— 短而实，是"边界"不是"危险" |
+     * | [warn]   | EFFECT_DOUBLE_CLICK | 危险操作 —— 两下，明显重于上面三个 |
+     *
+     * 为什么 edge 用自定义短震而不是系统预置：预置里没有"抵住"这个语义，
+     * LONG_PRESS 太长、CLICK 又和 detent 撞车。18ms 带幅度是唯一能表达"到头了"的。
+     */
     fun tick(ctx: Context) = play(ctx, if (Build.VERSION.SDK_INT >= 29) VibrationEffect.EFFECT_TICK else -1)
 
-    /** 危险操作（删除）：稍重，给一点阻抗。 */
-    fun warn(ctx: Context) = play(ctx, if (Build.VERSION.SDK_INT >= 29) VibrationEffect.EFFECT_CLICK else -1)
+    /** 危险操作（删除）：两下连震，明显重于其余三档。 */
+    fun warn(ctx: Context) =
+        play(ctx, if (Build.VERSION.SDK_INT >= 29) VibrationEffect.EFFECT_DOUBLE_CLICK else -1, fallbackMs = 24)
 
     /**
      * 「落位」——值被吸回默认档位的那一下（r39，曲线控制点回位用）。
@@ -57,6 +75,27 @@ object Haptics {
      */
     fun detent(ctx: Context) = play(ctx, if (Build.VERSION.SDK_INT >= 29) VibrationEffect.EFFECT_CLICK else -1,
         fallbackMs = 16)
+
+    /**
+     * 「撞到头」—— 值域端点的抵住感（r107）。
+     *
+     * 以前拖到头是**完全静默**的：手指还在动，画面不再变，用户分不清是"到头了"
+     * 还是"卡住了"。这一下必须比 [detent] 实、比 [warn] 轻 —— 它是"边界"，不是
+     * "危险"。只在**第一次**撞上时响，继续往外拖不重复（由调用方记账）。
+     */
+    fun edge(ctx: Context) = playOneShot(ctx, 18L, 180)
+
+    private fun playOneShot(ctx: Context, ms: Long, amplitude: Int) {
+        runCatching {
+            val v = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            if (!v.hasVibrator()) return
+            if (Build.VERSION.SDK_INT >= 26) {
+                v.vibrate(VibrationEffect.createOneShot(ms, amplitude))
+            } else {
+                @Suppress("DEPRECATION") v.vibrate(ms)
+            }
+        }
+    }
 
     private fun play(ctx: Context, effect: Int, fallbackMs: Long = 6) {
         runCatching {
@@ -102,11 +141,22 @@ fun Modifier.iosTap(
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val down = pressed && enabled
-    // 刚度取 High：按下 ~70ms 内完成，肉眼就是"即时"；阻尼 1.0 不过冲，
-    // 松手不会有一点回弹（回弹只留给手势驱动的位移动画）。
-    val spec = spring<Float>(dampingRatio = 1f, stiffness = Spring.StiffnessHigh)
-    val scale by animateFloatAsState(if (down) pressScale else 1f, spec, label = "iosPressScale")
-    val dim by animateFloatAsState(if (down) pressDim else 1f, spec, label = "iosPressDim")
+    // [r108] 按下与抬起用**两条不同**的弹簧。这是 iOS 按压手感的核心差别，也是
+    // 之前 r13~r107 一直没做到的一点：
+    //
+    //   按下 —— 刚度 High、阻尼 1.0。1 帧内到位，手指还没感觉到位移就已经压住了。
+    //           这一档不是"动画"，是"接触本身"，任何可见的过渡都会显得迟钝。
+    //   抬起 —— 刚度 Medium、阻尼 0.72。位移会**先冲过 1.0 一点点再回落**（约 4%），
+    //           在 0.96 的缩放上等于 1.5 个物理像素。这一点点过冲就是"弹回来"的全部
+    //           物理来源；两边用同一条弹簧（旧实现）时，抬手只是"图片换回原大小"。
+    val scale by animateFloatAsState(
+        if (down) pressScale else 1f,
+        if (down) Motion.pressDown() else Motion.pressUp(),
+        label = "iosPressScale")
+    val dim by animateFloatAsState(
+        if (down) pressDim else 1f,
+        if (down) Motion.pressDown() else Motion.pressUp(),
+        label = "iosPressDim")
     return this
         .graphicsLayer {
             scaleX = scale
@@ -131,11 +181,50 @@ fun Modifier.iosTap(
  *
  * 系统开启「减少动态」时两者都退化成 snap()。
  */
-fun <T> fluidSpec(reduce: Boolean): AnimationSpec<T> =
-    if (reduce) snap() else spring(dampingRatio = 1f, stiffness = Spring.StiffnessLow)
+fun <T> fluidSpec(reduce: Boolean): AnimationSpec<T> = Motion.settle(reduce)
 
-fun <T> livelySpec(reduce: Boolean): AnimationSpec<T> =
-    if (reduce) snap() else spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)
+fun <T> livelySpec(reduce: Boolean): AnimationSpec<T> = Motion.drift(reduce)
+
+/**
+ * 全屏页面的出现/退场（r100）。
+ *
+ * 相机、相册、观片台、已导出、live 工作室这五层以前都是 `if (flag) Page(...)` ——
+ * 开就是"啪"地一屏盖上来，关就是"啪"地消失，中间没有任何一帧过渡。这是整个应用里
+ * 最突兀的一类动作：它动的不是某个控件，而是整块屏幕。
+ *
+ * 苹果的全屏模态是**轻推 + 淡入**：位移只有屏高的百分之几，靠透明度和位移一起
+ * 说明"这一层是从上面盖下来的"，而不是从侧面飞进来（那是导航栈的语汇）。退场
+ * 更快、位移更小，因为退场时用户的注意力已经在别处了。
+ *
+ * 位移取 `it / 28`（约 3.5% 屏高）：再大就成了"抽屉"，太小又只剩淡入、显得黏。
+ */
+@Composable
+fun PageOverlay(visible: Boolean, content: @Composable () -> Unit) {
+    // [r125] 去掉 scaleIn/scaleOut。
+    //
+    // 上一版是"淡入 + 下滑 + 1.03 缩放"三件套。真机上那一层缩放带来两个问题：
+    //  1. 整屏照片在被缩放的那一帧走的是位图插值 —— 图会糊一下再清晰，
+    //     读起来像"图片还没加载完"，恰好是最廉价的一种观感；
+    //  2. 三个动画同时动，眼睛不知道该看哪一个，反而显得"晃"。
+    //
+    // iOS 的系统模态（相册大图、观片台）只有**位移 + 透明度**：一层纸从下方
+    // 轻轻抬上来盖住当前页，没有缩放、没有旋转。减到两样之后，动作干净、
+    // 也不再有插值模糊。位移仍取屏高的 3.5%——它负责交代"这层是从哪来的"；
+    // 退场更快、位移更小，因为退场不该抢注意力。
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        enter = androidx.compose.animation.fadeIn(Motion.enter(Motion.FLOW)) +
+            androidx.compose.animation.slideInVertically(
+                animationSpec = Motion.settle(),
+                initialOffsetY = { it / 28 },
+            ),
+        exit = androidx.compose.animation.fadeOut(Motion.exit(Motion.QUICK)) +
+            androidx.compose.animation.slideOutVertically(
+                animationSpec = Motion.exit(Motion.INSTANT),
+                targetOffsetY = { it / 40 },
+            ),
+    ) { content() }
+}
 
 /**
  * 工具栏 / 按钮上的矢量小图标（r13）。
@@ -152,6 +241,8 @@ enum class Glyph {
     Camera, Flash, Flip,
     // [r69] 定时器 / 调整面板 / 滤镜面板 / AE-AF 锁
     Timer, Sliders, Filters, Lock,
+    // [r122] 实况预览的暂停
+    Pause,
 }
 
 @Composable
@@ -355,6 +446,19 @@ fun GlyphIcon(
                     lineTo(c.x - r * 0.62f, c.y + r)
                     close()
                 }, tint, style = Stroke(width = stroke * 0.95f, join = StrokeJoin.Round))
+            }
+            // [r122] 暂停：两条圆头竖线。用描边而不是实心块，
+            // 和这一套图标（Play / Video 都是描边）同一种笔。
+            Glyph.Pause -> {
+                listOf(-1f, 1f).forEach { k ->
+                    drawLine(
+                        tint,
+                        Offset(c.x + k * s * 0.115f, c.y - s * 0.25f),
+                        Offset(c.x + k * s * 0.115f, c.y + s * 0.25f),
+                        strokeWidth = stroke * 1.25f,
+                        cap = StrokeCap.Round,
+                    )
+                }
             }
             Glyph.Video -> {
                 val w = s * 0.62f

@@ -10,7 +10,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -24,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -37,6 +41,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -124,15 +129,6 @@ private val LtCorner = 1.dp              // 片角：片子是硬质薄片，圆
 private val LtLoupeR = 72.dp
 private val LtBg = Color(0xFF070708)
 
-private fun Context.ltActivity(): Activity? {
-    var c: Context? = this
-    while (c is ContextWrapper) {
-        if (c is Activity) return c
-        c = c.baseContext
-    }
-    return null
-}
-
 /** 整张片的长宽比：n 格同一高度并排，总宽 / 片高 */
 private fun LtPlate.aspectRatio(): Float =
     ars.sum().coerceAtLeast(0.05f)
@@ -147,7 +143,11 @@ fun LightTablePage(
     onClose: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    val act = remember(ctx) { ctx.ltActivity() }
+    // r148.13：**不要用 remember(ctx) 缓存 act**。首次 composition 时 Compose 可能
+    // 还没 attach 到 Activity，dvActivity() 返回 null 就被永久缓存，DisposableEffect(act)
+    // 的 key 一直是 null → HDR 初始化永不执行（真机实测 hdrOn 恒 false）。
+    // 直接在 effect 里读，key 用稳定的 ctx。
+    val act = ctx.dvActivity()
     val density = LocalDensity.current
     val dens = density.density
 
@@ -197,10 +197,34 @@ fun LightTablePage(
     var hiBmp by remember { mutableStateOf<ImageBitmap?>(null) }
     var nextId by remember { mutableStateOf(1L) }
     var hint by remember { mutableStateOf<String?>(null) }
+    // [r148.5] 系统「自动旋转」开关。锁了竖屏就不许横置 —— Activity 那侧由
+    // MainActivity 钉在 PORTRAIT，这里只负责把原因写在工具条上方。
+    val autoRotate = rememberAutoRotateEnabled()
+    // [r148.6] 方向锁定的说明只露 2 秒。原来它常驻在工具条上方，等于每一屏都有一行
+    // 灰字压着底边 —— 那是一句"怎么解决"的提示，不是状态读数，看一遍就够了。
+    // 系统开关变化时（用户在观片台里下拉关掉旋转）再露一次。
+    var lockNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(autoRotate) {
+        if (autoRotate) { lockNotice = false; return@LaunchedEffect }
+        lockNotice = true
+        delay(2000)
+        lockNotice = false
+    }
 
     // HDR：窗口色彩模式 + 灯箱发光贴图，任一失败就退回 SDR
     var hdrOn by remember { mutableStateOf(false) }
     var glow by remember { mutableStateOf<ImageBitmap?>(null) }
+    // 片子周围的柔光（r148.7）。和 glow 不是一回事：glow 是灯箱面本身，
+    // halo 是"光从片边渗出去"的那一圈，见 LtHdr.halo() 的注释。
+    var haloImg by remember { mutableStateOf<ImageBitmap?>(null) }
+    // r149：成片的 HDR 增强版（走 UltraHdrJpeg.hdrLook 的强化曲线，8bit SDR 输出）。
+    //
+    // 为什么不用 F16：真 F16 scRGB 位图在本机反复出问题 —— direct buffer 内存波动、
+    // Skia 的 F16 通道布局与 LtHdr.pack 不一致导致读回整体偏暗（实测 src 30 → bmp 3）、
+    // copyPixelsFromBuffer 时好时坏。而用户要的"强 HDR / 好过渡 / 好对比"完全由新的
+    // GAIN_ANCHORS 曲线决定，那条曲线压进 8bit 后依然有 2~5× 的中高光层次展开。
+    // 所以观片台照片走稳定的 hdrLook（同尺寸全像素输出），灯箱仍保留 HDR 窗口+F16。
+    val hdrOf = remember { mutableStateMapOf<String, ImageBitmap>() }
 
     // 侧边手势 / 返回键：一层一层退（选片抽屉 → 全屏 → 取消选中 → 回相册）。
     // 不接住的话会落到 Activity 的默认行为上直接 finish —— 从观片台一滑就回桌面。
@@ -213,14 +237,21 @@ fun LightTablePage(
         }
     }
 
-    DisposableEffect(act) {
+    DisposableEffect(ctx) {
+        val act = ctx.dvActivity()
         val w = act?.window
         w?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val prevMode = LtHdr.prevMode(act)
-        hdrOn = LtHdr.supported(ctx) && LtHdr.enter(act)
+        // r150：观片台以 HDR 灯箱为主体，headroom 给 3.0（官方建议 HDR 主导场景
+        // 3~5x），高光才真的比界面白亮得起来，又不至于把 SDR 工具条压灰。
+        hdrOn = LtHdr.supported(ctx) && LtHdr.enter(act, 3.0f)
         onDispose {
             w?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             LtHdr.exit(act, prevMode)
+            // 注意：**不要在这里写 hdrOn = false**。退场动画期间旧实例的 onDispose
+            // 会在新实例设好 hdrOn=true 之后才执行，一句复位就把新页面的值也踩成
+            // false（r148.14 实测首次进入 hdrOn 被旧 dispose 打回）。每次进入时
+            // effect 开头都会重新算 hdrOn，不需要靠 dispose 清。
         }
     }
 
@@ -243,17 +274,26 @@ fun LightTablePage(
         }
         onDispose {
             if (fullscreen) ctl?.show(WindowInsetsCompat.Type.systemBars())
+            // [r121] 回到亮色主界面：图标要回到深色
+            ctl?.isAppearanceLightStatusBars = true
+            ctl?.isAppearanceLightNavigationBars = true
         }
     }
 
-    LaunchedEffect(hdrOn) {
-        val t = withContext(Dispatchers.Default) { if (hdrOn) LtHdr.glowTile() else null }
-        glow = t
-        if (hdrOn && t == null) {
-            // 能进 HDR 窗口，却做不出 F16 贴图：退回 SDR，否则 HDR 下反而发灰
-            LtHdr.exit(act, android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT)
-            hdrOn = false
-        }
+    // [r123] 灯箱是黑的，系统栏也必须跟着黑。
+    //
+    // 主界面把状态栏设成了**舞台纸色**（SysBar.light）。进观片台之后画面是全黑，
+    // 但那条米白仍然挂在顶上 —— 用户看到的是"黑画面上压了一道白框"。
+    // 统一交给 DvSysBars 做（相册大图是同一件事，别再各写一份）。
+    DvSysBars(statusDark = true)
+
+    LaunchedEffect(Unit) {
+        // r149：glow/halo 与 hdrOn **彻底解耦**。旧版 `if (hdrOn && t == null) hdrOn=false`
+        // 是上一轮 F16 路径从未触发的真凶：glowTile 偶发返回 null（F16 分配时序），
+        // 就把整个 HDR 永久关掉，再也不恢复 —— 不是什么 dispose 竞态。
+        // 灯箱贴图做不出来只是没有柔光，照片的 HDR 该照样生效。
+        glow = withContext(Dispatchers.Default) { LtHdr.glowTile() }
+        haloImg = withContext(Dispatchers.Default) { LtHdr.halo() }
     }
 
     LaunchedEffect(hint) {
@@ -284,14 +324,17 @@ fun LightTablePage(
         val ox = -panX + ((n % 3) - 1) * 20f
         val oy = -panY + ((n % 4) - 1.5f) * 24f
         val id = nextId
+        // 竖屏的灯箱窄而高：还按 0.64 的宽度摆，片子会小得像贴纸，下半屏全是空的。
+        // 竖着拿时放到 0.86（仍留一点边距给拖拽手势），横着拿维持 0.64 不变。
+        val portrait = boardSize.width > 0f && boardSize.width < boardSize.height
+        val frac = if (wide > 0f) wide else if (portrait) 0.86f else LT_BASE_W
         plates = plates + LtPlate(
             id = id,
             frames = frames,
             ars = frames.map { arOf[it.toString()] ?: 1.5f },
             cxDp = ox,
             cyDp = oy,
-            wDp = (if (boardSize.width > 0f) boardSize.width / dens else 320f) *
-                (if (wide > 0f) wide else LT_BASE_W),
+            wDp = (if (boardSize.width > 0f) boardSize.width / dens else 320f) * frac,
             scale = 1f,
             rot = if (frames.size > 1) 0f else ((n % 5) - 2) * 0.8f,
         )
@@ -316,17 +359,63 @@ fun LightTablePage(
 
     // 灯箱上出现的所有画格（片条展开），去重后按需解码。
     // 片条里的一格在屏幕上很小，900 边就够；单张给 1200，放大后仍有余量。
-    val wanted = plates.flatMap { p ->
-        val edge = if (p.frames.size > 1) 900 else 1200
-        p.frames.map { it.toString() to edge }
-    }.distinctBy { it.first }
+    // 只解**视口里**的片（r148.7）。
+    //
+    // 全像素之后一张 4000×3000 的成片就是 48 MB（ARGB_8888），30 张一起解必然
+    // OOM —— 这跟 r148 之前"一律解 1200"是两个量级。所以解码范围收窄到视口内，
+    // 视口外的立刻摘掉释放（arOf / perfs 这两个小数据留着，重新上片不用再算齿孔）。
+    //
+    // 拖动过程中 panX/panY 每帧都在变，直接当 key 会在一次拖动里重解十几次；
+    // 停手 260 ms 再算一次。首帧还没有布局（boardSize 为 0）时先解前两张，
+    // 否则第一眼是一片空灯箱。
+    var wanted by remember { mutableStateOf<List<Pair<String, Int>>>(emptyList()) }
+    LaunchedEffect(plates, panX, panY, boardSize, fullscreen) {
+        if (boardSize.width <= 0f) {
+            wanted = plates.take(2).flatMap { p ->
+                val e = if (p.frames.size > 1) 2048 else LtLoad.FULL_EDGE
+                p.frames.map { it.toString() to e }
+            }
+            return@LaunchedEffect
+        }
+        delay(260)
+        val padPx = if (fullscreen) 0f else with(density) { LtPad.toPx() }
+        val sz = Size(boardSize.width.toFloat(), boardSize.height.toFloat())
+        val board = innerRect(sz, padPx)
+        val pan = Offset(panX, panY)
+        val vis = ArrayList<Pair<String, Int>>()
+        for (p in plates) {
+            val c = plateCenter(p, sz, dens, pan)
+            val w = plateWpx(p, dens)
+            val h = plateHpx(p, dens)
+            // 80px 余量：片子刚滑出边缘时不要立刻把位图丢掉（来回拖会反复重解）
+            val hx = w / 2f + 80f
+            val hy = h / 2f + 80f
+            if (c.x + hx < board.left || c.x - hx > board.right ||
+                c.y + hy < board.top || c.y - hy > board.bottom) continue
+            val e = if (p.frames.size > 1) 2048 else LtLoad.FULL_EDGE
+            p.frames.forEach { vis += it.toString() to e }
+        }
+        wanted = (vis.ifEmpty {
+            plates.take(2).flatMap { p ->
+                val e = if (p.frames.size > 1) 2048 else LtLoad.FULL_EDGE
+                p.frames.map { it.toString() to e }
+            }
+        }).distinctBy { it.first }.take(14)
+        // 视口外的位图立刻放掉：48 MB 一张，多留三张就是一百多兆
+        val keep = wanted.map { it.first }.toSet()
+        val stale = bitmaps.keys.filter { it !in keep }
+        stale.forEach { bitmaps.remove(it); hdrOf.remove(it) }
+    }
     LaunchedEffect(wanted) {
         for ((k, edge) in wanted) {
             if (bitmaps.containsKey(k)) continue
-            val b = withContext(Dispatchers.IO) { loadScaled(ctx, Uri.parse(k), edge) } ?: continue
+            val b = withContext(Dispatchers.IO) { LtLoad.decode(ctx, Uri.parse(k), edge) } ?: continue
             val ar = b.width.toFloat() / b.height.toFloat()
             // 齿孔检测放在解码线程之外：它只在导入时跑一次，之后随片子一起画
             val hs = withContext(Dispatchers.Default) { runCatching { LtPerf.detect(b) }.getOrNull() }
+            // 解码尺寸要留下来：全像素这件事没法靠看截图确认（截图本身会被缩），
+            // 日志里有一行 4000×3000 就是真的没降采样
+            Diagnostics.log("lighttable", "解码 ${b.width}×${b.height} edge=$edge ${Uri.parse(k).lastPathSegment}")
             bitmaps[k] = b.asImageBitmap()
             arOf[k] = ar
             if (!hs.isNullOrEmpty()) perfs[k] = hs
@@ -349,6 +438,44 @@ fun LightTablePage(
                 }
                 np
             }
+        }
+    }
+
+    // r149：为视口内"看得见的几张"生成全像素 HDR 增强位图。
+    //
+    // 曲线重做后（GAIN_ANCHORS，中高光整体展开），HDR 增强才真正有意义 ——
+    // 旧曲线只有 sRGB 208 以上在动，做成 F16 也看不出差别，这才是上一轮"HDR 弱"的
+    // 完整因果。现在：
+    //  · 全像素（不降采样）：用户明确要求"放上去的胶片全像素输出"；
+    //  · 只做单张片（片条 12 格逐格增强不值），视口内选中优先；
+    //  · 最多 2 张，视口外立即释放。
+    //  · decodedKeys 必须在 key 里：解码异步，wanted 刚更新时 bitmaps[k] 还是 null，
+    //    只依赖 wanted 的话这轮 pool 为空、之后再也不跑（上一轮踩过）。
+    val decodedKeys = bitmaps.keys.toSet()
+    LaunchedEffect(hdrOn, decodedKeys, selectedId) {
+        if (!hdrOn) { hdrOf.clear(); return@LaunchedEffect }
+        val pool = plates.mapNotNull { p ->
+            if (p.frames.size != 1) return@mapNotNull null
+            val k = p.frames[0].toString()
+            if (hdrOf.containsKey(k) || bitmaps[k] == null) return@mapNotNull null
+            k to (if (p.id == selectedId) 0 else 1)
+        }.distinctBy { it.first }.sortedBy { it.second }.take(2)
+        for ((k, _) in pool) {
+            val src = bitmaps[k] ?: continue
+            val b = withContext(Dispatchers.Default) {
+                runCatching {
+                    val ab = src.asAndroidBitmap()
+                    val t0 = android.os.SystemClock.elapsedRealtime()
+                    // r151：和导出同一条 gain map 管线（SDR 主图不变 + 附加增益图），
+                    // 系统 Canvas 在 HDR 窗口里自动提亮高光；不再用曲线重算整张图。
+                    val enhanced = UltraHdrJpeg.attachGainMap(ab)
+                    Diagnostics.log("lighttable",
+                        "HDR gain map ${ab.width}×${ab.height} ${android.os.SystemClock.elapsedRealtime() - t0}ms ${if (enhanced == null) "失败" else "ok"}")
+                    enhanced?.asImageBitmap()
+                }.onFailure { Diagnostics.log("lighttable", "HDR 增强异常 ${it.javaClass.simpleName}: ${it.message}") }
+                    .getOrNull()
+            } ?: continue
+            hdrOf[k] = b
         }
     }
 
@@ -399,7 +526,9 @@ fun LightTablePage(
             return@LaunchedEffect
         }
         if (u == hiUri && hiBmp != null) return@LaunchedEffect
-        val b = withContext(Dispatchers.IO) { loadScaled(ctx, Uri.parse(u), 2400) }
+        // 放大镜是"要看清楚"的那件工具，它必须是全像素（r148.7）。
+        // 原来给 2400，在 4 倍镜下等于每个屏幕像素摊不到一个源像素。
+        val b = withContext(Dispatchers.IO) { LtLoad.decode(ctx, Uri.parse(u), LtLoad.FULL_EDGE) }
         if (b != null) {
             hiUri = u
             hiBmp = b.asImageBitmap()
@@ -424,58 +553,39 @@ fun LightTablePage(
         Column(Modifier.fillMaxSize()) {
 
             // ---------- 顶栏（全屏时收起） ----------
+            //
+            // [r112] 换成屏级栏：左边几何箭头、11sp 字距标题、右侧等宽计数。
+            // 观片台是"从相册点进来"的第二层页面，它的顶栏必须和相册那一页一样，
+            // 否则返回一次就换一套标题字号，"层级"这件事就散了。
             if (!fullscreen) {
-                Row(
-                    Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                val frames = plates.sumOf { it.frames.size }
+                DvScreenBar(
+                    "观片台",
+                    meta = when {
+                        plates.isEmpty() -> null
+                        frames > plates.size -> "${plates.size} 张 · $frames 格"
+                        else -> "${plates.size}/$LT_MAX"
+                    },
+                    onBack = onClose,
+                    // [r171.9.9] 关灯时顶栏跟着灯箱一起暗下去。light 是 1.2s
+                    // 的连续动画值，顶栏用同一条曲线渐变，不会比画面先暗/后亮。
+                    dim = 1f - light,
                 ) {
-                    Box(
-                        Modifier.padding(horizontal = 4.dp).height(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .iosTap(pressDim = 0.45f) { onClose() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("‹ 返回", color = Dv.blue, fontSize = 16.sp, modifier = Modifier.padding(horizontal = 8.dp))
-                    }
-
-                    Text("观片台", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-
-                    Spacer(Modifier.weight(1f))
-
-                    if (plates.isNotEmpty()) {
-                        val frames = plates.sumOf { it.frames.size }
-                        Text(
-                            if (frames > plates.size) "${plates.size} 张 · $frames 格" else "${plates.size}/$LT_MAX",
-                            color = Dv.label3,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
-                    }
-
                     // 灯箱本体的两个开关：刻度尺、灯。放在顶栏是因为它们是"台面"的
                     // 设置，和底栏那几个"看片工具"不是一类东西
                     LtTopChip(if (rulerOn) "刻度 · 开" else "刻度", rulerOn) { rulerOn = !rulerOn }
-                    LtTopChip(if (lightOn) "关灯" else "开灯", !lightOn) { lightOn = !lightOn }
-
-                    // 视觉 32dp、触控 44dp：顶栏的按钮要够大，不然容易点偏
-                    Box(
-                        Modifier.padding(horizontal = 3.dp).height(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .iosTap(pressDim = 0.6f) { pickerOpen = !pickerOpen },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            Modifier.height(32.dp).clip(RoundedCornerShape(10.dp))
-                                .background(Orange.copy(alpha = if (pickerOpen) 0.30f else 0.18f))
-                                .padding(horizontal = 13.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                if (pickerOpen) "收起" else "+ 添加",
-                                color = Orange, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                    LtTopChip(if (lightOn) "关灯" else "开灯", !lightOn) {
+                        // [r148.6] 手动开关灯要有那一声：原来只有 live 动画有音轨，
+                        // 手按是哑的。开灯 = 咔 + 起振 + 嗡鸣；关灯 = 只有咔。
+                        Pcm.play(ctx, if (lightOn) LightboxSound.switchOff(ctx)
+                                     else LightboxSound.switchOn(ctx))
+                        lightOn = !lightOn
                     }
+                    // 视觉 40dp、触控 44dp（在 DvIconButton 里）
+                    DvIconButton(Glyph.Plus, if (pickerOpen) "收起添加面板" else "添加照片",
+                        box = 40.dp, glyphSize = 18.dp,
+                        tint = if (pickerOpen) Dv.label1 else Dv.label2,
+                        onClick = { pickerOpen = !pickerOpen })
                 }
             }
 
@@ -680,13 +790,18 @@ fun LightTablePage(
                                 ) return@forEach
                                 val imgs = p.frames.map { u ->
                                     val k = u.toString()
-                                    if (hiBmp != null && k == hiUri) hiBmp else bitmaps[k]
+                                    // r149：单张片优先用全像素 F16 HDR 版（亮部真的比纸白亮）；
+                                    // 放大镜（hiBmp）Still 优先；片条/HDR 失败退回 SDR。
+                                    val h = if (p.frames.size == 1 && hdrOn) hdrOf[k] else null
+                                    if (hiBmp != null && k == hiUri) hiBmp
+                                    else (h ?: bitmaps[k])
                                 }
                                 val holes = p.frames.map { perfs[it.toString()] }
                                 drawPlate(
                                     imgs = imgs,
                                     holes = holes,
                                     glow = glow,
+                                    halo = haloImg,
                                     c = c, w = w, ars = p.ars, rot = p.rot,
                                     selected = p.id == selectedId,
                                     dim = 1f - light
@@ -815,9 +930,9 @@ fun LightTablePage(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "点右上角「+ 添加」，把冲洗好的成片放上来",
+                            "点击右上角「+ 添加」导入成片",
                             color = lerpColor(Color(0xFF8C7F6B), Color(0xFF9A948A), 1f - light),
-                            fontSize = 12.sp
+                            fontSize = 13.sp
                         )
                     }
                 }
@@ -825,8 +940,34 @@ fun LightTablePage(
 
             // ---------- 底部操作条 / 添加面板 ----------
             if (!fullscreen && !pickerOpen) {
+                // 竖屏时这一排按钮放不下（放大镜 + 倍数 + 全屏 + 归位 + 居中 + 移除 是六颗），
+                // 在 360dp 宽的屏上硬排会被裁掉一半。窄了就改成可横滑、去掉右侧留白的那条；
+                // 横屏宽裕，仍然按原来的"左一簇、右一簇"排。
+                val narrow = boardSize.width > 0f && boardSize.width < boardSize.height * 0.92f
+                val scroll = rememberScrollState()
+                Column(Modifier.fillMaxWidth()) {
+                // [r148.5] 方向锁定的说明放在工具条上方（窄屏这条工具条是横滑的，
+                // 一次性 hint 排在队尾会被滚到屏幕外）。
+                // [r148.6] 改成 2 秒后自己淡出：它是"怎么解决"的解释，不是常驻状态。
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = lockNotice,
+                    enter = androidx.compose.animation.fadeIn(Motion.fade()),
+                    exit = androidx.compose.animation.fadeOut(Motion.fade()),
+                ) {
+                    Text(
+                        "系统已锁定竖屏 · 横置观片台需先在系统里开启自动旋转",
+                        color = Dv.label3, fontSize = 10.5.sp,
+                        modifier = Modifier.padding(start = 22.dp, end = 22.dp, bottom = 5.dp),
+                    )
+                }
                 Row(
-                    Modifier.fillMaxWidth().height(46.dp).padding(horizontal = 8.dp),
+                    (if (narrow) Modifier.fillMaxWidth().horizontalScroll(scroll)
+                     else Modifier.fillMaxWidth())
+                        .height(46.dp)
+                        // [r125] 手机左下角是**物理圆角**：8dp 时「放大镜」那颗
+                        // 正好压在 R 角上，圆角外的像素被屏幕切掉 —— 真机上看
+                        // 是按钮缺了一角。22dp 是 3x 屏上 66px，刚好越过圆角弧。
+                        .padding(horizontal = 22.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -844,16 +985,17 @@ fun LightTablePage(
                         pickerOpen = false
                         fullscreen = true
                         barOn = true
-                        hint = "轻点空白处可唤出工具条"
+                        hint = if (autoRotate) "轻触空白处显示工具栏"
+                               else "系统已锁定竖屏 · 横置需先在系统里关闭方向锁定"
                     }
                     // 画布平移过才出现：没移过的时候留一个永远不亮的按钮只会占地方
                     if (panX != 0f || panY != 0f) {
                         LtChip("归位") {
                             resetView()
-                            hint = "画布已回到中间"
+                            hint = "画布已居中"
                         }
                     }
-                    Spacer(Modifier.weight(1f))
+                    if (narrow) Spacer(Modifier.width(2.dp)) else Spacer(Modifier.weight(1f))
                     // 选中片子时才出现的两个动作。其余时间底栏只留按钮，
                     // 拖放提示改为进页面时的一句浮层，不再长期占着一行字
                     if (hint == null && selectedId != null) {
@@ -873,6 +1015,7 @@ fun LightTablePage(
                     }
                     hint?.let { Text(it, color = Orange, fontSize = 11.sp) }
                 }
+                }   // Column(方向提示 + 工具条)
             } else if (!fullscreen) {
                 Column(
                     Modifier.fillMaxWidth()
@@ -886,7 +1029,7 @@ fun LightTablePage(
                         Text("选择成片", color = Dv.label1, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.width(10.dp))
                         Row(
-                            Modifier.clip(RoundedCornerShape(10.dp))
+                            Modifier.clip(RoundedCornerShape(Dv.rTile))
                                 .background(Color(0x14FFFFFF)).padding(2.dp)
                         ) {
                             LtSeg("单张摆放", !stripMode) {
@@ -907,7 +1050,7 @@ fun LightTablePage(
                         Box(
                             Modifier.fillMaxWidth().height(96.dp),
                             contentAlignment = Alignment.Center
-                        ) { Text("相册里还没有成片", color = Dv.label3, fontSize = 12.sp) }
+                        ) { Text("相册里还没有成片", color = Dv.label3, fontSize = 13.sp) }
                     } else {
                         LazyRow(
                             Modifier.fillMaxWidth().height(92.dp),
@@ -918,17 +1061,24 @@ fun LightTablePage(
                                 val key = ph.uri.toString()
                                 val order = stripSel.indexOf(key)
                                 val picked = order >= 0
+                                // [r100] 拼条时点一格，底色原来是 `.then(if picked ...)` ——
+                                // Modifier 二选一，没有中间态，所以是"啪"地亮起。改成
+                                // 一条常驻的 background + 动画色，选中/取消都滑过去。
+                                val pickBg by androidx.compose.animation.animateColorAsState(
+                                    if (picked) Orange.copy(alpha = 0.16f) else Color.Transparent,
+                                    androidx.compose.animation.core.spring(
+                                        dampingRatio = 1f,
+                                        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+                                    label = "pickBg",
+                                )
                                 val thumb by produceState<ImageBitmap?>(null, ph.uri) {
                                     value = withContext(Dispatchers.IO) { loadScaled(ctx, ph.uri, 240) }
                                         ?.asImageBitmap()
                                 }
                                 Box(
-                                    Modifier.size(84.dp).clip(RoundedCornerShape(10.dp))
+                                    Modifier.size(84.dp).clip(RoundedCornerShape(Dv.rTile))
                                         .background(Color(0xFF232326))
-                                        .then(
-                                            if (picked) Modifier.background(Orange.copy(alpha = 0.16f))
-                                            else Modifier
-                                        )
+                                        .background(pickBg)
                                         .iosTap(pressDim = 0.7f) {
                                             if (!stripMode) {
                                                 addPlate(listOf(ph.uri))
@@ -953,13 +1103,13 @@ fun LightTablePage(
                                             contentScale = ContentScale.Crop
                                         )
                                     } else {
-                                        Text("…", color = Dv.label3, fontSize = 12.sp)
+                                        Text("…", color = Dv.label3, fontSize = 13.sp)
                                     }
                                     if (stripMode) {
                                         Box(
                                             Modifier.align(Alignment.TopStart).padding(5.dp)
                                                 .size(20.dp)
-                                                .clip(RoundedCornerShape(10.dp))
+                                                .clip(RoundedCornerShape(Dv.rTile))
                                                 .background(
                                                     if (picked) Orange else Color(0x8C000000)
                                                 ),
@@ -981,7 +1131,7 @@ fun LightTablePage(
                         val can = stripSel.size >= 2
                         Box(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
-                                .height(42.dp).clip(RoundedCornerShape(12.dp))
+                                .height(42.dp).clip(RoundedCornerShape(Dv.rTile))
                                 .background(if (can) Orange.copy(alpha = 0.22f) else Color(0x12FFFFFF))
                                 .iosTap(pressDim = 0.6f) {
                                     if (can) {
@@ -1002,7 +1152,7 @@ fun LightTablePage(
                                 if (can) "拼成 1 条 · ${stripSel.size} 格"
                                 else "按顺序点选 2 格以上，拼成一条长片",
                                 color = if (can) Orange else Dv.label3,
-                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
@@ -1038,7 +1188,7 @@ fun LightTablePage(
                 }
                 if (barOn) {
                     Row(
-                        Modifier.clip(RoundedCornerShape(15.dp))
+                        Modifier.clip(RoundedCornerShape(Dv.rTile))
                             .background(Color(0x99101214))
                             .padding(horizontal = 4.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1048,9 +1198,11 @@ fun LightTablePage(
                             loupeOn = !loupeOn
                             barOn = true
                             // 开了放大镜，触摸就全交给取样点了：提醒一句怎么把工具条叫回来
-                            if (fullscreen && loupeOn) hint = "轻点空白处可唤出工具条"
+                            if (fullscreen && loupeOn) hint = "轻触空白处显示工具栏"
                         }
                         LtMini(if (lightOn) "关灯" else "开灯", !lightOn) {
+                            Pcm.play(ctx, if (lightOn) LightboxSound.switchOff(ctx)
+                                         else LightboxSound.switchOn(ctx))
                             lightOn = !lightOn
                             barOn = true
                         }
@@ -1327,7 +1479,7 @@ private fun DrawScope.drawBoardRuler(r: Rect, tm: TextMeasurer?, pan: Offset = O
             val label = i.toString()
             val t = tm.measure(
                 label,
-                TextStyle(color = ink.copy(alpha = 0.55f), fontSize = 7.5.sp, fontWeight = FontWeight.Medium)
+                TextStyle(color = ink.copy(alpha = 0.55f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
             )
             drawText(t, topLeft = Offset(x + 2.dp.toPx(), r.top + len + 1.dp.toPx()))
         }
@@ -1364,7 +1516,7 @@ private fun DrawScope.drawBoardRuler(r: Rect, tm: TextMeasurer?, pan: Offset = O
             val label = i.toString()
             val t = tm.measure(
                 label,
-                TextStyle(color = ink.copy(alpha = 0.55f), fontSize = 7.5.sp, fontWeight = FontWeight.Medium)
+                TextStyle(color = ink.copy(alpha = 0.55f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
             )
             drawText(t, topLeft = Offset(r.left + len + 2.dp.toPx(), y - t.size.height / 2f))
         }
@@ -1391,6 +1543,7 @@ private fun DrawScope.drawPlate(
     imgs: List<ImageBitmap?>,
     holes: List<List<LtHole>?>,
     glow: ImageBitmap?,
+    halo: ImageBitmap?,
     c: Offset,
     w: Float,
     ars: List<Float>,
@@ -1419,20 +1572,28 @@ private fun DrawScope.drawPlate(
 
         val outer = Path().apply { addRoundRect(RoundRect(rect, corner)) }
 
-        // 漏光只铺在片外：灯箱的光从片边透出来，片像浮在光里。关灯就没有这层光
-        if (glow != null && dim < 0.995f) {
-            val g = min(w, h) * 0.07f + 4f
-            clipPath(outer, ClipOp.Difference) {
+        // 漏光只铺在片外：灯箱的光从片边透出来，片像浮在光里。关灯就没有这层光。
+        //
+        // r148.7 换成两级柔光：近圈 14%（贴着片边最亮），远圈 46%（一大片极淡的
+        // 弥散）。以前是把 glowTile 那块**满值方块**拉过来画，边界是直的、没有
+        // alpha 衰减 —— 片外看起来是一圈贴上去的白纸。halo 的边缘 alpha 归零，
+        // 所以光是真的渗出去，两圈叠在一起才有"灯箱里那片东西在发光"的感觉。
+        if (halo != null && dim < 0.995f) {
+            fun puff(g: Float, a: Float) {
                 drawImage(
-                    image = glow,
+                    image = halo,
                     srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(glow.width, glow.height),
+                    srcSize = IntSize(halo.width, halo.height),
                     dstOffset = IntOffset((tl.x - g).roundToInt(), (tl.y - g).roundToInt()),
                     dstSize = IntSize((w + g * 2f).roundToInt(), (h + g * 2f).roundToInt()),
-                    alpha = 0.8f * (1f - dim),
+                    alpha = a * (1f - dim),
                     blendMode = BlendMode.Screen,
                     filterQuality = FilterQuality.Low
                 )
+            }
+            clipPath(outer, ClipOp.Difference) {
+                puff(min(w, h) * 0.14f + 5f, 0.85f)
+                puff(min(w, h) * 0.46f + 12f, 0.38f)
             }
         }
 
@@ -1543,7 +1704,7 @@ private fun DrawScope.drawPlate(
 @Composable
 private fun LtSeg(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
-        Modifier.height(28.dp).clip(RoundedCornerShape(8.dp))
+        Modifier.height(28.dp).clip(RoundedCornerShape(Dv.rTile))
             .background(if (active) Color(0x30FFFFFF) else Color.Transparent)
             .iosTap(pressDim = 0.7f) { onClick() }
             .padding(horizontal = 11.dp),
@@ -1552,56 +1713,70 @@ private fun LtSeg(label: String, active: Boolean, onClick: () -> Unit) {
         Text(
             label,
             color = if (active) Color.White else Dv.label3,
-            fontSize = 12.sp,
+            fontSize = 13.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
         )
     }
 }
 
-/** 顶栏上的小开关：32dp 高、无重底色，和「+ 添加」并排不抢戏 */
+/**
+ * 顶栏上的小开关（r113）。
+ * 不再是"浅色胶囊"：关 = 只有字（灰），开 = 白字 + 底下一根 2dp 朱红。
+ * 顶栏里已经有一枚朱红方块（拍照），这里再出现红就是"当前"，语义一致。
+ */
+/**
+ * 顶栏上的小开关（r114）。
+ *
+ * 关 = 一枚玻璃胶囊（白 6%），灰字；开 = 琥珀实心胶囊 + 深褐字。
+ * 和主界面的分段控件同一套材质，也和"琥珀只标已激活"这条规则一致。
+ */
 @Composable
 private fun LtTopChip(label: String, active: Boolean = false, onClick: () -> Unit) {
     Box(
-        Modifier.padding(horizontal = 3.dp).height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .iosTap(pressDim = 0.6f) { onClick() },
+        Modifier.height(38.dp).clip(androidx.compose.foundation.shape.CircleShape)
+            .background(
+                if (active) Dv.accent
+                else Dv.Surface.flat
+            )
+            .then(if (active) Modifier else Modifier.border(1.dp, Dv.Surface.raised,
+                androidx.compose.foundation.shape.CircleShape))
+            .iosTap(pressScale = 0.95f, pressDim = 0.6f) { onClick() }
+            .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center
     ) {
-        Box(
-            Modifier.height(32.dp).clip(RoundedCornerShape(10.dp))
-                .background(if (active) Orange.copy(alpha = 0.24f) else Color(0x1FFFFFFF))
-                .padding(horizontal = 11.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                label,
-                color = if (active) Orange else Dv.label1,
-                fontSize = 11.sp, fontWeight = FontWeight.Medium
-            )
-        }
+        Text(label, color = if (active) Dv.accentInk else Dv.label2,
+            fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
     }
 }
 
+/** 底栏 / 面板里的工具块：玻璃胶囊。开 = 白 14% + 白字；危险 = 红 12% + 红字。 */
 @Composable
-private fun LtChip(label: String, active: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {    Box(
-        Modifier.height(38.dp).clip(RoundedCornerShape(10.dp))
+private fun LtChip(label: String, active: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
+    Box(
+        Modifier.height(40.dp).clip(androidx.compose.foundation.shape.CircleShape)
             .background(
                 when {
-                    danger -> Dv.red.copy(alpha = 0.16f)
-                    active -> Orange.copy(alpha = 0.22f)
-                    else -> Color(0x1FFFFFFF)
+                    danger -> Dv.red.copy(alpha = 0.13f)
+                    active -> Dv.Surface.active
+                    else -> Dv.Surface.flat
                 }
             )
-            .padding(horizontal = 13.dp)
-            .iosTap(pressDim = 0.6f) { onClick() },
+            .border(1.dp,
+                when {
+                    danger -> Dv.red.copy(alpha = 0.38f)
+                    active -> Color.White.copy(alpha = 0.18f)
+                    else -> Dv.Surface.raised
+                }, androidx.compose.foundation.shape.CircleShape)
+            .padding(horizontal = 15.dp)
+            .iosTap(pressScale = 0.95f, pressDim = 0.6f) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
             color = when {
                 danger -> Dv.red
-                active -> Orange
-                else -> Dv.label1
+                active -> Dv.label1
+                else -> Dv.label2
             },
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium
@@ -1613,15 +1788,15 @@ private fun LtChip(label: String, active: Boolean = false, danger: Boolean = fal
 @Composable
 private fun LtMini(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
-        Modifier.height(26.dp).clip(RoundedCornerShape(12.dp))
-            .background(if (active) Orange.copy(alpha = 0.22f) else Color.Transparent)
+        Modifier.height(28.dp)
+            .background(if (active) Dv.raisedHigh else Color.Transparent)
             .padding(horizontal = 11.dp)
             .iosTap(pressDim = 0.55f) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            color = if (active) Orange else Color(0xE6FFFFFF),
+            color = if (active) Dv.label1 else Dv.label2,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium
         )
