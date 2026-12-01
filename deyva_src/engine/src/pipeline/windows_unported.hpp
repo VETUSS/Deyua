@@ -18,8 +18,9 @@
 
 namespace spk {
 
-inline const char* windows_unported_error(bool /*di*/, bool latitude) {
-    if (latitude) return "scene latitude mapping is not implemented by the Windows Vulkan backend yet";
+inline const char* windows_unported_error(bool /*di*/, bool /*latitude*/) {
+    // [r171.9.3] Scene Latitude 映射已移植到 Vulkan（spk_scene_latitude.comp），
+    // 分析与渲染都可用，不再拒绝。
     return nullptr;
 }
 

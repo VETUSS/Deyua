@@ -169,7 +169,7 @@ object LiveMovie {
 
             if (!livePhoto) {
                 val uri = saveVideo(ctx, tmp, "Deyva_Live_$stamp.mp4")
-                    ?: return Result(false, "写入相册失败（存储空间或权限）")
+                    ?: return Result(false, "写入相册失败，请检查存储空间或权限")
                 Diagnostics.log("live", "视频已保存 ${v.first}x${v.second} ${outSec}s ${uri}")
                 val capped = stillEdge > videoEdge
                 return Result(true, "视频已保存到相册",
@@ -204,7 +204,7 @@ object LiveMovie {
             // 会先按文件名认一次，认到了再去读 XMP。改名不改内容，但对第三方合成出来的
             // 文件是白拿的一层兼容，所以实况照片带上它；独立视频不加。
             val uri = saveImage(ctx, out, "MVIMG_$baseName.jpg")
-                ?: return Result(false, "写入相册失败（存储空间或权限）")
+                ?: return Result(false, "写入相册失败，请检查存储空间或权限")
             Diagnostics.log(
                 "live", "动态照片已保存 ${s.first}x${s.second} jpeg=${out.size} mp4=${mp4.size}" +
                     " len=${"%.1f".format(outSec)}s" +

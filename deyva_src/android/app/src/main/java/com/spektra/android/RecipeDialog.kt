@@ -128,9 +128,9 @@ fun RecipeListDialog(
 ) {
     DvSheet("我的配方", meta = "%d 套".format(recipes.size), liquid = liquid, onDismiss = onDismiss) {
         if (recipes.isEmpty()) {
-            Text("还没有配方。在「更多」里点「保存配方」，把当前设置存下来。",
+            Text("暂无配方，可在「更多」中保存当前设置。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 10.dp))
         } else {
             // 高度上限交给 DvSheet，这里只限制列表本身：配方多了滚列表，表头不动。
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 340.dp)) {

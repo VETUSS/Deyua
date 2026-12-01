@@ -50,9 +50,11 @@ class SpektraEngine(private val context: Context) {
     private fun syncTree(am: android.content.res.AssetManager, path: String, dest: File) {
         val children = am.list(path)
         if (children == null || children.isEmpty()) {
-            // 叶子：缺失或大小变化才覆盖
+            // [r171.9.7] 原来只比文件大小。spv 改一行代码大小常常不变（k=4 与
+            // 正确版都是 10104 字节），于是设备上一直用旧 shader —— 这就是
+            // 「改了 shader 却没效果」的真凶。改成 CRC32 内容比较。
             dest.parentFile?.mkdirs()
-            val need = !dest.exists() || dest.length() != assetSize(am, path)
+            val need = !dest.exists() || !sameContent(am, path, dest)
             if (need) {
                 am.open(path).use { input -> dest.outputStream().use { input.copyTo(it) } }
             }
@@ -62,9 +64,20 @@ class SpektraEngine(private val context: Context) {
         }
     }
 
-    private fun assetSize(am: android.content.res.AssetManager, path: String): Long =
-        try { am.open(path).use { it.available().toLong() } }
-        catch (_: Throwable) { -1L }
+    /** CRC32 比较 assets 与已释放文件的内容，避免同尺寸的改动被当成没变。 */
+    private fun sameContent(am: android.content.res.AssetManager, path: String, dest: File): Boolean = try {
+        val assetCrc = java.util.zip.CRC32().also { crc ->
+            am.open(path).use { input -> val buf = ByteArray(16384); while (true) {
+                val n = input.read(buf); if (n < 0) break; crc.update(buf, 0, n)
+            } }
+        }.value
+        val fileCrc = java.util.zip.CRC32().also { crc ->
+            dest.inputStream().use { input -> val buf = ByteArray(16384); while (true) {
+                val n = input.read(buf); if (n < 0) break; crc.update(buf, 0, n)
+            } }
+        }.value
+        assetCrc == fileCrc
+    } catch (_: Throwable) { false }
 
     fun destroy() {
         if (enginePtr != 0L) { nativeDestroy(enginePtr); enginePtr = 0L }
@@ -97,6 +110,10 @@ class SpektraEngine(private val context: Context) {
     fun getParams(session: Long): String = nativeGetParams(session)
     fun solve(session: Long, target: String = "exposure"): String = nativeSolve(session, target)
     fun overscanLayout(session: Long): String = nativeOverscanLayout(session)
+
+    /** r171.9：场景宽容度。request 为 null 用引擎建议；返回 JSON 含 scene/suggest/fit。 */
+    fun sceneLatitude(session: Long, request: String? = null): String =
+        nativeSceneLatitude(session, request)
 
     /** 渲染 tier，返回 rgba16（每通道 u16），并把宽高写入 outWH。 */
     fun render(session: Long, tier: String, outWH: IntArray): ShortArray =
@@ -212,6 +229,7 @@ class SpektraEngine(private val context: Context) {
     private external fun nativeGetParams(sessionPtr: Long): String
     private external fun nativeSolve(sessionPtr: Long, target: String?): String
     private external fun nativeOverscanLayout(sessionPtr: Long): String
+    private external fun nativeSceneLatitude(sessionPtr: Long, request: String?): String
     private external fun nativeProgress(sessionPtr: Long): String
     private external fun nativeRender(sessionPtr: Long, tier: String?, outWH: IntArray): ShortArray
     // [r11·第0批] PRINT 层重印 / 取消 / 相纸 LUT

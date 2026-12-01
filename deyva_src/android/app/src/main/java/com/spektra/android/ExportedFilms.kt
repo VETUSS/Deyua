@@ -143,10 +143,10 @@ private fun EmptyExports() {
         Text("还没有导出过胶片", color = Dv.label1, fontSize = 24.sp,
             fontWeight = FontWeight.Medium, letterSpacing = 0.2.sp)
         Spacer(Modifier.height(10.dp))
-        Text("在暗房里冲洗一张，点「导出」之后，它会带着完整的冲洗数据出现在这里。",
+        Text("在暗房冲洗并导出后，成片及其冲洗数据将显示在此处。",
             color = Dv.label3, fontSize = 13.sp, lineHeight = 20.sp)
         Spacer(Modifier.height(14.dp))
-        Text("这份档案从现在起才建立：此前已经导出到相册的成片没有留下冲洗数据，不会自动出现。",
+        Text("此档案仅记录新导出的成片，历史导出不会自动补录。",
             color = Dv.label3, fontSize = 11.sp, lineHeight = 17.sp)
     }
 }
@@ -168,9 +168,11 @@ private fun ExportRow(
     // 不是"这一行"，形状要跟着说这件事。
     Column(Modifier.fillMaxWidth()
         .cardSurface(radius = Dv.rCard,
-            // [r122] 收起态原本是"白 4.5% 填充" —— 暗底上那是一条浅色分隔，
-            // 米白底上它等于透明，卡片直接消失。改成"比纸暗一格"的实体面。
-            fill = if (expanded) Dv.panelRaised else Color(0xFFF7F3EB),
+            // [r148.5] 收起态原来写死 `0xFFF7F3EB` —— 那是**米白纸时代**的"比纸暗一格"。
+            // 全套换成黑铝机身之后，这一条成了整页唯一一块米白，而且这块底上写的还是
+            // `Dv.label1`（近白）→ 胶片名、时间、尺寸全部隐形，用户只看到一块白板。
+            // 现在按机身令牌分两级：收起 = panel，展开 = panelRaised（"点开抬高一级"）。
+            fill = if (expanded) Dv.panelRaised else Dv.panel,
             rimTop = 0.10f, rimBottom = 0.02f)) {
         Row(
             Modifier.fillMaxWidth().iosTap(pressDim = 0.62f) { onToggle() }
@@ -360,7 +362,7 @@ private fun recordUri(ctx: Context, rec: ExportRecord): Uri? {
 private fun shareRecord(ctx: Context, rec: ExportRecord) {
     val uri = recordUri(ctx, rec)
     if (uri == null) {
-        Diagnostics.notice(ctx, "分享失败：成片文件已不在（可能被清理）", "exports")
+        Diagnostics.notice(ctx, "分享失败：成片文件不存在，可能已被清理", "exports")
         return
     }
     runCatching {
@@ -378,7 +380,7 @@ private fun shareRecord(ctx: Context, rec: ExportRecord) {
 private fun openRecord(ctx: Context, rec: ExportRecord) {
     val uri = recordUri(ctx, rec)
     if (uri == null) {
-        Diagnostics.notice(ctx, "打开失败：成片文件已不在（可能被清理）", "exports")
+        Diagnostics.notice(ctx, "打开失败：成片文件不存在，可能已被清理", "exports")
         return
     }
     runCatching {

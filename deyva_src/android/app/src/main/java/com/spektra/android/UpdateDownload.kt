@@ -125,7 +125,7 @@ object UpdateDownload {
                 ?: return Done.Fail("无法查询下载状态")
             if (!c.moveToFirst()) {
                 c.close()
-                return Done.Fail("下载任务已不存在（可能被系统清理）")
+                return Done.Fail("下载任务不存在，可能已被系统清理")
             }
             val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
             val got = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
@@ -202,7 +202,7 @@ object UpdateDownload {
             val ok = openInstallSettings(ctx)
             return InstallResult(
                 false,
-                if (ok) "需先允许「安装未知应用」，已在设置中打开；返回后再点一次"
+                if (ok) "已打开权限设置，请允许「安装未知应用」后返回重试"
                 else "需在系统设置中允许 Deyva 安装应用",
             )
         }

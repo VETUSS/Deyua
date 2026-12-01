@@ -77,12 +77,17 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
 
     fun setLut(lut: ByteArray?) = queueEvent { renderer.setLut(lut) }
 
-    fun setLook(mix: Float, grain: Float, halation: Float, glow: Float, vignette: Float) = queueEvent {
+    fun setLook(
+        mix: Float, grain: Float, halation: Float, glow: Float, vignette: Float,
+        couplers: Float = 1f, rich: Float = 0f,
+    ) = queueEvent {
+        renderer.rich = rich
         renderer.mix = mix
         renderer.grain = grain
         renderer.halation = halation
         renderer.glow = glow
         renderer.vignette = vignette
+        renderer.couplers = couplers
         requestRender()
     }
 
@@ -139,6 +144,8 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
          * 所以这里固定 1.0 —— 与成片默认的 dir_couplers_amount 对齐，不再单独给滑杆。
          */
         var couplers = 1f
+        /** r171.4 方案2：静态"完整胶片味"强度（0=档1，1=档2）。 */
+        var rich = 0f
         var halation = 0.35f
         var glow = 0.18f
         var vignette = 0.16f
@@ -153,6 +160,7 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
         private var uMix = 0
         private var uGrain = 0
         private var uCoupler = 0
+        private var uRichLoc = 0
         private var uHal = 0
         private var uGlow = 0
         private var uVig = 0
@@ -326,6 +334,7 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             uMix = GLES30.glGetUniformLocation(prog, "uMix")
             uGrain = GLES30.glGetUniformLocation(prog, "uGrain")
             uCoupler = GLES30.glGetUniformLocation(prog, "uCouplers")
+            uRichLoc = GLES30.glGetUniformLocation(prog, "uRich")
             uHal = GLES30.glGetUniformLocation(prog, "uHalation")
             uGlow = GLES30.glGetUniformLocation(prog, "uGlow")
             uVig = GLES30.glGetUniformLocation(prog, "uVignette")
@@ -509,6 +518,7 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             GLES30.glUniform1f(uMix, if (lutReady) mix.coerceIn(0f, 1f) else 0f)
             GLES30.glUniform1f(uGrain, grain.coerceIn(0f, 0.2f))
             GLES30.glUniform1f(uCoupler, couplers.coerceIn(0f, 2f))
+            GLES30.glUniform1f(uRichLoc, rich.coerceIn(0f, 1f))
             GLES30.glUniform1f(uHal, halation.coerceIn(0f, 1f))
             GLES30.glUniform1f(uGlow, glow.coerceIn(0f, 1f))
             GLES30.glUniform1f(uVig, vignette.coerceIn(0f, 1f))
@@ -573,6 +583,7 @@ uniform float uMirror;
 uniform float uMix;
 uniform float uGrain;
 uniform float uCouplers;
+uniform float uRich;
 uniform float uHalation;
 uniform float uGlow;
 uniform float uVignette;
@@ -744,6 +755,23 @@ void main() {
             grainDevFine(g, 1),
             grainDevFine(g, 2)) - vec3(dl);
         c *= 1.0 + (vec3(dl) + chroma * 0.45) * k;
+    }
+
+    // r171.4 方案2：「完整 LUT」的静态胶片味。LUT 烘不进空间效果，
+    // 这里用逐像素的伪空间项补：亮处向邻域溢出（伪光晕）+ 更强的色纯度 + S 曲线。
+    if (uRich > 0.001) {
+        float l = luma(c);
+        // 伪光晕：高光在暗部一侧的暖色溢出，位置相关但只需当前像素的亮度，
+        // 可在片元着色器里逐像素算 —— 比真卷积便宜几个数量级。
+        float hi = smoothstep(0.55, 0.95, l);
+        vec2 fromCenter = p - vec2(0.5);
+        float spillMask = smoothstep(0.12, 0.75, length(fromCenter));
+        c += vec3(0.16, 0.085, 0.035) * hi * spillMask * (1.0 - l) * uRich;
+        // 色纯度（DIR couplers 的静态近似）
+        float inhib = l / (l + 0.32);
+        c = mix(vec3(l), c, 1.0 + 0.42 * uRich * inhib);
+        // 轻微的胶片 S 曲线：暗部压一点、亮部提一点，中段保持。
+        c = clamp((c - 0.5) * (1.0 + 0.14 * uRich) + 0.5, 0.0, 1.0);
     }
 
     if (uVignette > 0.0005) {

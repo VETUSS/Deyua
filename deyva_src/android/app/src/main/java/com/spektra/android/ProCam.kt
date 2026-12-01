@@ -5,6 +5,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -407,6 +409,46 @@ fun CamMeterModeKey(mode: Int, look: CamLook, onClick: () -> Unit) {
  * 它是卡面上最该随时看见的一个数（手动时变琥珀），点整格仍然是"快门回自动"。
  */
 @Composable
+fun CamZoomStrip(
+    look: CamLook,
+    labels: List<String>,
+    current: Int,
+    onPick: (Int) -> Unit,
+) {
+    // r161：像原相机那样把焦段**列出来**（0.5× / 1× / 2× …），点哪个切哪个 ——
+    // 不再是"按一下动一下"的读数。档多时横向滚动，当前那枚琥珀实心。
+    Row(
+        Modifier
+            .horizontalScroll(rememberScrollState())
+            .clip(RoundedCornerShape(16.dp))
+            .background(look.hud)
+            .border(1.dp, look.hudEdge, RoundedCornerShape(16.dp))
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        labels.forEachIndexed { k, lab ->
+            val on = k == current
+            Box(
+                Modifier
+                    .height(28.dp)
+                    .width(if (lab.length > 3) 46.dp else 38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (on) look.amber else Color.Transparent)
+                    .iosTap(haptic = false) { onPick(k) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    lab, color = if (on) Color(0xFF14140F) else look.ink,
+                    fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                    style = TextStyle(fontFeatureSettings = Dv.TABULAR), maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun CamShutterSelector(
     look: CamLook,
     ev: String,
@@ -418,40 +460,32 @@ fun CamShutterSelector(
     onNext: () -> Unit,
     onAuto: () -> Unit,
 ) {
-    Row(Modifier.height(46.dp), verticalAlignment = Alignment.CenterVertically) {
-        ShutterNeighbor(prev, look, Modifier.width(72.dp).fillMaxHeight(), onPrev)
-        Spacer(Modifier.width(6.dp))
-        val shape = RoundedCornerShape(11.dp)
-        Column(
-            Modifier
-                .width(88.dp)
-                .fillMaxHeight()
-                .shadow(6.dp, shape, clip = false, ambientColor = look.shadowTint, spotColor = look.shadowTint)
-                .clip(shape)
-                .background(Color(0xF7F5EFFF))
-                .border(1.dp, Color.White.copy(alpha = 0.9f), shape)
-                .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true, onClick = onAuto)
-                .padding(vertical = 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
+    // r159：取景卡底部不再铺三格快门轮 + EV 副行 —— 那套信息在操作台第二排
+    // 和底部"ISO·快门"里各有一份，取景卡上再放一遍就是三处重复，还压住画面。
+    // 这里只留一枚小读数：快门值 + 手动时的一个琥珀点，点一下回自动。
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        Modifier
+            .height(30.dp)
+            .width(88.dp)
+            .shadow(4.dp, shape, clip = false, ambientColor = look.shadowTint, spotColor = look.shadowTint)
+            .clip(shape)
+            .background(Color(0xF7F5EFFF))
+            .border(1.dp, Color.White.copy(alpha = 0.9f), shape)
+            .iosTap(pressScale = 0.96f, pressDim = 0.9f, haptic = true, onClick = onAuto),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                shutter,
-                color = Color(0xFF14140F),
-                fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                style = TextStyle(fontFeatureSettings = Dv.TABULAR),
-                maxLines = 1,
+                shutter, color = Color(0xFF14140F), fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = Dv.TABULAR), maxLines = 1,
             )
-            Text(
-                ev,
-                color = if (evManual) Color(0xFFB4700F) else Color(0xFF6B6760),
-                fontSize = 9.sp, fontWeight = FontWeight.Medium,
-                style = TextStyle(fontFeatureSettings = Dv.TABULAR),
-                maxLines = 1,
-            )
+            if (evManual) {
+                Spacer(Modifier.width(4.dp))
+                Box(Modifier.size(4.dp).clip(CircleShape).background(Color(0xFFB4700F)))
+            }
         }
-        Spacer(Modifier.width(6.dp))
-        ShutterNeighbor(next, look, Modifier.width(72.dp).fillMaxHeight(), onNext)
     }
 }
 
@@ -512,19 +546,9 @@ fun CamPillKey(
             .iosTap(pressScale = 0.95f, pressDim = 0.8f, haptic = true, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        // 顶部高光：贴着内沿的一段弧，宽度不到半圈 —— 这是"圆润"的来源
-        Box(
-            Modifier.matchParentSize().drawWithContent {
-                drawContent()
-                drawRoundRect(
-                    color = Color.White.copy(alpha = if (look.dark) 0.14f else 0.75f),
-                    topLeft = Offset(0.5.dp.toPx(), 0.5.dp.toPx()),
-                    size = Size(size.width - 1.dp.toPx(), size.height * 0.46f),
-                    cornerRadius = CornerRadius(size.height / 2f),
-                    style = Stroke(1.dp.toPx()),
-                )
-            }
-        )
+        // r158.1：**胶囊里不画任何高光弧**。渐变(domeFill)+描边(rimInk)+投影已经
+        // 把"浮起来"表达完了，再叠一道弧在窄胶囊上就是一条横穿文字的白线 ——
+        // 用户两次报的就是它。圆键(CamRoundKey)留弧，那是"磨过的金属边"。
         content()
     }
 }
@@ -615,57 +639,128 @@ fun CamRailRow(
     onIndex: (Int) -> Unit,
     modifier: Modifier = Modifier,
     unit: String? = null,
-    /** 长按中间那个数时触发（焦段格用它弹出"机身支持的焦段"）。 */
+    /** 长按回调（焦段曾用它弹镜头列表；r162 起焦段改走 fineTune）。 */
     onLongPress: (() -> Unit)? = null,
+    /** r162：只有焦段轨开长按微调浮层，其余轨长按什么都不做。 */
+    fineTune: Boolean = false,
 ) {
     val n = labels.size
     val i = index.coerceIn(0, (n - 1).coerceAtLeast(0))
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val idxNow by androidx.compose.runtime.rememberUpdatedState(i)
-    val nNow by androidx.compose.runtime.rememberUpdatedState(n)
+    val idxNow = androidx.compose.runtime.rememberUpdatedState(i)
+    val nNow = androidx.compose.runtime.rememberUpdatedState(n)
+    val onIndexNow = androidx.compose.runtime.rememberUpdatedState(onIndex)
+    val longPressNow = androidx.compose.runtime.rememberUpdatedState(onLongPress)
     val u = unit ?: caption
 
-    // 按住连发：三格各自按下时把方向写进 hold，抬手清 0。
-    // 连发循环挂在 LaunchedEffect 里（不依赖手势作用域），420ms 后开始，
-    // 每 90ms 一档 —— 手感接近相机上的拨轮。
+    // r160：拖动游标（连续档位）。null = 没在拖，画在整档 i 上；
+    // 非 null = 手指正按着，RailDots 直接画这个连续值 —— 不经过弹簧、不吸附，
+    // 这是"跟手"的关键（旧版过弹簧，字永远慢手指几十毫秒）。
+    var dragPos by remember { mutableFloatStateOf(Float.NaN) }
+    val dragging = !dragPos.isNaN()
+    // 长按中间值 → 弹微调浮层（没有专用 onLongPress 的轨用它）
+    var fineOpen by remember { mutableStateOf(false) }
+    var pointerMoved by remember { mutableStateOf(false) }
+
+    // 按住连发（左右箭头区，保留为拖动的单点替代）。
     var hold by remember { mutableIntStateOf(0) }
     var holdAt by remember { mutableLongStateOf(0L) }
     fun step(dir: Int) {
-        val target = (idxNow + dir).coerceIn(0, (nNow - 1).coerceAtLeast(0))
-        if (target != idxNow) {
-            onIndex(target)
-            Feel.detent(ctx)
-        }
+        val target = (idxNow.value + dir).coerceIn(0, (nNow.value - 1).coerceAtLeast(0))
+        if (target != idxNow.value) { onIndexNow.value(target); Feel.detent(ctx) }
     }
-
-    // pointerInput 的 lambda 只会被创建一次（key 是 enabled/text），直接捕获 `step`
-    // 会把它**钉死在第一帧**的状态上 —— 那一刻镜头还没打开，`zoomStops` 是空的，
-    // 于是按了永远"什么也没发生"。所有从手势里回调的动作都必须经过一层
-    // rememberUpdatedState，每次读到的才是当前这一帧的闭包。
     val stepRef = rememberUpdatedState<(Int) -> Unit> { d -> step(d) }
-
     LaunchedEffect(Unit) {
         while (true) {
-            delay(90)
-            val held = android.os.SystemClock.uptimeMillis() - holdAt
-            // 超过 6 秒还没收到抬手，一定是抬手丢了（切后台、手势被打断）——
-            // 主动放手，不让它一直自己点。
+            kotlinx.coroutines.delay(80)
+            val now = android.os.SystemClock.uptimeMillis()
+            val held = now - holdAt
             if (hold != 0 && held > 6000) hold = 0
-            if (hold != 0 && held > 420) {
-                // 走 stepRef：连发循环是 LaunchedEffect(Unit) 起的，只创建一次，
-                // 直接捕获 onIndex 同样会钉在第一帧（那时镜头还没打开）。
-                stepRef.value(hold)
+            if (hold != 0 && held > 420) stepRef.value(hold)
+            // r161.2：长按检测放在这里（独立协程），不在 pointerInput 的
+            // awaitPointerEvent 循环里 —— down 时立即跳档会触发重组，
+            // 手势循环里的轮询可能丢事件，长按就永远触发不了。
+            if (fineTune && holdAt != 0L && hold == 0 && held > 480 && !fineOpen &&
+                !pointerMoved) {
+                fineOpen = true; Feel.detent(ctx)
             }
         }
     }
 
+    // 显示值：拖动时读 dragPos（连续的），否则读整档 i。
+    val shownIdx = if (dragging) dragPos.roundToInt().coerceIn(0, n - 1) else i
+    val labelNow = labels.getOrElse(shownIdx) { "—" }
+
     val shape = RoundedCornerShape(16.dp)
     Column(
         modifier
-            // r143：**取消横扫**。用户的原话是"焦段这条不要滑动了，就点左右点按"。
-            // 滑动和点按抢同一块区域，慢滑容易被当成点、快速点又容易被当成滑 ——
-            // 两条都在，结果就是"有时候点得动、有时候点不动"。现在只剩点按：
-            // 左右各一格 ±1 档，按住连发，中间回自动。
+            // r160：整个轨就是一个手势场。拖和点写在**同一个 awaitEachGesture**
+            // 里 —— detectTapGestures 会先吃掉 down，detectHorizontalDragGestures
+            // 只认未消费的 down，两个 detector 并存必然互相抢，这正是旧版
+            // "有时候点得动、有时候点不动"的根因。
+            // key 用 Unit 而不是 index：拖一次值就变，拿 index 作 key 会重建节点、
+            // 把手势连同抬手一起丢掉（连发停不下来就是这么来的）。
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val w = size.width.toFloat()
+                    val x0 = down.position.x
+                    val downAt = android.os.SystemClock.uptimeMillis()
+                    holdAt = downAt
+                    pointerMoved = false
+                    var moved = false
+                    var longFired = false
+                    var lastX = x0
+                    // r161：整条轨就是刻度尺，**点哪到哪**（指向准确），拖动连续跟手。
+                    // 档位由 x 在轨宽上的位置直接换算，不再分"箭头区/数值区"。
+                    fun posToIndex(x: Float): Float {
+                        if (nNow.value <= 1) return 0f
+                        val pad = w * 0.06f
+                        return (((x - pad) / (w - pad * 2f)) * (nNow.value - 1))
+                            .coerceIn(0f, (nNow.value - 1).toFloat())
+                    }
+                    // 按下即跳到触点档位（点哪到哪）
+                    val hit = posToIndex(x0)
+                    dragPos = hit
+                    onIndexNow.value(hit.roundToInt().coerceIn(0, nNow.value - 1))
+                    Feel.detent(ctx)
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            val dx = ch.position.x - lastX
+                            if (kotlin.math.abs(ch.position.x - x0) > 4f) { moved = true; pointerMoved = true }
+                            if (moved) {
+                                val cur = if (dragPos.isNaN()) posToIndex(x0) else dragPos
+                                dragPos = (cur + dx / ((w - w * 0.12f) / (nNow.value - 1).toFloat().coerceAtLeast(1f)))
+                                    .coerceIn(0f, (nNow.value - 1).toFloat())
+                                onIndexNow.value(dragPos.roundToInt().coerceIn(0, nNow.value - 1))
+                            }
+                            lastX = ch.position.x
+                            // 长按 = 按住 480ms 且总位移 < 12px（容忍轻微抖动）。
+                            // 不能用 moved：adb/手指的微小抖动会把它置 true，
+                            // 于是长按永远触发不了（用户报的"长按没反应"）。
+                            val totalDx = kotlin.math.abs(ch.position.x - x0)
+                            if (totalDx < 12f && !longFired &&
+                                android.os.SystemClock.uptimeMillis() - downAt > 480) {
+                                longFired = true
+                            }
+                            if (!ch.pressed) break
+                        }
+                    } finally {
+                        if (longFired) {
+                            Feel.detent(ctx)
+                            if (fineTune) fineOpen = true
+                            else longPressNow.value?.invoke()
+                        } else if (!dragPos.isNaN()) {
+                            val t = dragPos.roundToInt().coerceIn(0, nNow.value - 1)
+                            onIndexNow.value(t); Feel.detent(ctx)
+                        }
+                        dragPos = Float.NaN
+                        hold = 0; holdAt = 0L; pointerMoved = false
+                    }
+                }
+            }
             .clip(shape)
             .background(look.sunken)
             .border(1.dp, if (look.dark) look.edge else Color(0x0D000000), shape)
@@ -673,116 +768,110 @@ fun CamRailRow(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             RailSide(
-                text = if (i > 0) labels[i - 1] else null,
-                dir = -1, look = look, enabled = i > 0,
-                onStep = { stepRef.value(-1) },
-                onHold = { hold = -1; holdAt = android.os.SystemClock.uptimeMillis() },
-                onRelease = { if (hold == -1) hold = 0 },
+                text = if (shownIdx > 0) labels[shownIdx - 1] else null,
+                dir = -1, look = look, enabled = shownIdx > 0,
+                // 箭头区手势已由外层统一处理，这里只画外观、不再收 pointerInput
+                onStep = null, onHold = null, onRelease = null,
                 modifier = Modifier.weight(1f),
             )
-            // 当前值：琥珀 + 单位后缀。点一下回自动；长按时（焦段格）弹出机身焦段表。
-            //
-            // 这里必须自己收手势：`iosTap` 只有点按，接了长按就得让同一个 detector
-            // 同时管两件事，否则两个 pointerInput 会互相吃掉 down —— 那正是以前
-            // "点按有时候没反应"的老毛病。
-            val centerBase = Modifier.weight(1.5f).clip(RoundedCornerShape(9.dp))
-            val centerMod = if (onLongPress == null) {
-                centerBase.iosTap(pressScale = 0.96f, pressDim = 0.75f, haptic = true) {
-                    if (i != 0) { onIndex(0); Feel.toggle(ctx) }
-                }
-            } else {
-                centerBase.pointerInput(i, n) {
-                    detectTapGestures(
-                        onTap = { if (i != 0) { onIndex(0); Feel.toggle(ctx) } },
-                        onLongPress = { Feel.detent(ctx); onLongPress.invoke() },
-                    )
-                }
-            }
             Row(
-                centerMod.padding(vertical = 4.dp),
+                Modifier.weight(1.2f).padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.Bottom,
             ) {
                 Text(
-                    labels.getOrElse(i) { "—" },
-                    color = look.ink,
-                    fontSize = 16.sp,
+                    labelNow, color = look.ink, fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
-                    style = TextStyle(fontFeatureSettings = Dv.TABULAR),
-                    maxLines = 1,
+                    style = TextStyle(fontFeatureSettings = Dv.TABULAR), maxLines = 1,
                 )
                 if (u.isNotEmpty()) {
                     Spacer(Modifier.width(3.dp))
-                    Text(
-                        u,
-                        color = look.ink2,
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                        modifier = Modifier.offset(y = (-2).dp),
-                    )
+                    Text(u, color = look.ink2, fontSize = 8.sp, fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.6.sp, maxLines = 1, modifier = Modifier.offset(y = (-2).dp))
                 }
             }
             RailSide(
-                text = if (i < n - 1) labels[i + 1] else null,
-                dir = 1, look = look, enabled = i < n - 1,
-                onStep = { stepRef.value(1) },
-                onHold = { hold = 1; holdAt = android.os.SystemClock.uptimeMillis() },
-                onRelease = { if (hold == 1) hold = 0 },
+                text = if (shownIdx < n - 1) labels[shownIdx + 1] else null,
+                dir = 1, look = look, enabled = shownIdx < n - 1,
+                onStep = null, onHold = null, onRelease = null,
                 modifier = Modifier.weight(1f),
             )
         }
         Spacer(Modifier.height(4.dp))
-        RailDots(look, i, n, Modifier.fillMaxWidth().height(5.dp))
+        // 拖动时传连续位置，游标跟手；松手回整档。
+        RailDots(look, if (dragging) dragPos else i.toFloat(), n,
+            Modifier.fillMaxWidth().height(14.dp))
+    }
+    // 微调浮层：长按弹出，和操作台同一块面板语言，就地展开不违和。
+    if (fineOpen) {
+        androidx.compose.ui.window.Popup(
+            onDismissRequest = { fineOpen = false },
+            alignment = androidx.compose.ui.Alignment.BottomCenter,
+        ) {
+            Column(
+                Modifier
+                    .width(300.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(look.card)
+                    .border(1.dp, look.edge, RoundedCornerShape(16.dp))
+                    .padding(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("精确调节", color = look.amber, fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("· $u", color = look.ink3, fontSize = 10.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("×", color = look.ink3, fontSize = 15.sp,
+                        modifier = Modifier.iosTap(haptic = false) { fineOpen = false })
+                }
+                Spacer(Modifier.height(10.dp))
+                val center = i.coerceIn(0, n - 1)
+                val from = (center - 4).coerceAtLeast(0)
+                val to = (center + 4).coerceAtMost(n - 1)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (k in from..to) {
+                        val on = k == i
+                        Box(
+                            Modifier.weight(1f).height(38.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (on) look.amber else Color.White.copy(alpha = 0.07f))
+                                .border(1.dp, if (on) Color.Transparent else look.edge, RoundedCornerShape(8.dp))
+                                .iosTap(haptic = false) {
+                                    onIndexNow.value(k); fineOpen = false; Feel.detent(ctx)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(labels[k], color = if (on) Color(0xFF14140F) else look.ink,
+                                fontSize = if (labels[k].length > 3) 8.sp else 10.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/**
- * 左右那一格：按下立刻走一档（不等抬手 —— 等抬手的那 100ms 就是"迟钝"），
- * 按住则交给外面的连发循环。
- */
+/** 左右相邻档提示：只画文字，点哪到哪由外层手势统一处理。 */
 @Composable
 private fun RailSide(
     text: String?,
     dir: Int,
     look: CamLook,
     enabled: Boolean,
-    onStep: () -> Unit,
-    onHold: () -> Unit,
-    onRelease: () -> Unit,
+    onStep: (() -> Unit)?,
+    onHold: (() -> Unit)?,
+    onRelease: (() -> Unit)?,
     modifier: Modifier,
 ) {
     Box(
-        modifier
-            .clip(RoundedCornerShape(9.dp))
-            // key **不能**带上 `text`：一旦这一格的字（也就是档位）变了，节点会被重建，
-            // 正在进行的这次手势连同 `onRelease` 一起被丢掉 —— 连发循环拿不到"抬手"，
-            // 于是它就一直自己点下去（用户看到的就是"点快了它停不下来"）。
-            // 另外整段包 try/finally：取消、异常也必须把 hold 清掉。
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    try {
-                        onStep()
-                        onHold()
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!ch.pressed) break
-                        }
-                    } finally {
-                        onRelease()
-                    }
-                }
-            }
-            .padding(vertical = 6.dp),
+        modifier.clip(RoundedCornerShape(9.dp)).padding(vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (dir < 0) {
-                ProGlyph(ProIcon.Chevron, look.ink3.copy(alpha = 0.85f), Modifier.size(7.dp))
+                ProGlyph(ProIcon.Chevron, look.ink2, Modifier.size(10.dp))
                 Spacer(Modifier.width(2.dp))
             }
             Text(
@@ -794,37 +883,36 @@ private fun RailSide(
             )
             if (dir > 0) {
                 Spacer(Modifier.width(2.dp))
-                ProGlyph(
-                    ProIcon.Chevron, look.ink3.copy(alpha = 0.85f),
-                    Modifier.size(7.dp).graphicsLayer { rotationZ = 180f },
-                )
+                ProGlyph(ProIcon.Chevron, look.ink2,
+                    Modifier.size(10.dp).graphicsLayer { rotationZ = 180f })
             }
         }
     }
 }
 
-/** 一排点：整段有多少档、现在停在哪一档。当前那点变琥珀并升高。 */
+/** 一排刻度：导轨 + 每档刻度线 + 琥珀游标（拖动时连续移动）。 */
 @Composable
-private fun RailDots(look: CamLook, index: Int, count: Int, modifier: Modifier) {
+private fun RailDots(look: CamLook, index: Float, count: Int, modifier: Modifier) {
     Canvas(modifier) {
         if (count <= 1) return@Canvas
-        val y = size.height - 1.dp.toPx()
-        val step = size.width / (count - 1f)
-        val r = 0.9.dp.toPx()
+        val w = size.width; val h = size.height
+        val y = h - 2.dp.toPx()
+        val pad = w * 0.06f
+        val usable = w - pad * 2f
+        val step = usable / (count - 1f)
+        drawLine(look.ink3.copy(alpha = 0.28f), Offset(pad, y), Offset(w - pad, y), 1.dp.toPx())
         for (k in 0 until count) {
-            val x = step * k
-            if (k == index) {
-                drawLine(
-                    look.amber, Offset(x, y - 4.dp.toPx()), Offset(x, y), 1.6.dp.toPx(),
-                )
-                drawCircle(look.amber, r, Offset(x, y - 5.dp.toPx()))
-            } else {
-                drawCircle(
-                    look.ink3.copy(alpha = if (look.dark) 0.60f else 0.50f),
-                    r, Offset(x, y - 0.5.dp.toPx()),
-                )
-            }
+            val x = pad + step * k
+            val on = kotlin.math.abs(k - index) < 0.5f
+            drawLine(
+                if (on) look.amber else look.ink3.copy(alpha = 0.45f),
+                Offset(x, y - (if (on) 9.dp.toPx() else 4.dp.toPx())),
+                Offset(x, y),
+                if (on) 2.dp.toPx() else 1.dp.toPx(),
+            )
         }
+        val cx = pad + step * index
+        drawCircle(look.amber, 3.dp.toPx(), Offset(cx, y - 10.dp.toPx()))
     }
 }
 
@@ -886,13 +974,13 @@ fun CamBigShutter(look: CamLook, enabled: Boolean, onClick: () -> Unit) {
                     CircleShape,
                 )
         )
-        Text(
-            "快门",
-            color = look.ink,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            letterSpacing = 1.sp,
-        )
+        // r159：去掉"快门"二字（大圆键无需文字标签，全世界相机都是图形语言）。
+        // 换成一个同心圆快门符号：外环 + 中心实心点，比文字更快识别。
+        Canvas(Modifier.size(26.dp)) {
+            drawCircle(look.ink, radius = size.minDimension * 0.42f,
+                style = Stroke(1.6.dp.toPx()))
+            drawCircle(look.ink, radius = size.minDimension * 0.16f)
+        }
     }
 }
 
@@ -981,7 +1069,7 @@ private fun BoxWithConstraintsCompat(
 // ================================================================ 小图标
 
 /** 界面里自己画的小图标（不引图标库：一套 100KB 的字体只为几个形状）。 */
-enum class ProIcon { Camera, Grid, Film, Sun, Moon, More, Close, Chevron, Timer, Flash, FlashAuto, Reset, Meter }
+enum class ProIcon { Camera, Grid, Film, Rolls, Sun, Moon, More, Close, Chevron, Timer, Flash, FlashAuto, Reset, Meter }
 
 @Composable
 fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
@@ -1028,6 +1116,16 @@ fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
                     drawRect(tint, Offset(p * 1.5f, y), Size(b * 0.09f, b * 0.07f))
                     drawRect(tint, Offset(b - p * 1.5f - b * 0.09f, y), Size(b * 0.09f, b * 0.07f))
                 }
+            }
+            ProIcon.Rolls -> {
+                // 胶卷柜：三盒叠放，左上角一盒略微错开。线描和其余图标同一套。
+                val p = b * 0.12f
+                drawRoundRect(tint, Offset(p, b * 0.30f), Size(b * 0.60f, b * 0.52f),
+                    CornerRadius(b * 0.08f), style = Stroke(w))
+                drawLine(tint, Offset(p + b * 0.12f, b * 0.30f), Offset(p + b * 0.12f, b * 0.82f), w * 0.8f)
+                drawRoundRect(tint, Offset(b * 0.30f, b * 0.16f), Size(b * 0.58f, b * 0.52f),
+                    CornerRadius(b * 0.08f), style = Stroke(w))
+                drawLine(tint, Offset(b * 0.42f, b * 0.16f), Offset(b * 0.42f, b * 0.68f), w * 0.8f)
             }
             ProIcon.Sun -> {
                 drawCircle(tint, b * 0.16f, Offset(b * 0.5f, b * 0.5f), style = Stroke(w))

@@ -10,6 +10,7 @@
 // unchanged (§5.1, §15.4: Exp. Comp. has a second consumer in the enlarger,
 // so Scene Latitude does not carry it).
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 
 #include "pipeline.hpp"
@@ -24,7 +25,8 @@ bool Pipeline::scene_latitude_wanted() const {
     // place in a table that stands for the paper.
     const bool first = s.active && (s.highlight_room > 0.0 || s.shadow_room > 0.0);
     const bool second = s.split > 0.0 && s.b_active && (s.b_highlight_room > 0.0 || s.b_shadow_room > 0.0);
-    return (first || second) && !params_.debug.lut_mode;
+    const bool wanted = (first || second) && !params_.debug.lut_mode;
+    return wanted;
 }
 
 namespace {
@@ -36,6 +38,7 @@ float norm_id(const std::string& norm) { return norm == "y" ? 1.0f : norm == "ma
 bool Pipeline::node_scene_latitude(const Image& in, Image& out, std::string& error) {
     Timer t(this, "filming.expose.scene_latitude");
     const SceneLatitudeParams& s = params_.camera.scene_latitude;
+    // [r171.9.5] 诊断：确认节点真的被调用、参数真的到达。
     // A side that is off is a room of zero, which the kernel skips. On a
     // half-frame pair the second frame's curve applies from `split` along the
     // piece's long edge.

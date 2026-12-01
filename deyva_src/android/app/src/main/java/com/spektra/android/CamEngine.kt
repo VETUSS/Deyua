@@ -317,6 +317,9 @@ class CamEngine(private val ctx: Context) {
         }
     }
 
+    /** r163：读引擎当前的真实倍率 —— 捏合时用它累乘，避免 Compose state 过期。 */
+    fun currentZoom(): Float = zoom
+
     fun setEv(steps: Int) {
         handler.post { evSteps = steps; scheduleApply() }
     }
@@ -608,7 +611,7 @@ class CamEngine(private val ctx: Context) {
                     runCatching { cam.close() }
                     if (g != gen) return
                     device = null
-                    onError?.invoke("相机被系统收走了（其他应用占用？）")
+                    onError?.invoke("相机被系统回收，可能被其他应用占用")
                 }
 
                 override fun onError(cam: CameraDevice, error: Int) {
@@ -776,12 +779,12 @@ class CamEngine(private val ctx: Context) {
                 // RAW 先退：多挂一路输出是最容易被 HAL 拒的那一项。退了还能拍，
                 // 只是没有 DNG —— 所以要说清楚，别让人觉得 RAW 开关坏了。
                 if (rawReader != null && attempt < 3) {
-                    Diagnostics.log("cam", "这台机器不接受 RAW + JPEG 同时出流，退回 JPEG")
+                    Diagnostics.log("cam", "当前设备不支持 RAW 与 JPEG 同时输出，已切换为 JPEG")
                     runCatching { rawReader?.close() }
                     rawReader = null
                     rawStreamSize = null
                     rawCharId = null
-                    onError?.invoke("这台机器不能同时出 RAW 和 JPEG，这一张只存了 JPEG")
+                    onError?.invoke("当前设备不支持 RAW 与 JPEG 同时输出，本次仅保存 JPEG")
                     createSession(surface, previewSize, captureSize, g, attempt + 1)
                     return
                 }
@@ -798,7 +801,7 @@ class CamEngine(private val ctx: Context) {
                     Diagnostics.log("cam", "高像素档建不起来，退到 ${smaller.width}x${smaller.height}")
                     createSession(surface, previewSize, smaller, g, attempt + 1)
                 } else {
-                    onError?.invoke("相机会话建立失败，试试切换镜头或重进相机")
+                    onError?.invoke("相机会话建立失败，请切换镜头或重启相机后重试")
                 }
             }
         }
@@ -916,7 +919,7 @@ class CamEngine(private val ctx: Context) {
                 }
             } catch (t: Throwable) {
                 Diagnostics.log("cam", "DNG 写入失败：${t.javaClass.simpleName} ${t.message}")
-                onError?.invoke("RAW 写入失败，这一张只有 JPEG")
+                onError?.invoke("RAW 写入失败，本次仅保存 JPEG")
             } finally {
                 runCatching { image.close() }
             }
@@ -1363,7 +1366,7 @@ class CamEngine(private val ctx: Context) {
                     f: CaptureFailure,
                 ) {
                     Diagnostics.log("cam", "拍照失败：${f.reason}")
-                    onError?.invoke("拍照失败，再按一次试试")
+                    onError?.invoke("拍照失败，请重试")
                 }
 
                 override fun onCaptureCompleted(

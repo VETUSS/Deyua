@@ -40,7 +40,7 @@ object CamLut {
     const val N = 33
 
     /** 表格式版本。烘焙参数一改就要 +1，否则旧缓存会被当成新格式读进来。 */
-    private const val VER = "v3"
+    private const val VER = "v4"
 
     /** 一张表 33³ × RGBA8 = 143,748 字节。 */
     const val BYTES = N * N * N * 4
@@ -242,13 +242,20 @@ object CamLut {
         append("\"halation_scatter_amount\":0.0,")
         append("\"grain_active\":false,\"grain_amount\":0.0,\"grain_sublayers_active\":false,")
         append("\"glare_active\":false,\"glare_amount\":0.0,")
-        append("\"dir_couplers_active\":false,\"dir_couplers_amount\":0.0,")
+        // r171.6：DIR couplers 是**逐像素**的（curves.cpp 的 dir_couplers_matrix
+        // 合成 3×3 矩阵），只有扩散那一半才是空间相关 —— 所以矩阵项能烘进色立方。
+        // 以前整项关掉，预览的色纯度和中间调分离比成片平，这是"预览不像成片"的主因。
+        append("\"dir_couplers_active\":true,\"dir_couplers_amount\":1.0,")
         append("\"contrast_mask_active\":false,\"contrast_mask_core\":0.0,")
         append("\"contrast_mask_highlights\":0.0,\"contrast_mask_shadows\":0.0,")
         append("\"contrast_mask_scale\":0.05,")
         // 片边 / 日期后背 / 直扫底片 / 数字中间片也都不在取景器里
         append("\"overscan_active\":false,\"date_imprint_active\":false,")
-        append("\"scan_film\":false,\"extended_dynamic_range\":false,")
+        // r171.3：反转片（is_positive）必须走直扫，不能印相纸 —— 否则色立方的
+        // 黑端被正片相纸顶到 226，退化检查拦下后取景器退回相机原色，
+        // 用户换胶片就"没有预览效果"。负片维持印相不变。
+        append("\"scan_film\":").append(isPositiveFilm(film)).append(
+            ",\"extended_dynamic_range\":false,")
         append("\"scanner_white_correction\":true,\"scanner_black_correction\":true")
         append("}")
     }

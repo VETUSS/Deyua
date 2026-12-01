@@ -238,8 +238,24 @@ fun CameraScreen(
     var rolls by remember { mutableStateOf(RollStore.load(ctx)) }
     /** 手上这一卷：柜子里最后一卷没拍满的。全满了就等下一次快门自动开新卷。 */
     val curRoll = rolls.lastOrNull { !it.full }
-    val activeFilm = curRoll?.stock ?: film
-    val activePrint = curRoll?.print ?: print
+    // r153：逐张临时覆盖。null = 跟随当前卷；非 null = 这一张（或这几张）用选的胶片。
+    // 拍完一张后按 overrideOnce 决定是否自动清除（"仅下一张"模式）。
+    var overrideFilm by remember { mutableStateOf<String?>(null) }
+    var overridePrint by remember { mutableStateOf<String?>(null) }
+    var overrideOnce by remember { mutableStateOf(false) }
+    // r154：底部浮现的胶片选择面板开关（不再是单独一页）
+    var filmPickerOpen by remember { mutableStateOf(false) }
+    // "装进本卷"但手上没卷时，记住下次开卷用什么胶片
+    var pendingRollFilm by remember { mutableStateOf<String?>(null) }
+    var pendingRollPrint by remember { mutableStateOf<String?>(null) }
+    val activeFilm = overrideFilm ?: curRoll?.stock ?: pendingRollFilm ?: film
+    val activePrint = overridePrint ?: curRoll?.print ?: pendingRollPrint ?: print
+    // r153.4：cam.onJpeg 是赋给外部引擎对象的回调，Compose 重组不保证重新赋值整个
+    // lambda（尤其 state 派生值变化时）。用 rememberUpdatedState 钉住"当前胶片"，
+    // 回调执行时读 .value 才是快门那一刻的真实值 —— 否则逐张选的胶片落盘会丢。
+    val activeFilmNow = rememberUpdatedState(activeFilm)
+    val activePrintNow = rememberUpdatedState(activePrint)
+    val overrideNow = rememberUpdatedState(overrideFilm != null)
 
     val anchorList = remember(scan, facing) { scan?.anchors(facing).orEmpty() }
     // 1× 的定义必须是"这一朝向里最短的那颗"，不是"最接近 26mm" —— 后者会把
@@ -268,6 +284,8 @@ fun CameraScreen(
 
     // ---------------------------------------------------------------- 可调状态
     var zoom by remember { mutableFloatStateOf(1f) }
+    // r163：捏合手势里要读"这一帧"的倍率，rememberUpdatedState 保证不读到旧闭包
+    val zoomNow = androidx.compose.runtime.rememberUpdatedState(zoom)
     var ev by remember { mutableIntStateOf(0) }
     var flash by remember { mutableIntStateOf(CamFlash.OFF) }
     var timer by remember { mutableIntStateOf(cfg.timer) }
@@ -281,6 +299,8 @@ fun CameraScreen(
     var awbMode by remember { mutableIntStateOf(CaptureRequest.CONTROL_AWB_MODE_AUTO) }
     /** 测光模式：0 矩阵 1 中央重点 2 点测光。 */
     var meterMode by remember { mutableIntStateOf(0) }
+    /** r171.4：预览引擎 0=质感LUT 1=完整LUT 2=逐帧引擎。 */
+    var previewEngine by remember { mutableIntStateOf(0) }
     var reading by remember { mutableStateOf<CamEngine.Reading?>(null) }
     /** 曝光/对焦锁定。换镜头、换朝向时必须松开：那是另一颗 sensor 的测光。 */
     var aeLocked by remember { mutableStateOf(false) }
@@ -347,6 +367,9 @@ fun CameraScreen(
     var calPanel by remember { mutableStateOf(false) }
     /** 在画面上拖曝光时，中间浮一下"EV +0.7"。次数当钥匙，重复拖也能重新计时。 */
     var evBadge by remember { mutableIntStateOf(0) }
+    // r164：捏合时在画面中央浮一下倍率，松手 0.9s 消失 —— 让缩放"看得见"，
+    // 也方便判断到底有没有响应（之前完全没有反馈，看着就像没反应）。
+    var zoomBadge by remember { mutableStateOf<String?>(null) }
     /** 首次进来的操作提示：教一次就够，之后不再挡视线。 */
     var hint by remember {
         mutableStateOf(
@@ -385,17 +408,11 @@ fun CameraScreen(
     val curLensRatio = remember(lens, baseZoom) {
         ((lens?.intrinsicZoom ?: baseZoom) / baseZoom).coerceAtLeast(0.1f)
     }
-    val zoomStops = remember(anchorList, baseZoom, caps?.maxZoom, curLensRatio) {
-        val lensRatios = anchorList.map { (it.intrinsicZoom / baseZoom).coerceAtLeast(0.1f) }
-        val maxD = (curLensRatio * (caps?.maxZoom ?: 8f)).coerceAtLeast(curLensRatio + 0.1f)
-        val fixed = listOf(
-            0.5f, 0.6f, 0.8f, 1f, 1.2f, 1.5f, 2f, 2.5f, 3f, 4f, 5f, 6f, 8f, 10f, 12f, 15f, 20f, 30f
-        )
-        // 固定档里凡是小于"当前这颗镜头的 1×"的，都到不了：数字变焦不让小于 1，
-        // 下面 `coerceIn(1f, …)` 会把 0.8 夹成 1.0 —— 那一格看起来能点，其实死格。
-        // 但**镜头倍率**要全留着：比 1× 小的那一格是"换到更广的那颗镜头"，可达。
-        (lensRatios + fixed.filter { it >= curLensRatio - 0.01f })
-            .filter { it <= maxD + 0.01f }
+    // r163：焦段档位只列**光学镜头**，和标准相机 App 一致（0.5× / 1× / 2× / 3×）。
+    // 之前列了 18 档（0.5/0.6/0.8/1/1.2/1.5/2/2.5/3/4/5/6/8/10/12/15/20/30），
+    // 大部分是数码变焦档——标准做法是数码变焦靠双指捏合连续调，不占固定档位。
+    val zoomStops = remember(anchorList, baseZoom) {
+        anchorList.map { (it.intrinsicZoom / baseZoom).coerceAtLeast(0.1f) }
             .distinctBy { (it * 10f).roundToInt() }
             .sorted()
             .ifEmpty { listOf(1f) }
@@ -585,11 +602,19 @@ fun CameraScreen(
             val isoAtShot = reading?.iso?.takeIf { it > 0 } ?: iso
             val shutterAtShot = reading?.shutterNs?.takeIf { it > 0 } ?: shutterNs
             val evAtShot = ev
-            scope.launch(Dispatchers.IO) {
+            // r153：快门这一刻的胶片快照 —— lambda 在后台线程跑，state 可能已经变了，
+            // 必须在回调入口就把"这张用什么胶片"钉死。
+            val filmAtShot = activeFilmNow.value
+            val printAtShot = activePrintNow.value
+            val overrideAtShot = overrideNow.value
+            // r148.4：落盘挂在进程级 [saveScope] 上，不再用页面 scope。
+            // 原来这里取消得比写盘快得多（encode + writeBytes 常常几百毫秒），
+            // 按快门后立刻返回就是一整张底片丢失，而且连"失败"都来不及显示。
+            saveScope.launch {
                 val fixed = CamExif.setOrientation(bytes, deg)
                 val enc = encodeNegative(ctx, fixed, cfg.heif)
                 if (enc == null) {
-                    gl.post { err = "原片写入失败（存储空间不足？）" }
+                    gl.post { err = "原片写入失败，请检查存储空间" }
                     return@launch
                 }
                 val (data, ext) = enc
@@ -599,7 +624,8 @@ fun CameraScreen(
                 val roll = withContext(Dispatchers.Main) {
                     val r = rolls.lastOrNull { !it.full }
                     if (r != null) r else {
-                        val (list, fresh) = RollStore.newRoll(ctx, rolls, film, print, cfg.rollLen)
+                        val (list, fresh) = RollStore.newRoll(ctx, rolls,
+                            pendingRollFilm ?: film, pendingRollPrint ?: print, cfg.rollLen)
                         rolls = list
                         fresh
                     }
@@ -608,7 +634,7 @@ fun CameraScreen(
                 val file = File(RollStore.dirOf(ctx, roll.id), "f_$ts.$ext")
                 val wrote = runCatching { file.writeBytes(data) }.isSuccess
                 if (!wrote) {
-                    gl.post { err = "底片写入失败（存储空间不足？）" }
+                    gl.post { err = "底片写入失败，请检查存储空间" }
                     return@launch
                 }
                 val (w, h) = negativeSize(data) ?: (0 to 0)
@@ -626,13 +652,20 @@ fun CameraScreen(
                     id = "f_$ts", file = file.name, ts = ts, w = w, h = h,
                     iso = isoAtShot, shutterNs = shutterAtShot, ev = evAtShot,
                     raw = rawName,
+                    // 只有临时覆盖了才逐张记录；跟随卷的留 null，冲洗时回退到卷的胶片
+                    film = if (overrideAtShot) filmAtShot else null,
+                    print = if (overrideAtShot) printAtShot else null,
                 )
                 withContext(Dispatchers.Main) {
                     rolls = RollStore.append(ctx, rolls, roll.id, frame)
-                    Diagnostics.log("roll", "进卷 ${roll.name} ${roll.count + 1}/${roll.capacity} ${w}x$h")
+                    // "仅下一张"模式：拍完就清除覆盖，取景器回到本卷胶片
+                    if (overrideOnce) {
+                        overrideFilm = null; overridePrint = null; overrideOnce = false
+                    }
+                    Diagnostics.log("roll", "进卷 ${roll.name} ${roll.count + 1}/${roll.capacity} ${w}x$h ${filmAtShot}")
                     // 拍满这一卷：明说一句，而不是让底缘的计数悄悄跳回 00
                     if (roll.count + 1 >= roll.capacity) {
-                        err = "这一卷拍完了（${roll.capacity} 张）· 已收进胶卷柜"
+                        err = "本卷已拍满（${roll.capacity} 张），已存入胶卷柜"
                     }
                 }
             }
@@ -642,7 +675,7 @@ fun CameraScreen(
         // RAW 落盘。DNG 常常比 JPEG 晚几百毫秒；先写进 rolls/_raw 暂存，
         // 等对应的帧进卷后再挪进那一卷的目录（文件名沿用同一个 ts）。
         cam.onDng = { dng, ts ->
-            scope.launch(Dispatchers.IO) {
+            saveScope.launch {
                 val staging = File(ctx.filesDir, "rolls/_raw").apply { mkdirs() }
                 val f = File(staging, "f_$ts.dng")
                 val ok = runCatching { f.writeBytes(dng) }.isSuccess
@@ -650,7 +683,7 @@ fun CameraScreen(
                 if (ok) mirrorRaw(ctx, dng, ts)
                 withContext(Dispatchers.Main) {
                     if (!ok) {
-                        err = "RAW 写入失败（存储空间不足？）"
+                        err = "RAW 写入失败，请检查存储空间"
                         return@withContext
                     }
                     val r = rolls.firstOrNull { roll -> roll.frames.any { it.id == "f_$ts" } }
@@ -744,13 +777,26 @@ fun CameraScreen(
     // 的胶片走：装的是哪支，取景器里就是哪支的样子。
     LaunchedEffect(
         activeFilm, activePrint, cfg.look, cfg.mix, cfg.grain, cfg.halation, cfg.glow, cfg.vignette,
-        cfg.previewFilter,
+        cfg.previewFilter, previewEngine,
     ) {
         // 总闸关掉 = 直通。四项质感也要一起归零 —— 只把查找表关掉、光晕和暗角还在，
         // 画面依旧是"带滤镜"的样子（这正是用户说的"好像带了滤镜"）。查找表仍然上传：
         // 开关拨回来时立刻就能看到效果，不用等重烘焙。
         val gate = if (cfg.previewFilter) 1f else 0f
-        gl.setLook(cfg.mix * gate, cfg.grain * gate, cfg.halation * gate, cfg.glow * gate, cfg.vignette * gate)
+        // r171.4 方案1：质感强度随胶片走 —— Tri-X 颗粒更粗、Ektachrome 几乎无颗粒、
+        // CineStill 光晕更强。配方是乘在用户滑杆上的，不会盖掉用户设置。
+        val tex = LookRecipe.forFilm(activeFilm)
+        gl.setLook(
+            cfg.mix * gate,
+            // r171.6：档2「贴近冲洗」把颗粒/光晕再加强一档，对齐成片的空间效果。
+            (cfg.grain * tex.grain * (if (previewEngine == 1) 1.8f else 1f)).coerceAtMost(0.2f) * gate,
+            (cfg.halation * tex.halation * (if (previewEngine == 1) 1.4f else 1f)).coerceAtMost(1f) * gate,
+            (cfg.glow * tex.glow * (if (previewEngine == 1) 1.3f else 1f)).coerceAtMost(1f) * gate,
+            (cfg.vignette * tex.vignette).coerceAtMost(1f) * gate,
+            // DIR couplers 已烘进 LUT，shader 的近似加成要收回来避免双重饱和。
+            if (previewEngine == 1) tex.couplers * 0.25f else tex.couplers * 0.6f,
+            rich = if (previewEngine == 1) 1f else 0f,
+        )
         val cached = withContext(Dispatchers.Default) { CamLut.cached(ctx, activeFilm, activePrint, cfg.look) }
         if (cached != null) {
             gl.setLut(cached)
@@ -942,7 +988,7 @@ fun CameraScreen(
      */
     fun setFlashMode(m: Int) {
         if (!flashReady) {
-            err = "这台机器（当前镜头）没有闪光灯"
+            err = "当前镜头不支持闪光灯"
             Feel.tap(ctx)
             return
         }
@@ -1106,9 +1152,16 @@ fun CameraScreen(
     LaunchedEffect(night) { prefs.edit().putBoolean("nightSkin", night).apply() }
     /** 操作台第二排的两根轨在量什么：0 焦距+EV 1 ISO+快门 2 画幅+对焦。 */
     var deckMode by remember { mutableIntStateOf(0) }
-    /** 取景卡上的读数是否展开。收起 = 只留直方图那条薄片，让画面露出来。 */
-    var hudOpen by remember { mutableStateOf(prefs.getBoolean("hudOpen", true)) }
-    LaunchedEffect(hudOpen) { prefs.edit().putBoolean("hudOpen", hudOpen).apply() }
+    /**
+     * 取景卡上的读数是否展开。r155：默认**收起** —— 取景器是给人看画面的，
+     * 四参数仪表盘展开时压掉画面顶部一大块，暗光下那块半透明玻璃和黑画面糊成
+     * 一片，用户第一眼看到的不是取景而是仪表。收起态只留一条薄片，想要精确
+     * 读数点一下即展开（偏好照旧记住）。
+     */
+    // r155.1：换 key 是为了让老用户也吃到"默认收起"——旧的 hudOpen=true 偏好
+    // 会盖掉新默认值，用 V2 key 让所有人重新从收起态开始（点一下仍可展开并记住）。
+    var hudOpen by remember { mutableStateOf(prefs.getBoolean("hudOpenV2", false)) }
+    LaunchedEffect(hudOpen) { prefs.edit().putBoolean("hudOpenV2", hudOpen).apply() }
     var menuOpen by remember { mutableStateOf(false) }
     val look = if (night) CamDark else CamLight
 
@@ -1163,6 +1216,14 @@ fun CameraScreen(
             2 -> "测光 · 点测"
             else -> "测光 · 矩阵"
         })
+    }
+
+    /** 预览引擎轮一圈：质感LUT → 完整LUT（r171.6 去掉低实用性的逐帧档）。 */
+    fun cyclePreviewEngine() {
+        previewEngine = (previewEngine + 1) % 2
+        Feel.detent(ctx)
+        notify(if (previewEngine == 0) "预览 · 质感 LUT（流畅）"
+               else "预览 · 完整 LUT（贴近冲洗）")
     }
 
     /**
@@ -1323,6 +1384,34 @@ fun CameraScreen(
                         Modifier.size(16.dp),
                     )
                 }
+                // r171.4：预览引擎切换。和测光同级 —— 它决定"取景器里看到什么"，
+                // 是拍照前最常改的一档。三档轮转：质感LUT / 完整LUT / 逐帧引擎。
+                Box(
+                    Modifier.size(30.dp).iosTap(pressScale = 0.9f, haptic = true) {
+                        cyclePreviewEngine()
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ProGlyph(
+                        ProIcon.Film,
+                        if (previewEngine == 0) look.ink2 else look.amber,
+                        Modifier.size(16.dp),
+                    )
+                }
+                // 胶卷柜（r158）：从 ··· 二级菜单提到顶栏。拍完一张想看这一卷时，
+                // 不该再点三个点去翻菜单 —— 它是拍完照的第一反应，和测光同级。
+                Box(
+                    Modifier.size(30.dp).iosTap(pressScale = 0.9f, haptic = true) {
+                        page = CamPage.Rolls
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ProGlyph(
+                        ProIcon.Rolls,
+                        if (rolls.isNotEmpty()) look.amber else look.ink2,
+                        Modifier.size(16.dp),
+                    )
+                }
                 // 归位（r139）：只要有一项停在手动，这颗就是琥珀的；点一下全部回自动。
                 // 放在顶栏而不是菜单里 —— 它是"发现自己调乱了"时的第一反应，
                 // 不该藏在两级菜单后面。
@@ -1390,84 +1479,114 @@ fun CameraScreen(
                     factory = { gl },
                     modifier = Modifier
                         .fillMaxSize()
+                        // r164：取景卡四个独立 pointerInput（点击对焦 / 双指缩放 /
+                        // 上下拖曝光 / 手动对焦拖）合并成**一个 awaitEachGesture**。
+                        // 之前四个 detector 叠在同一节点上互抢 down —— 双指按下时
+                        // tap 或 verticalDrag 先消费，缩放就收不到完整手势，这正是
+                        // "不跟手、有时失效"的根因（和刻度轨踩过的坑同一个）。
                         .pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = { pressAt = it },
-                                // 长按 = AE/AF 锁定，落点是按下那一点：锁住的是
-                                // "我关心的这块光"，不是画面中心。
-                                onLongPress = {
-                                    aeLocked = !aeLocked
-                                    cam.setLock(aeLocked)
-                                    if (aeLocked) {
-                                        val norm = gl.tapNorm(pressAt.x, pressAt.y)
-                                        if (norm != null) {
-                                            focusRing = pressAt
-                                            cam.focusAt(norm.first, norm.second)
+                            val slop = 8.dp.toPx()
+                            val evStep = 44.dp.toPx()
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val pointers = mutableMapOf<androidx.compose.ui.input.pointer.PointerId, androidx.compose.ui.geometry.Offset>(
+                                    down.id to down.position)
+                                var lastDist = 0f
+                                var isZoom = false
+                                var liveZoom = zoomNow.value
+                                var acc = 0f
+                                var lastY = down.position.y
+                                var totalMove = 0f
+                                var longFired = false
+                                val downAt = android.os.SystemClock.uptimeMillis()
+                                val maxDip = caps?.minFocusDiopter ?: 0f
+                                val mfNow = manualFocus
+                                val lockedNow = aeLocked
+
+                                while (true) {
+                                    // Initial pass：在别人消费之前先拿到，避免双指
+                                    // 事件被上级容器/相邻 detector 吃掉导致"有时失效"。
+                                    val ev = awaitPointerEvent(
+                                        androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                    // 同步当前所有触点
+                                    ev.changes.forEach { c ->
+                                        if (c.pressed) pointers[c.id] = c.position
+                                        else pointers.remove(c.id)
+                                    }
+                                    val alive = ev.changes.any { it.pressed }
+                                    when {
+                                        pointers.size >= 2 -> {
+                                            // ---- 双指：缩放（按两指间距比例）
+                                            val it = pointers.values.toList()
+                                            val dist = kotlin.math.hypot(
+                                                it[0].x - it[1].x, it[0].y - it[1].y)
+                                            if (lastDist > 0f && dist > 0f) {
+                                                val ratio = dist / lastDist
+                                                if (ratio.isFinite() && abs(ratio - 1f) > 0.0005f) {
+                                                    val cap = maxZoomNow.coerceAtLeast(1f)
+                                                    liveZoom = (liveZoom * ratio).coerceIn(1f, cap)
+                                                    zoom = liveZoom
+                                                    cam.setZoom(liveZoom)
+                                                    zoomBadge = CamOpticsLabels.zoomLabel(liveZoom)
+                                                }
+                                            }
+                                            lastDist = dist
+                                            isZoom = true
                                         }
-                                        notify("AE / AF 已锁定 · 长按解除")
-                                    } else {
-                                        focusRing = null
-                                        notify("AE / AF 已解除")
+                                        pointers.size == 1 && isZoom -> {
+                                            // 一指抬起、缩放结束：重置基准，本手势不再判点击
+                                            lastDist = 0f
+                                        }
+                                        pointers.size == 1 -> {
+                                            // ---- 单指：拖动（曝光 / 手动对焦）
+                                            val p = pointers.values.first()
+                                            val dy = p.y - lastY
+                                            lastY = p.y
+                                            totalMove += kotlin.math.abs(dy)
+                                            if (totalMove > slop) {
+                                                if (mfNow && maxDip > 0f) {
+                                                    acc = (acc + dy / 520f * maxDip).coerceIn(0f, maxDip)
+                                                    diopter = acc
+                                                    cam.setManualFocus(true, diopter)
+                                                    focusRing = null
+                                                } else if (!manualFocus) {
+                                                    acc += dy
+                                                    while (acc <= -evStep) { acc += evStep; stepEv(1) }
+                                                    while (acc >= evStep) { acc -= evStep; stepEv(-1) }
+                                                }
+                                            } else if (android.os.SystemClock.uptimeMillis() - downAt > 500 && !longFired) {
+                                                // 长按 = AE/AF 锁定
+                                                longFired = true
+                                                val next = !lockedNow
+                                                aeLocked = next
+                                                cam.setLock(next)
+                                                if (next) {
+                                                    val norm = gl.tapNorm(down.position.x, down.position.y)
+                                                    if (norm != null) {
+                                                        focusRing = down.position
+                                                        cam.focusAt(norm.first, norm.second)
+                                                    }
+                                                    notify("AE / AF 已锁定 · 长按解除")
+                                                } else {
+                                                    focusRing = null
+                                                    notify("AE / AF 已解除")
+                                                }
+                                                Feel.detent(ctx)
+                                            }
+                                        }
                                     }
-                                    Feel.detent(ctx)
-                                },
-                            ) { off ->
-                                val norm = gl.tapNorm(off.x, off.y)
-                                if (norm != null) {
-                                    focusRing = off
-                                    cam.focusAt(norm.first, norm.second)
-                                    Feel.tap(ctx)
+                                    if (!alive) break
                                 }
-                            }
-                        }
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, _, z, _ ->
-                                if (z != 1f) {
-                                    val cap = maxZoomNow.coerceAtLeast(1f)
-                                    zoom = (zoom * z).coerceIn(1f, cap)
-                                    cam.setZoom(zoom)
-                                }
-                            }
-                        }
-                        // 上下拖画面 = 调曝光（手机相机最顺手的一个手势）。
-                        .pointerInput(focusRing != null) {
-                            if (manualFocus) return@pointerInput
-                            val perStep = 44.dp.toPx()
-                            var acc = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { acc = 0f },
-                            ) { change, dy ->
-                                change.consume()
-                                acc += dy
-                                while (acc <= -perStep) {
-                                    acc += perStep
-                                    stepEv(1)
-                                }
-                                while (acc >= perStep) {
-                                    acc -= perStep
-                                    stepEv(-1)
-                                }
-                            }
-                        }
-                        // 手动对焦时，竖向拖动变成拉焦平面。
-                        .pointerInput(manualFocus, caps?.minFocusDiopter) {
-                            val maxDip = caps?.minFocusDiopter ?: 0f
-                            if (maxDip <= 0f) return@pointerInput
-                            var acc = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { acc = diopter; manualFocus = true },
-                                onDragEnd = {
-                                    if (manualFocus) {
-                                        cam.setManualFocus(true, diopter)
-                                        Feel.detent(ctx)
+                                // 单指短按抬起 = 点击对焦（缩放/拖动/长按都不算）
+                                if (!isZoom && totalMove <= slop && !longFired) {
+                                    val norm = gl.tapNorm(down.position.x, down.position.y)
+                                    if (norm != null) {
+                                        focusRing = down.position
+                                        cam.focusAt(norm.first, norm.second)
+                                        Feel.tap(ctx)
                                     }
-                                },
-                            ) { change, dy ->
-                                change.consume()
-                                acc = (acc + dy / 520f * maxDip).coerceIn(0f, maxDip)
-                                diopter = acc
-                                cam.setManualFocus(true, diopter)
-                                focusRing = null
+                                }
+                                if (mfNow && maxDip > 0f && totalMove > slop) Feel.detent(ctx)
                             }
                         },
                 )
@@ -1658,26 +1777,8 @@ fun CameraScreen(
                                 .padding(bottom = 6.dp),
                         )
                     }
-                    CamShutterSelector(
-                        look = look,
-                        ev = "EV $evText",
-                        evManual = ev != 0,
-                        shutter = shutterText,
-                        prev = prevShutter,
-                        next = nextShutter,
-                        onPrev = { nudgeShutter(-1) },
-                        onNext = { nudgeShutter(1) },
-                        // 中间那格点一下 = 快门回自动（和滚轮第 0 档 "A" 同一个语义）
-                        onAuto = {
-                            if (manualShutter) {
-                                manualShutter = false
-                                pushManualExposure()
-                                Feel.toggle(ctx)
-                            } else {
-                                Feel.tap(ctx)
-                            }
-                        },
-                    )
+                    // r162：下方刻度尺已经显示焦段，取景卡不再重复倍率条 ——
+                    // 取景器只留给画面。
                 }
 
                 // 画面正中浮一下 "EV +0.7"：拖动时只露 0.9 秒。
@@ -1693,6 +1794,24 @@ fun CameraScreen(
                         Text(
                             "EV $evText",
                             color = CamSkin.amber, fontSize = 13.sp,
+                            fontWeight = FontWeight.Black, fontFamily = Dv.mono,
+                        )
+                    }
+                }
+
+                // r164：捏合倍率提示 —— 和 EV 提示同一位置、同一套样式。
+                if (zoomBadge != null) {
+                    LaunchedEffect(zoomBadge) { delay(900); zoomBadge = null }
+                    Box(
+                        Modifier
+                            .align(Alignment.Center)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = 0.54f))
+                            .padding(horizontal = 16.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            zoomBadge ?: "",
+                            color = CamSkin.amber, fontSize = 15.sp,
                             fontWeight = FontWeight.Black, fontFamily = Dv.mono,
                         )
                     }
@@ -1810,7 +1929,7 @@ fun CameraScreen(
                     )
                 }
                 CamPillKey(
-                    look, Modifier.weight(1f).height(40.dp),
+                    look, Modifier.width(96.dp).height(40.dp),
                     onClick = { cycleAwb() },
                 ) {
                     // 一行两个量：左边 7sp 的 "WB" 是这颗键的**身份**，右边是值。
@@ -1820,8 +1939,11 @@ fun CameraScreen(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        // [r148.1] 7sp → 8.5sp。"WB" 是这颗键的身份标记，7sp 在
+                        // 600dpi 屏上只有 26px 高，缩到几乎看不见；再小也不能小于
+                        // 这个尺寸，否则它读起来像一粒灰。
                         Text(
-                            "WB", color = look.ink3, fontSize = 7.sp,
+                            "WB", color = look.ink3, fontSize = 8.5.sp,
                             letterSpacing = 1.2.sp, fontWeight = FontWeight.Medium,
                         )
                         Spacer(Modifier.width(8.dp))
@@ -1832,10 +1954,13 @@ fun CameraScreen(
                             modifier = Modifier.weight(1f),
                             textAlign = TextAlign.Center,
                         )
-                        // 右边留一个和 "WB" 等宽的空位，值才真的落在胶囊正中
-                        Spacer(Modifier.width(26.dp))
+                        // r158.2：胶囊收窄到 96dp 后不再留右侧空位（原来是为了让
+                        // 值在宽胶囊里"假居中"，窄胶囊里再留就把值挤没了）。
                     }
                 }
+                // r158.1：模式胶囊组(画幅/白平衡)与开关圆键组(网格/闪光/翻转)
+                // 中间用弹性空位分开 —— 两种形状不再均匀混排，而是两族各占一边。
+                Spacer(Modifier.weight(1f))
                 CamRoundKey(
                     look, 40.dp, on = cfg.grid > 0,
                     onClick = {
@@ -1874,7 +1999,27 @@ fun CameraScreen(
 
             Spacer(Modifier.height(8.dp))
 
-            // ---- 第二排：两根刻度轨（内容随底部分段切换）
+            // r159：分段从"圆键面板内部"移到**两根轨的正上方** —— 它控制的是
+            // 这两根轨，就该和它们待在一起。原来手要在面板里切模式、再跨到面板外
+            // 拖轨，两个视觉区域来回跳；现在切换和拖动在同一处完成。
+            // ---- 第四排：分段。它切换上面第二排那两根轨在量什么。
+            //
+            // [r139] 名字必须**说清那两根轨是谁**。上一版叫「测光 / 记录 / 半格」——
+            // 那三个词是三种拍摄风格，可它们真正干的事只是换了两根刻度轨的内容
+            // （焦距+EV / ISO+快门 / 画幅+对焦），按下去找不到"测光"在哪。
+            // 现在直接印那两根轨的名字，横着读一遍就知道点进去能调什么。
+            CamSegment(
+                look,
+                labels = deckLabels,
+                index = deckMode,
+                onSelect = { if (it != deckMode) { deckMode = it; Feel.detent(ctx) } },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+
+            Spacer(Modifier.height(6.dp))
+
+            // ---- 第二排：两根刻度轨（内容随分段切换）
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1942,11 +2087,6 @@ fun CameraScreen(
                             look, mmLabels, zoomIdx, "焦距", unit = "MM",
                             onIndex = { i -> applyZoomStop(i) },
                             modifier = Modifier.weight(1f),
-                            // 长按 = 看机身到底有哪几颗镜头（0.6× / 1× / 3×…），
-                            // 一格一格挪不如直接点名。
-                            onLongPress = {
-                                if (anchorList.size > 1) lensPicker = !lensPicker
-                            },
                         )
                         CamRailRow(
                             look, evRailLabels, evIdx, "EV", unit = "EV",
@@ -2021,8 +2161,9 @@ fun CameraScreen(
                     Modifier.weight(1f),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    CamRoundKey(look, 52.dp, onClick = { page = CamPage.Rolls }) {
-                        ProGlyph(ProIcon.Film, look.ink2, Modifier.size(20.dp))
+                    // r155：圆键图标就是当前这支胶片的真实包装，不再是通用胶卷符号
+                    CamRoundKey(look, 52.dp, onClick = { filmPickerOpen = true }) {
+                        FilmBoxIcon(activeFilm, Modifier.size(26.dp))
                     }
                     Spacer(Modifier.height(5.dp))
                     // 片名用英文短名：中文后缀（"· 增感"、"· 自然色"）挤在这 8.5sp
@@ -2031,21 +2172,6 @@ fun CameraScreen(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
-
-            // ---- 第四排：分段。它切换上面第二排那两根轨在量什么。
-            //
-            // [r139] 名字必须**说清那两根轨是谁**。上一版叫「测光 / 记录 / 半格」——
-            // 那三个词是三种拍摄风格，可它们真正干的事只是换了两根刻度轨的内容
-            // （焦距+EV / ISO+快门 / 画幅+对焦），按下去找不到"测光"在哪。
-            // 现在直接印那两根轨的名字，横着读一遍就知道点进去能调什么。
-            CamSegment(
-                look,
-                labels = deckLabels,
-                index = deckMode,
-                onSelect = { if (it != deckMode) { deckMode = it; Feel.detent(ctx) } },
-                modifier = Modifier.fillMaxWidth(),
-            )
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -2079,6 +2205,9 @@ fun CameraScreen(
                     // 因为那颗图标不带文字，第一次用的人不一定认得。
                     "全部归自动" to { resetAll() },
                     "镜头" to { page = CamPage.Lens },
+                    // r162：焦段轨的长按改成微调浮层后，镜头快选从这里进 ——
+                    // 不能因为改了手势就把"选哪颗镜头"这个功能弄丢。
+                    "切换镜头" to { lensPicker = !lensPicker },
                     "胶卷柜" to { page = CamPage.Rolls },
                     "取景校准" to { calPanel = true },
                     "设置" to { page = CamPage.Settings },
@@ -2096,6 +2225,30 @@ fun CameraScreen(
                     }
                 }
             }
+        }
+
+        // r154.2：底部胶片浮现面板。点右下角胶片圆键弹出，选片不自动关，由用户关。
+        // 相纸按胶片官方推荐自动配（defaultPrintForFilm），不在这里选。
+        if (filmPickerOpen) {
+            FilmPickerSheet(
+                currentFilm = activeFilm,
+                onPick = { filmId, scope ->
+                    val paper = defaultPrintForFilm(filmId)
+                    if (scope == 1) {
+                        // 装整卷
+                        val cur = rolls.lastOrNull { !it.full }
+                        if (cur != null) rolls = RollStore.setStock(ctx, rolls, cur.id, filmId, paper)
+                        else { pendingRollFilm = filmId; pendingRollPrint = paper }
+                        overrideFilm = null; overridePrint = null; overrideOnce = false
+                    } else {
+                        // 仅下一张：拍完自动清除
+                        overrideFilm = filmId; overridePrint = paper; overrideOnce = false
+                    }
+                    // r154.2：选完**不自动关**。用户要能连着点几支比较取景器里的
+                    // 差别；关不关由他自己决定（点 × 或点面板外面）。
+                },
+                onDismiss = { filmPickerOpen = false },
+            )
         }
 
         if (countdown > 0) {
@@ -2190,7 +2343,7 @@ fun CameraScreen(
                                 // 新卷装的是**主界面当前选的那支胶片** —— 换卷就是换药，
                                 // 不该继承上一卷的选择（那会让人以为主界面选胶片没生效）。
                                 val (list, _) = RollStore.newRoll(
-                                    ctx, rolls, film, print, cfg.rollLen,
+                                    ctx, rolls, pendingRollFilm ?: film, pendingRollPrint ?: print, cfg.rollLen,
                                 )
                                 rolls = list
                             },
@@ -2231,7 +2384,14 @@ fun CameraScreen(
                                         Diagnostics.log("roll", "冲洗 ${f.id} → ${u.lastPathSegment}")
                                         u
                                     }
-                                    onDevelop(uris, roll.stock, roll.print)
+                                    // r153：冲洗优先按**拍摄时实际用的胶片**。逐张覆盖过的帧
+                                    // 带着自己的 film/print；没覆盖的回退到卷的。多张混片时取
+                                    // 第一张的（进主界面后仍可改选别的胶片）。
+                                    val devFilm = frames.firstOrNull()?.film ?: roll.stock
+                                    val devPrint = frames.firstOrNull()?.print ?: roll.print
+                                    Diagnostics.log("roll", "冲洗胶片 $devFilm / $devPrint" +
+                                        if (frames.firstOrNull()?.film != null) "（逐张指定）" else "（本卷）")
+                                    onDevelop(uris, devFilm, devPrint)
                                 },
                                 onDeleteFrames = { ids -> rolls = RollStore.removeFrames(ctx, rolls, roll.id, ids) },
                                 onDeleteRoll = {
@@ -2913,7 +3073,7 @@ fun UnsupportedRuler(title: String, note: String, onClose: () -> Unit, modifier:
         Spacer(Modifier.height(6.dp))
         Text(note, color = CamSkin.inkFaint, fontSize = 10.sp, lineHeight = 15.sp)
         Spacer(Modifier.height(10.dp))
-        PageChip("知道了", false) { onClose() }
+        PageChip("关闭", false) { onClose() }
     }
 }
 
@@ -2986,7 +3146,7 @@ private fun mirrorToGallery(ctx: Context, bytes: ByteArray, ext: String, ts: Lon
             File(dir, name).writeBytes(bytes)
         }
     }.onFailure {
-        Diagnostics.notice(ctx, "照片已存进本卷，但没能写入相册", "cam")
+        Diagnostics.notice(ctx, "照片已存入本卷，系统相册写入失败", "cam")
     }
 }
 
@@ -3026,7 +3186,7 @@ private fun mirrorRaw(ctx: Context, bytes: ByteArray, ts: Long) {
             File(dir, name).writeBytes(bytes)
         }
     }.onFailure {
-        Diagnostics.notice(ctx, "RAW 已存进本卷，但没能写入相册", "cam")
+        Diagnostics.notice(ctx, "RAW 已存入本卷，系统相册写入失败", "cam")
     }
 }
 
@@ -3085,7 +3245,15 @@ private object DevicePosture {
     /** 机身是否横着。null = 还没收到样本。 */
     @Volatile private var sideways: Boolean? = null
 
-    /** 横着时哪一端朝上：ax < 0（右边缘朝下、左边缘朝上）→ 屏幕旋转 90。 */
+    /**
+     * 横着时哪一端朝上。
+     *
+     * [r171.9.9 修复] 原来写的是 `ax < 0`，注释也跟着说反了。Android 加速度计
+     * 在静止时报告的是**支撑力方向**：手机左侧朝上、右侧压在桌面时，重力沿
+     * +X（屏幕右）方向拉，加速度计读数 ax ≈ +9.8 —— 所以 ax > 0 才是
+     * "左边缘朝上"。原来判反，横持这一端算出 270° 而非 90°，
+     * `imageRotation = 传感器角90 − 270 = 180` —— 拍出来的照片整整倒转 180°。
+     */
     @Volatile private var leftEdgeUp = true
 
     /** 机身是不是倒过来（顶部朝下）。 */
@@ -3119,7 +3287,7 @@ private object DevicePosture {
                 // 平放时重力几乎全压在 z 上，"横竖"没有意义，保持上一次的结论
                 if (abs(az) > 7.2f) return
                 sideways = abs(ax) > abs(ay) * 1.15f
-                leftEdgeUp = ax < 0f
+                leftEdgeUp = ax > 0f   // [r171.9.9] ax>0 = 左边缘朝上（见字段注释）
                 upsideDown = !sideways!! && ay < 0f
                 // 候选角：先算出来，稳住 180ms 再提交。
                 val c = when {
@@ -3169,3 +3337,19 @@ private object DevicePosture {
         return rotation
     }
 }
+
+/**
+ * 拍照落盘的进程级作用域（r148.4）。
+ *
+ * 原来 `cam.onJpeg` / `cam.onDng` 里用的是 `rememberCoroutineScope()`：那个 scope 的
+ * 生命周期就是 CameraScreen 这次 composition。按下快门之后马上返回上一页，composition
+ * 消失 → 协程被取消 → `encodeNegative` 没跑完、`writeBytes` 根本没执行，**这一张底片
+ * 就凭空消失了**，而且界面已经卸载，连"写入失败"都弹不出来。
+ *
+ * 拍完一张就返回是这个页面最常见的用法，所以它必须活得比页面长。用 SupervisorJob
+ * 保证一张写失败不会连带取消其他张；里面的 UI 反馈仍然走 `gl.post { }`，页面没了
+ * 就是没人看，不影响文件落盘。
+ */
+private val saveScope = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+)

@@ -218,6 +218,9 @@ fun FilmPaperTab(
     bwGrade: String = BW_GRADE_DEFAULT, onBwGrade: (String) -> Unit = {},
     scanFilm: Boolean, onScanFilm: (Boolean) -> Unit,
     diActive: Boolean, onDi: (Boolean) -> Unit,
+    /** r171：正片免纸。开 + 正片时自动直扫，关则相纸路径。 */
+    autoScanPositive: Boolean = false, onAutoScanPositive: (Boolean) -> Unit = {},
+    isPositiveFilm: Boolean = false,
     exposureEv: Float, onEvChange: (Float) -> Unit, onEvCommit: () -> Unit,
     filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     /** 当前屏幕上真正显示的那批型号 —— 缩略图只渲这些。 */
@@ -225,6 +228,8 @@ fun FilmPaperTab(
     reduceMotion: Boolean,
     /** [r113] 胶片 / 相纸 已经提到一级页签，页内不再重复一行子页签。 */
     showSubtabs: Boolean = true,
+    /** [r157] 空状态：格子改画胶片包装盒，不渲染彩条测试帧。 */
+    usePackageArt: Boolean = false,
 ) {
     // section = 0 胶片, 1 相纸。
     //
@@ -301,11 +306,19 @@ fun FilmPaperTab(
             // DI 又完全绕过相纸）。以前用两块"选项牌"表达，还得靠一行小字解释
             // "打开会先关掉直扫" —— 那是把一条规则写成了文案。三段 chip 直接把
             // 规则画出来：永远只有一段亮着，点哪段就是哪段。
+            // [r171.9.9] 出片三选一 + 正片免纸合并成一行。
+            //
+            // r171.1 曾把「正片免纸」拆成独立整行（两行说明+开关，40dp 高），
+            // 理由是和三选一挤一行会把标签压小。但实测那一整行占掉了胶片页
+            // 顶部最值钱的位置，而且说明文字大部分时候是灰的"当前不适用"。
+            // 现在三选一用 cellWidth 固定、fill=false，右边本来就有留白 ——
+            // 把开关收进同一行右端（贴右边界），标签缩成「免纸」两字，
+            // 适用性靠置灰表达，不再用一整行文案解释。
             Row(
                 Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 8.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("出片", color = Dv.label2, fontSize = Dv.Type.body.sp, letterSpacing = 0.2.sp)
+                Text("出片", color = Dv.label2, fontSize = Dv.Type.body.sp)
                 Spacer(Modifier.width(10.dp))
                 // [r130] 三选一同样收成一条分段条，一体性和「色彩」那排一致。
                 // 互斥关系由 index 表达（永远只有一段亮），不再用文案解释。
@@ -320,8 +333,21 @@ fun FilmPaperTab(
                         if (diActive != wantDi) onDi(wantDi)
                     },
                     reduceMotion = reduceMotion, compact = true, fill = false,
-                    cellWidth = 56.dp,
+                    cellWidth = 52.dp,
                 )
+                Spacer(Modifier.weight(1f))
+                // 正片免纸：贴右边界，标签与开关同一基线；非反转片时置灰。
+                Text("免纸",
+                    color = if (isPositiveFilm) Dv.label2 else Dv.label4,
+                    fontSize = Dv.Type.micro.sp)
+                Spacer(Modifier.width(6.dp))
+                DvToggle(autoScanPositive, onAutoScanPositive,
+                    enabled = isPositiveFilm, desc = "正片免纸")
+            }
+            // 只在真的生效时用一行 Hint 说明；原来那句常驻的"当前不适用"删掉。
+            if (autoScanPositive && isPositiveFilm) {
+                Hint("选反转片自动跳过相纸直扫；关掉则可用相纸印反转片。",
+                    Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp), maxLines = 1)
             }
             when {
                 scanFilm -> Hint(
@@ -539,20 +565,45 @@ fun FilmPaperTab(
                                         cache = thumbCache,
                                         id = if (section == 0) "${v.id}@$printVariant" else "$filmVariant@${v.id}",
                                         byFilm = section == 0,
+                                        // 空状态画包装盒；相纸页画相纸自己的包装（用 filmPackage 的兜底样式）
+                                        placeholderId = if (usePackageArt) v.id else null,
                                     )
                                 }
                                 Spacer(Modifier.height(5.dp))
-                                Text(
-                                    v.label,
-                                    color = if (sel) Dv.label1 else Dv.label2,
-                                    fontSize = 11.sp, lineHeight = 13.5.sp,
-                                    fontWeight = if (sel) FontWeight.Medium else FontWeight.Normal,
-                                    letterSpacing = 0.2.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Start,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Spacer(Modifier.height(6.dp))
+                                // [r148.1] 片名按 " · " 拆成主名 + 后缀两行，定高 28dp。
+                                //
+                                // 之前是"单行 + 省略号"：长名字被切成 "…增"，而后缀恰恰
+                                // 是区分同型号不同乳剂的唯一线索（Push 1 增感 / 自然色 /
+                                // 鲜艳）。直接放开成两行更糟 —— 断行会落在词中间，第二行
+                                // 只剩一个"感"字；而且两行的格子比一行的顶得下一排参差不齐。
+                                // 现在主名一行、后缀一行（后缀略小略淡），高度固定，
+                                // 三列永远对齐，也不会把词切断。
+                                val nameDot = v.label.indexOf(" · ")
+                                val mainName = if (nameDot > 0) v.label.substring(0, nameDot) else v.label
+                                val subName = if (nameDot > 0) v.label.substring(nameDot + 3) else ""
+                                Column(Modifier.fillMaxWidth().height(28.dp)) {
+                                    Text(
+                                        mainName,
+                                        color = if (sel) Dv.label1 else Dv.label2,
+                                        fontSize = 11.sp, lineHeight = 13.5.sp,
+                                        fontWeight = if (sel) FontWeight.Medium else FontWeight.Normal,
+                                        letterSpacing = 0.2.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Start,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    if (subName.isNotEmpty()) {
+                                        Text(
+                                            subName,
+                                            color = Dv.label3,
+                                            fontSize = 9.5.sp, lineHeight = 12.sp,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Start,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(5.dp))
                             }
                             }
                         }
@@ -613,7 +664,15 @@ fun FilmPaperTab(
  *  3. 到位时 180ms 淡入，不再硬切。
  */
 @Composable
-private fun FilmThumb(cache: Map<String, Bitmap>, id: String, byFilm: Boolean) {
+private fun FilmThumb(cache: Map<String, Bitmap>, id: String, byFilm: Boolean,
+                      placeholderId: String? = null) {
+    // r157：空状态（还没导入照片）时，格子里画真实胶片包装盒，
+    // 不再是引擎用彩条测试帧渲出来的那片彩虹。用 Layout 层判断而非改 thumbSrc，
+    // 这样导入真照片后同一套缩略图逻辑原样接管，不碰现有渲染路径。
+    if (placeholderId != null) {
+        FilmPackageArt(placeholderId, Modifier.fillMaxSize(0.82f), showSpeed = true)
+        return
+    }
     // key 是 "胶片@相纸"。胶片页每格换的是胶片（比前缀），相纸页每格换的是相纸（比后缀）——
     // 弄反了的话，相纸页 8 格的前缀都是同一支胶片，会全都命中同一张图。
     val me = if (byFilm) id.substringBefore('@') else id.substringAfter('@')
@@ -716,6 +775,10 @@ fun FormatTab(
     // 这张照片有没有可印的拍摄数据（EXIF 快门/光圈/模式…）。没有时「DATA 字面」
     // 印出来是一片空白 —— 与其留一个点了没反应的空档，不如当场标成不可用。
     hasShootingData: Boolean,
+    /** r169：画布色域。引擎已烘焙 sRGB/P3/ProPhoto/Adobe RGB，这里只做选择。 */
+    canvasGamut: String = "sRGB", onCanvasGamut: (String) -> Unit = {},
+    /** r169：3FR 机内裁切生效中（此时裁剪比例由相机决定，不是居中比例）。 */
+    cameraCropActive: Boolean = false,
     reduceMotion: Boolean,
 ) {
     // 折叠状态只是"看哪一组"，与参数无关，不参与配方。
@@ -733,6 +796,50 @@ fun FormatTab(
             .verticalScroll(rememberScrollState())
             .padding(vertical = 2.dp)
     ) {
+        // [r171.9.8] 画布色域做成可展开：默认只有一行「画布色域 / 当前值 / 展开箭头」，
+        // 与下面的「画幅 / 曝光」各行同构；展开后才出现选择条与说明。
+        // 原来它常驻占掉调校页顶部一整行 + 一行说明，把下面的选项往下挤。
+        // 文字与界面统一用 Dv.Type.body / Dv.label2，不再单独加字距。
+        var gamutOpen by remember { mutableStateOf(false) }
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp, bottom = 2.dp)
+                .clip(RoundedCornerShape(Dv.rBtn))
+                .iosTap { gamutOpen = !gamutOpen },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("画布色域", color = Dv.label2, fontSize = Dv.Type.body.sp)
+            Spacer(Modifier.weight(1f))
+            Text(
+                if (canvasGamut == "Adobe RGB (1998)") "Adobe RGB" else canvasGamut,
+                color = Dv.label3, fontSize = Dv.Type.micro.sp,
+            )
+            Spacer(Modifier.width(6.dp))
+            ProGlyph(
+                ProIcon.Chevron, Dv.label3,
+                Modifier.size(12.dp).graphicsLayer { rotationZ = if (gamutOpen) 180f else 0f },
+            )
+        }
+        if (gamutOpen) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DvPickerBar(
+                    labels = GamutProof.NAMES.map { if (it == "Adobe RGB (1998)") "Adobe RGB" else it },
+                    index = GamutProof.NAMES.indexOf(canvasGamut).coerceAtLeast(0),
+                    onSelect = { onCanvasGamut(GamutProof.NAMES[it]) },
+                    modifier = Modifier.weight(1f),
+                    reduceMotion = reduceMotion,
+                )
+            }
+            Text(
+                "画布色域决定冲洗时的工作色彩空间；导出格式单独选择目标色域。",
+                color = Dv.label3, fontSize = Dv.Type.micro.sp, lineHeight = 13.sp,
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp),
+            )
+        }
+
         // ================= 0 · 画幅 =================
         Section("画幅", "geometry", 0, 0 in open, ::toggle,
             trailing = { Label(FORMATS.getOrElse(formatIdx) { "" }, color = Dv.label3, size = 10.5f) }) {
@@ -753,14 +860,19 @@ fun FormatTab(
                     verticalAlignment = Alignment.CenterVertically) {
                     GlyphIcon(Glyph.Undo, Dv.accent, 14.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("片边开启中 · 画框与画幅由「片边 · 片幅」接管，下面的裁剪与拉直此刻不生效（关掉片边即恢复）",
+                    Text("片边已开启：画框与画幅由片边控制，下方裁剪与拉直暂不生效；关闭片边后恢复。",
                         color = Dv.orangeLight, fontSize = 11.sp, lineHeight = 14.sp)
                 }
                 Spacer(Modifier.height(8.dp))
             }
             ChipScroller(FORMATS.map { it to it }, formatIdx, onFormat)
             Spacer(Modifier.height(6.dp))
-            ParamRow("裁剪比例", CROP_RATIOS.getOrNull(cropRatioIdx)?.first ?: "原始")
+            ParamRow("裁剪比例", if (cameraCropActive) "机内裁切" else CROP_RATIOS.getOrNull(cropRatioIdx)?.first ?: "原始")
+            if (cameraCropActive) {
+                Text("相机写入的裁切已应用；点下方任一比例可改回手动裁剪。",
+                    color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp))
+            }
             ChipScroller(CROP_RATIOS.mapIndexed { i, p -> i to p.first }, cropRatioIdx, onCropRatio)
             Spacer(Modifier.height(8.dp))
             ParamBlock("拉直", "%+.1f°".format(rotationDeg), note = "±15°") {
@@ -814,10 +926,9 @@ fun FormatTab(
                 }
             }) {
             Text(
-                "作用在胶片看到光之前：压高光，胶片就少曝一点；提阴影，暗部不必靠相纸硬拉。" +
-                    "滑杆松手即按原片重算，不用再点「应用」。",
+                "调整进入胶片前的动态范围，松手后自动按原片重算。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp,
-                modifier = Modifier.padding(bottom = 2.dp)
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp)
             )
             // [r49.3] 「拖了没反应」的另一半原因：主图默认开着自动曝光，它会把整体
             // 亮度重新配平到中灰。于是「场景曝光」表现为胶片吃到的光量变了（高光余量、
@@ -831,16 +942,14 @@ fun FormatTab(
                     .background(Orange.copy(alpha = 0.08f))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text("RAW 的像素在引擎里，这条曲线暂不适用；导入 JPEG / PNG 等栅格照片后可用。",
+                    Text("当前 RAW 照片不支持解码曲线，请导入 JPEG / PNG 后使用。",
                         color = Dv.orangeLight, fontSize = 11.sp, lineHeight = 14.sp)
                 }
             } else {
             Text(
-                "注意：主图开着自动曝光，整体亮度会被它重新配平到中灰。所以「场景曝光」" +
-                    "主要改变胶片吃到多少光（高光余量与颗粒跟着变），画面不会整体变亮变暗；" +
-                    "「阴影 / 高光」改的是影调形状，不受配平影响。",
+                "自动曝光会平衡整体亮度；场景曝光改变进光量，阴影/高光调整影调形状。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                modifier = Modifier.padding(bottom = 4.dp)
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp)
             )
             ParamBlock("场景曝光", "%+.1f EV".format(sceneCurve.ev), note = "−3…+3") {
                 TickerSlider(
@@ -866,7 +975,7 @@ fun FormatTab(
                     valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f,
                     reduceMotion = reduceMotion, default = 0f)
             }
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     when {
                         sceneCurve.isIdentity -> "与原片一致"
@@ -888,13 +997,13 @@ fun FormatTab(
             Text(
                 "两张画面放进同一格底片：双曝是两次曝光的光相加，半格组是同一格里并排两格 18×24",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp,
-                modifier = Modifier.padding(bottom = 6.dp)
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 6.dp)
             )
             CompositeRow("双重曝光", "第二张的光叠在现在这张上", "选择第二张", compositeBusy, onDoubleExposure)
             CompositeRow("半格组", "左右两格，共用这支胶片与相纸", if (pairActive) "重选第二张" else "选择第二张",
                 compositeBusy, onHalfFramePair)
             if (pairActive) {
-                Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("半格组开启中 · 片幅已锁 135 半格", color = Dv.accent, fontSize = 11.sp,
                         modifier = Modifier.weight(1f))
                     Text("退出", color = Dv.label2, fontSize = 11.sp,
@@ -904,7 +1013,7 @@ fun FormatTab(
                 }
             }
             if (canUndoComposite) {
-                Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("想回到叠片之前那张？", color = Dv.label3, fontSize = 11.sp,
                         modifier = Modifier.weight(1f))
                     Text("撤销叠片", color = Dv.label2, fontSize = 11.sp,
@@ -921,7 +1030,7 @@ fun FormatTab(
             if (!overscanActive) {
                 Text("开启后按所选片幅重排画面：片门、齿孔、片基上的厂商边码都会出现",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(vertical = 4.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp, bottom = 4.dp))
             } else {
                 // [r112] 片幅清单只有一份（OverscanFrame.osFormatList），标签也由 id 导出。
                 // 以前这里另写 17 项标签、取景台用 12 项 id，两边靠 osFormatKey 来回翻；
@@ -996,9 +1105,9 @@ fun FormatTab(
                             { onEdgeExtra(edgeExtra.copy(fNumber = f)); onEdgeExtraCommit() }, size = 11)
                     }
                 }
-                Text("它不印字，只决定片门边缘的柔和度：光圈越大越锐。f/2.8 约 52 μm、f/22 约 7 μm，在 135 画幅上不到 0.2%，全尺寸导出才勉强分辨得出",
+                Text("控制片门边缘柔和度，光圈越大越锐利；细节需全尺寸导出才可见。",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp, bottom = 2.dp))
                 Spacer(Modifier.height(8.dp))
                 ParamBlock("起始帧号", if (edgeExtra.frameNumber <= 0) "随机" else "${edgeExtra.frameNumber}",
                     note = "0 = 由种子决定") {
@@ -1030,7 +1139,7 @@ fun FormatTab(
             if (!dateBack.active) {
                 Text("相机在底片上烧的日期。可印在画面角落，也可印在齿孔之间（需片边）",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(vertical = 4.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp, bottom = 4.dp))
             } else {
                 // [r19] 「DATA」面印的是**这张照片自己的**快门/光圈/模式/焦距（来自 EXIF）。
                 // 截图、导出的 PNG、没有 EXIF 的图 —— 这一档以前看着可选、点了却印出一片空白。
@@ -1041,7 +1150,7 @@ fun FormatTab(
                 if (!hasShootingData) {
                     Text("这张照片没有拍摄数据（EXIF），所以「DATA」面印不出内容 —— 已置灰",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                        modifier = Modifier.padding(start = 2.dp, top = 2.dp))
+                        modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
                 }
                 // 「齿孔间」是把字印在片基/齿孔之间，只有开了片边才有那块位置。
                 // 没开片边时引擎直接跳过整个日期节点（那就等于开关失效），所以置灰并说清。
@@ -1053,11 +1162,11 @@ fun FormatTab(
                 if (!overscanActive && dateBack.placement == "frame") {
                     Text("「齿孔间」需要片边提供位置；开启「片边」后才能选",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                        modifier = Modifier.padding(start = 2.dp, top = 2.dp))
+                        modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
                 } else if (!overscanActive && dateBack.placement == "rebate") {
                     Text("现在是「齿孔间」但片边没开 —— 这行字不会印出来，请开启片边或切回「画面内」",
                         color = Dv.red.copy(alpha = 0.85f), fontSize = 11.sp, lineHeight = 13.sp,
-                        modifier = Modifier.padding(start = 2.dp, top = 2.dp))
+                        modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
                 }
                 EnumRow("角落", listOf("br", "bl", "tr", "tl"), dateBack.corner,
                     { applyDate(dateBack.copy(corner = it)) }) {
@@ -1097,7 +1206,7 @@ fun FormatTab(
             trailing = { Label("%+.1f 档".format(brightStops), color = Dv.label3, size = 10.5f) }) {
             Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                modifier = Modifier.padding(bottom = 4.dp))
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
             // [r19] 「校色 / 原色」的常驻说明位。胶片页上那一排只是两个词，这里
             // 负责回答"它到底在做什么"：彩扩机会按每支胶片各自的中性滤片把它配平到
             // 同一个中性点（所以 26 支印出来几乎一样）；关掉配平、共用一套滤片，
@@ -1173,7 +1282,7 @@ fun FormatTab(
             if (darkroom.cmActive) {
                 Text("开关只是许可：0 档即原样。打开时会先把高光侧置 2 档，可直接归零",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                    modifier = Modifier.padding(top = 2.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
                 ParamBlock("高光侧", "%.1f 档".format(darkroom.cmHighlights), note = "多曝 · 压住高光") {
                     TickerSlider(value = darkroom.cmHighlights,
                         onValueChange = { onDarkroom(darkroom.copy(cmHighlights = it)) },
@@ -1198,10 +1307,9 @@ fun FormatTab(
                         onValueChangeFinished = onDarkroomCommit, valueRange = 0.002f..0.12f,
                         snapStep = 0.002f, majorStep = 0.02f, reduceMotion = reduceMotion, default = 0.03f)
                 }
-                Text("尺度决定分区有多粗：0.02 只压暗小片天空，0.1 会把整片天当成一个区。" +
-                    "松手后才出图 —— 每次都要重算一遍蒙版，这是全流程里最贵的一步",
+                Text("尺度越大分区越粗；松手后重算蒙版并出图。",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                    modifier = Modifier.padding(top = 2.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
             }
         }
 
@@ -1223,10 +1331,9 @@ fun FormatTab(
                     valueRange = 0.2f..4f, snapStep = 0.05f, majorStep = 1f,
                     reduceMotion = reduceMotion, default = 1f)
             }
-            Text("它拉伸的是负片密度曲线的横轴，不是像素：往小是硬调负片（黑得更快），往大是宽容度更大的软调。" +
-                "改一次要重冲负片，松手后出图",
+            Text("调整负片密度曲线：值越小反差越强，松手后重新冲洗并出图。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                modifier = Modifier.padding(top = 2.dp, bottom = 8.dp))
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp, bottom = 8.dp))
             // [r25] 量程从 0…3 放到 0…10。
             //
             // 引擎里 glare 的真实量是「叠加光占白点的比例」：percent = 0.03 × amount，
@@ -1260,9 +1367,9 @@ fun FormatTab(
                     onValueChangeFinished = onDarkroomCommit, valueRange = 0f..1f, snapStep = 0.05f,
                     majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
             }
-            Text("1.00× 是胶片乳剂本身的散射。它只有 2–9 µm，预览尺寸下不到一个像素，导出全尺寸才看得出",
+            Text("1.00× 为胶片乳剂原生散射，全尺寸导出时可见。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                modifier = Modifier.padding(top = 2.dp))
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
         }
 
         // ================= 6 · 相机 =================
@@ -1343,7 +1450,7 @@ fun FormatTab(
                     "它本来就要拉到 1.5 以上才看得见。想立刻看到效果，选漫射，尺度拉到 2×。" +
                     "四支都「没有」芒线 —— 要芒线用下面的星芒。",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                    modifier = Modifier.padding(top = 2.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
             }
 
             // ===== [r99] 星芒 =====
@@ -1372,10 +1479,9 @@ fun FormatTab(
                         onValueChangeFinished = onStarCommit, valueRange = 0.25f..4f, snapStep = 0.05f,
                         majorStep = 1f, reduceMotion = reduceMotion, default = 1f)
                 }
-                Text("射线是四条十字（水平 + 垂直），从每一处高光长出去；暗部不会凭空出现射线。" +
-                    "只在有灯、有水反光、有太阳直射这类点光源时明显 —— 这也是真实星芒镜的脾气。",
+                Text("星芒由高光处产生十字射线，在点光源场景最明显。",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                    modifier = Modifier.padding(top = 2.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
             }
         }
 
@@ -1386,10 +1492,21 @@ fun FormatTab(
 // ---------------------------------------------------------------- 小组件
 
 /** 胶囊 chip 横滚（格式 / 比例 / 转向 / 光圈 / 滤片 / 测光共用）。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun <T> ChipScroller(items: List<Pair<T, String>>, selectedIndex: Int, onSelect: (Int) -> Unit, size: Int = 11) {
-    Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter)
-        .horizontalScroll(rememberScrollState())) {
+    // [r148.2] 横向滚动 → **自动换行**。
+    //
+    // 这一排以前是 horizontalScroll + 一整行胶囊：屏幕放不下时最后一颗
+    // 就贴在面板圆角上被切掉半截 —— 真机上「裁剪比例」的 65:24 永远只剩
+    // "65:2"。补尾部空白只是让它"能滚到头"，可用户不会去滚一排选项，
+    // 他只会认定"这个选项显示不全"。现在按可用宽度换行：所有选项一次
+    // 全在，行高最多多出 30dp。
+    androidx.compose.foundation.layout.FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
         items.forEachIndexed { i, (_, label) ->
             DvChip(label, i == selectedIndex, { onSelect(i) }, size = size)
         }
@@ -1583,7 +1700,7 @@ private fun DiffusionStructureBlock(
                         shape.coreUm * cfg.coreSize, shape.haloUm * cfg.haloSize,
                         shape.bloomUm * cfg.bloomSize),
                     color = Dv.label3, fontSize = 11.sp,
-                    modifier = Modifier.padding(start = 2.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter))
                 Spacer(Modifier.height(7.dp))
                 Row(Modifier.fillMaxWidth()) {
                     listOf("核", "晕", "泛光").forEachIndexed { i, n ->
@@ -1633,15 +1750,14 @@ private fun DiffusionStructureBlock(
                                 "这就是「漫射很雾、微光很透」的根本原因，不是浓度不同。"
                     },
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                    modifier = Modifier.padding(top = 4.dp, start = 2.dp, end = 2.dp)
+                    modifier = Modifier.padding(top = 4.dp, start = Dv.Space.gutter, end = Dv.Space.gutter)
                 )
                 // [r103] 这一句是整块里最重要的一句。三层 size 和"强度"看起来都在
                 // 加强效果，实际方向相反：size 只改能量摊开的范围，不改总量，所以
                 // 拉大 = 更淡。上一版没写这句，照着"泛光 2×"去试只会得到"没效果"。
-                Text("六项改的是「形状」，不是「力度」：某一层铺得更开不会更明显，只会更淡。" +
-                    "要更强请用上面的强度，要整体更大请用光晕尺度。",
+                Text("六项参数调整形状而非强度；需增强效果请调整「强度」或「光晕尺度」。",
                     color = Dv.label3.copy(alpha = 0.8f), fontSize = 11.sp, lineHeight = 12.sp,
-                    modifier = Modifier.padding(top = 5.dp, start = 2.dp, end = 2.dp))
+                    modifier = Modifier.padding(top = 5.dp, start = Dv.Space.gutter, end = Dv.Space.gutter))
             }
         }
     }

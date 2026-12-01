@@ -283,12 +283,8 @@ fun LiveStudioPage(rec: ExportRecord, initialStyle: Int, onBack: () -> Unit) {
                     }
                     else -> Text(
                         if (style == LiveFx.VIEWFINDER)
-                            "哈苏 503 的腰平取景：低头看进去是一块 6×6 的方形对焦屏，左右是反的 —— " +
-                                "屏上只有画面本身，片基和齿孔不在对焦屏上。" +
-                                "对焦拉实、反光镜拍上去、屏黑一拍再亮起来 —— 那一下有真的快门声。" +
-                                "最后定格，再切到这张成片：带不带片边，和导出的那张完全一样。"
-                        else "按当前成片模拟观片：先听见开关的「咔」，灯才亮；亮的瞬间先过曝，" +
-                            "再像眼睛适应那样落回常曝光，之后灯管的嗡鸣一直垫在底下。",
+                            "模拟 6×6 腰平取景：对焦屏左右反向，含反光镜与快门动作；成片与导出一致。"
+                        else "模拟观片：开灯瞬间过曝，随后回落至常曝光，并保留灯管底噪。",
                         color = Dv.label3, fontSize = Dv.Type.micro.sp,
                         textAlign = TextAlign.Center, lineHeight = 14.sp,
                     )

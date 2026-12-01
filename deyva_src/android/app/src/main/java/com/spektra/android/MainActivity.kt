@@ -330,7 +330,7 @@ fun isBwFilm(id: String): Boolean = id in BW_FILMS
 fun isBwPaper(id: String): Boolean = id == BW_PAPER
 
 /** 每支片的 `info.target_print`：上游给这支乳剂配的相纸。 */
-private val TARGET_PRINT = mapOf(
+internal val TARGET_PRINT = mapOf(
     "fujifilm_c200" to "fujifilm_crystal_archive_typeii",
     "fujifilm_pro_400h" to "fujifilm_crystal_archive_typeii",
     "fujifilm_xtra_400" to "fujifilm_crystal_archive_typeii",
@@ -457,7 +457,25 @@ private val TARGET_PRINT = mapOf(
 fun paperForFilm(filmId: String, current: String): String {
     if (isBwFilm(filmId) == isBwPaper(current)) return current
     return if (isBwFilm(filmId)) BW_PAPER
-           else TARGET_PRINT[filmId] ?: "kodak_portra_endura"
+           else TARGET_PRINT[filmId] ?: defaultPrintForFilm(filmId)
+}
+
+/**
+ * r153.3：按片种给默认相纸。反转片（E-6）不是负片，必须印在正片相纸
+ * （Vision 2383）上 —— 拿负片纸去烘它的 LUT 会退化成原色（黑端撞顶）。
+ * TARGET_PRINT 里没列这些反转片，所以在这里兜底。
+ */
+/** r171：正片（E-6 / K-14）—— 这类胶片没有相纸层，可直扫跳过相纸。 */
+fun isPositiveFilm(filmId: String): Boolean =
+    filmId.startsWith("fujifilm_velvia") || filmId.startsWith("fujifilm_provia") ||
+    filmId.startsWith("kodak_ektachrome") || filmId.startsWith("kodak_kodachrome") ||
+    filmId.startsWith("fujifilm_astia") || filmId.startsWith("fujifilm_sensia")
+
+fun defaultPrintForFilm(filmId: String): String = when {
+    filmId.startsWith("fujifilm_velvia") || filmId.startsWith("fujifilm_provia") ||
+    filmId.startsWith("kodak_ektachrome") || filmId.startsWith("kodak_kodachrome") -> "kodak_2383"
+    isBwFilm(filmId) -> BW_PAPER
+    else -> TARGET_PRINT[filmId] ?: "kodak_portra_endura"
 }
 
 /**
@@ -576,7 +594,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         Diagnostics.init(applicationContext) // 持久化诊断日志：崩溃后保留上次会话日志
+        DvTheme.init(applicationContext)      // 明/夜主题：读取上次选择
         setContent {
+            // [r171.9.8] 主界面系统栏跟随明/夜主题（原来从没设过，永远是黑色，
+            // 明亮主题下顶部那条黑栏和米白界面接不上）。
+            DvSysBars(statusDark = DvTheme.night.value)
             // [r104] 整个 App 从来没有包过 MaterialTheme —— 于是所有 Material3 组件
             // （AlertDialog 的标题/正文色、TextButton 的文字色、CircularProgressIndicator、
             // 输入框光标）走的都是**库自带的那套默认值**：紫色 primary、中性 surface。
@@ -806,6 +828,13 @@ fun SpektraScreen(
     // Layer 2 参数，以及曲线背后那张直方图（从**调色之后**的图算，所以它反映的是输出）
     var tone by remember { mutableStateOf(Layer2.Cfg()) }
     var toneHist by remember { mutableStateOf<Layer2.Hist?>(null) }
+    // r171.9：场景宽容度。开启后每次渲染顺带测一次（引擎只测不渲）。
+    var latitudeOn by remember { mutableStateOf(false) }
+    var latitudeJson by remember { mutableStateOf<String?>(null) }
+    /** 宽容度建议的 params_delta。必须让后台渲染线程立即读到——
+     *  Compose MutableState 的写入要等重组，doRender 在线程里会读到旧值（实测
+     *  提交后节点只生效一帧，下一帧 active 又变 0）。所以用 AtomicReference。 */
+    val latitudeDeltaRef = remember { java.util.concurrent.atomic.AtomicReference<String?>(null) }
     var photoBmp by remember { mutableStateOf<Bitmap?>(null) }
     var photoData by remember { mutableStateOf<Triple<FloatArray, Int, Int>?>(null) }
     var thumbSrc by remember { mutableStateOf<Triple<FloatArray, Int, Int>?>(null) } // 缩略图专用小尺寸源（长边 ThumbStore.SRC_EDGE），避免每次拿全尺寸 float 渲染
@@ -816,6 +845,12 @@ fun SpektraScreen(
     // 拆开之后调色不必重渲引擎（那要几秒），只是把已有的十几张小图重跑一遍 Layer 2。
     var thumbBase by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
     var thumbCache by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
+    // r148.4：`thumbBase = thumbBase + 新几张` 是**读改写**，而写入点分布在两条
+    // Dispatchers.Default 协程上（补渲 effect 与 renderTick effect），并发时后写的
+    // 那份快照会把先写的那批覆盖掉 —— 刚渲好的缩略图静默消失，然后被补渲循环再渲一遍。
+    // 换照片/切原色时的 clear 也一样要串进来。快照 state 本身允许跨线程写，
+    // 需要串的只是"读—合并—写"这一小段。
+    val thumbLock = remember { Any() }
     /**
      * 胶片/相纸网格**此刻真正显示**的那批型号（r146）。
      *
@@ -857,17 +892,24 @@ fun SpektraScreen(
     // 转屏只是让灯箱变大变小，片子不跟着缩放也不跳动，横竖本来就都能用。之前把它锁死
     // 在 SENSOR_LANDSCAPE，是把"设计给横屏"当成了"只能用横屏"—— 竖着拿手机的人一进
     // 观片台，画面整个转过去，退出来再转回来，手感就是"竖屏没了"。
-    // 改成 FULL_SENSOR 之后由重力感应决定，横竖都跟着手走。
+    //
+    // [r148.5] 但 FULL_SENSOR 是**绕过用户方向锁定**的：用户在下拉栏里锁了竖屏，一进
+    // 观片台照样横过去 —— 等于这个 App 不认他刚下的指令。现在先读系统自动旋转开关：
+    //   · 允许旋转 → FULL_SENSOR，横竖跟着手走（r93 的行为）；
+    //   · 已锁定   → 维持 PORTRAIT，观片台不横置；观片台里会显示一颗「横置」按钮，
+    //               点它告诉用户"先去系统里关掉方向锁定"。
+    // 开关状态用 ContentObserver 跟着走，在观片台里下拉关掉旋转会立刻生效。
     //
     // 相机自己会锁横屏、退出时还原（CameraScreen 里那段 DisposableEffect），
     // 这里在 showCamera 期间先不动手，免得两边抢同一面旗。
     val hostActivity = LocalContext.current as? Activity
     val lightTableOpen = lightTablePhotos != null
-    DisposableEffect(lightTableOpen, showCamera) {
+    val autoRotate = rememberAutoRotateEnabled()
+    DisposableEffect(lightTableOpen, showCamera, autoRotate) {
         if (!showCamera) {
             runCatching {
                 hostActivity?.requestedOrientation =
-                    if (lightTableOpen) ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    if (lightTableOpen && autoRotate) ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
                     else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
         }
@@ -961,6 +1003,12 @@ fun SpektraScreen(
     var flipH by remember { mutableStateOf(false) }
     var flipV by remember { mutableStateOf(false) }
     var cropRatioIdx by remember { mutableIntStateOf(0) }   // 0 = 原始（不裁）
+    // r169：画布色域。默认 sRGB 保持既有观感；选工作空间色域时引擎按该色域编码，
+    // 屏幕显示端由 GamutProof 变换回 sRGB，导出端按目标色域嵌 ICC。
+    var canvasGamut by remember { mutableStateOf("sRGB") }
+    // r169：3FR 机内裁切（归一化矩形）。导入哈苏 3FR 时从 MakerNote 0x0059 读出，
+    // 作为初始裁剪；用户手动动裁剪/拉直/转向或 Reset 时清掉，避免和用户意图打架。
+    var cameraCrop by remember { mutableStateOf<HasselbladCrop.Rect?>(null) }
     // ===== 片边 / 日期补全（r11，第 3 批）=====
     var overscanFNumber by remember { mutableFloatStateOf(0f) }      // 0 = 不印光圈
     var overscanFrameNumber by remember { mutableIntStateOf(0) }     // 0 = 用随机种子（引擎语义）
@@ -971,6 +1019,11 @@ fun SpektraScreen(
     // ===== 输出模式（r11，第 4 批）=====
     // scan_film = 跳过相纸直接看底片（上游的 No Print Profile，带橙色 mask）。
     var scanFilm by remember { mutableStateOf(false) }
+    // r171：正片免纸。开 + 选到正片时自动切直扫（跳过相纸）；关则保持相纸路径。
+    var autoScanPositive by remember { mutableStateOf(false) }
+    // r171.2：实际是否直扫 = 用户手动选的，或"正片免纸"规则对正片生效。
+    // 这是**派生值**，不写回 scanFilm —— 所以任何点击都不需要联动修改别的状态。
+    val effectiveScan = scanFilm || (autoScanPositive && isPositiveFilm(filmVariant))
     // [r93] 号数只在这三种条件下才真的下发：选的是黑白纸、没跳过印相、没直扫底片。
     // 直扫底片印的是底片本身，中间片更是绕开了相纸 —— 两者都不该被号数影响。
     val bwPaperActive = isBwPaper(printVariant) && !scanFilm && !diActive
@@ -1029,13 +1082,15 @@ fun SpektraScreen(
     //
     // [r105] 以前这里是第二份手写、buildDelta 里是第三份，两边靠注释提醒"要保持一致"。
     // 缩略图颜色和主图对不上过一次，就是这种结构造成的。现在只有一个产出点。
-    fun colorFormatKeys(inRaw: Boolean): String =
+    fun colorFormatKeys(inRaw: Boolean, forThumb: Boolean = false): String =
         "\"input_color_space\":\"${if (inRaw) "ProPhoto RGB" else "sRGB"}\"," +
         "\"input_cctf_decoding\":${!inRaw}," +
-        "\"output_color_space\":\"sRGB\"," +
+        // 缩略图固定 sRGB：缓存 key 里没有色域，切画布色域时不必整套失效重渲，
+        // 格子里看到的仍是稳定的"这支片长什么样"。主渲染才用可选的画布色域。
+        "\"output_color_space\":\"${if (forThumb) "sRGB" else canvasGamut}\"," +
         "\"film_format_mm\":${FORMAT_MM[formatIdx]},"
 
-    fun inputDelta(): String = colorFormatKeys(photoIsRaw)
+    fun inputDelta(): String = colorFormatKeys(photoIsRaw, forThumb = true)
     fun buildDelta(inputRawOverride: Boolean? = null): String = buildString {
         append("{\"film_stock\":\"${filmVariant}\",\"print_stock\":\"${printVariant}\",")
         // 数字中间片：引擎在 pipeline 里把印相换成"扫描底片"，出的是密度不是相纸反差。
@@ -1047,7 +1102,7 @@ fun SpektraScreen(
         // 引擎那边 digital_intermediate 仍是 true —— 它继续吐 Cineon 码值（参考白
         // 685/1023 ≈ 171/255），Kotlin 却把码值直接当画面显示：整张图又灰又淡、
         // 饱和度和反差一起塌掉。这和 r11.1 的 overscan、日期后背是同一个坑。
-        append("\"digital_intermediate\":${diActive && !scanFilm},")
+        append("\"digital_intermediate\":${diActive && !effectiveScan},")
         append("\"exposure_compensation_ev\":${exposureEv},")
         // —— 相机侧（r11 第 1 批）——
         // camera_filter 为空 = 不装滤色片（引擎认 ""）。它会重塑"照片由什么光组成"，
@@ -1070,15 +1125,11 @@ fun SpektraScreen(
         append("\"halation_active\":true,\"halation_boost_ev\":0.0,")
         append("\"antihalation_removed\":$antihalationRemoved,")
         append("\"halation_amount\":$halationAmount,")
-        // 去碳层胶片(CineStill: antihalation=no → back_reflection=true)会触发引擎未移植到
-        // Android 的 spk_highlight_headroom kernel。headroom_ev=0 使其跳过该节点，
-        // 去碳层红光晕散射其余部分不受影响。
-        //
-        // [r49.1] 同样必须**每帧显式下发**：以前只在 cinestill 上写 0，换到别的胶片时
-        // 键消失了，引擎就保留着 0（默认是 4.0 EV，params.hpp:105）。目前只有去碳层
-        // 底片会走到那个节点、而它们本来就该是 0，所以这是潜伏问题不是当前的 bug ——
-        // 但同一类坑已经咬过三次（overscan / 日期 / DI），一并堵掉。
-        append("\"halation_headroom_ev\":${if (filmVariant.startsWith("cinestill_")) 0.0 else 4.0},")
+        // [r170] spk_highlight_headroom kernel 已移植，去碳层胶片(CineStill:
+        // antihalation=no → back_reflection=true)现在能拿到数字画面被削掉的高光余量。
+        // 每帧显式下发固定 4.0 EV（引擎默认），和上游一致。
+        // [r49.1] 必须每帧下发：delta 只写出现过的键，漏掉会残留上一次的值。
+        append("\"halation_headroom_ev\":4.0,")
         // [r94] 颗粒 = 滑杆强度 × 这支胶片自己的颗粒度。引擎只有一个标量，它不知道
         // 自己冲的是 Tri-X 还是 Ektar —— 不乘的话换胶片颗粒纹丝不动。
         // 黑白片还要把 sublayers 关掉：分层是三层乳剂各结各的晶，一层乳剂的片子
@@ -1234,7 +1285,7 @@ fun SpektraScreen(
             // [r11 第 2 批] 片边关闭时几何交给用户：裁剪比例 + 拉直（带 refit）+ 90° 转 + 翻转。
             // computeCrop 处理了「左上角 vs 中心」这个 r1 的坑，以及拉直后的自动收缩。
             val c = computeCrop(sourceW.toDouble(), sourceH.toDouble(), cropRatioIdx,
-                rotationDeg.toDouble(), quarterTurns)
+                rotationDeg.toDouble(), quarterTurns, cameraCrop)
             append("\"geometry_crop_x\":${c[0]},\"geometry_crop_y\":${c[1]},")
             append("\"geometry_crop_w\":${c[2]},\"geometry_crop_h\":${c[3]},")
             append("\"geometry_rotation_deg\":${rotationDeg},")
@@ -1301,7 +1352,13 @@ fun SpektraScreen(
         // （负片带橙色片基 mask，反转片就是正像）。引擎里 print_stock 照旧保留有效值
         // —— 它只是被跳过，不是被清空，所以关掉开关立刻回到原来那张相纸。
         // 必须每帧显式下发：apply_delta 只写出现过的键（同 overscan / date_imprint）。
-        append(",\"scan_film\":$scanFilm")
+        append(",\"scan_film\":$effectiveScan")
+        // r171.9：并入宽容度建议（引擎算出的 params_delta）。去掉外层大括号，
+        // 把里面的键直接拼进本帧 delta；用一次就清，不让它悄悄影响后续冲洗。
+        latitudeDeltaRef.get()?.let { ld ->
+            val inner = ld.trim().removePrefix("{").removeSuffix("{").removeSuffix("}").trim()
+            if (inner.isNotBlank()) { append(","); append(inner) }
+        }
         append("}")
     }
 
@@ -1449,6 +1506,7 @@ fun SpektraScreen(
 
                 // ---- 输出模式 ----
                 rBool("scanFilm", { scanFilm }, { scanFilm = it }),
+                rBool("autoScanPositive", { autoScanPositive }, { autoScanPositive = it }),
                 // [r49] 数字中间片是配方的一部分：不存的话同一份配方两次出片不同
                 rBool("diActive", { diActive }, { diActive = it }),
 
@@ -1578,6 +1636,7 @@ fun SpektraScreen(
         exposureEv = 0f; halationAmount = 1f; grainAmount = 1f; antihalationRemoved = false
         formatIdx = 2
         rotationDeg = 0f; quarterTurns = 0; flipH = false; flipV = false; cropRatioIdx = 0
+        cameraCrop = null
         printExposure = 1f; yFilterShift = 0f; mFilterShift = 0f; preflashExposure = 0f
         glareAmount = 1f; dirCouplersAmount = 1f; halationScatter = 1f
         diffusionActive = false; diffusionFamily = "black_pro_mist"
@@ -1594,7 +1653,7 @@ fun SpektraScreen(
         overscanGate = "auto"; overscanHoles = "white"; overscanCarrier = "none"
         overscanEdgeText = true; overscanFNumber = 0f; overscanFrameNumber = 0
         dateBack = DateBackCfg(); dateInsetX = 3f; dateInsetY = 2.4f
-        scanFilm = false; filmTrueColor = false
+        scanFilm = false; autoScanPositive = false; filmTrueColor = false
         diActive = false
         // [r49.3] 解码曲线也要复位：它是"场景侧"的塑形，留在原地就不是出厂状态了
         val sceneWas = !sceneCurve.isIdentity
@@ -1613,6 +1672,35 @@ fun SpektraScreen(
     // 冷启动读一次配方列表（文件不存在就是空表）
     LaunchedEffect(Unit) { recipes = RecipeStore.load(ctx) }
 
+    /** 从宽容度 JSON 里取一个数（够画卡片，不引入完整解析器）。 */
+    fun latNum(json: String, key: String): Double? {
+        val m = Regex("\"" + key + "\"\\s*:\\s*(-?[0-9.eE+-]+)").find(json) ?: return null
+        return m.groupValues[1].toDoubleOrNull()
+    }
+
+    /**
+     * r171.9.3：应用宽容度建议。映射渲染节点已从 Metal 移植到 Vulkan
+     * （spk_scene_latitude.comp），引擎不再拒绝 scene_latitude_active，
+     * 所以这里直接把 fit.params_delta 并入下一次渲染。
+     */
+    fun applyLatitudeSuggestion(json: String) {
+        if (engine == null) { status = "宽容度：引擎未就绪"; return }
+        val fitPart = json.substringAfter("\"fit\"", "").take(700)
+        val dm = Regex("\"params_delta\"\\s*:\\s*(\\{.*?\\})").find(json)
+        if (dm == null) {
+            val valid = Regex("\"valid\"\\s*:\\s*(true|false)").find(fitPart)?.groupValues?.get(1)
+            val issues = Regex("\"message\"\\s*:\\s*\"([^\"]+)\"").findAll(fitPart).map { it.groupValues[1] }.joinToString("；")
+            status = if (valid == "false")
+                "这张照片超出胶片可容纳范围，无法自动匹配（${issues.ifBlank { "见诊断日志" }}）"
+            else "宽容度：引擎没有给出可提交的参数（见诊断日志）"
+            return
+        }
+        latitudeDeltaRef.set(dm.groupValues[1])
+        status = "已采用宽容度建议，正在重新冲洗"
+        // 不再自动关开关：保留测量卡让用户能对比前后、重复应用。
+        renderTick++
+    }
+
     fun doRender(eng: SpektraEngine, sess: Long, reason: String, timeoutMs: Long = 25000L): Bitmap? {
         Diagnostics.log("render", "[$reason] ${filmVariant}/${printVariant}")
         val t0 = System.currentTimeMillis()
@@ -1629,6 +1717,11 @@ fun SpektraScreen(
                 setStep(1, false, true)
                 stage.set("buildDelta")
                 val delta = deltaSelfCheck(buildDelta())
+                // r171.9.5：不能"用一次就清"！引擎的 apply_delta 只写 delta 里
+                // 出现的键，后续帧若不带 scene_latitude_active:true，
+                // 某条渲染路径会把 active 重置为 false（实测 120ms 后节点消失），
+                // 画面又变回原样 —— 这就是"点按建议没反应"的真凶。
+                // 改成持续并入，直到用户关闭开关或导入新照片。
                 if (overscanActive) Diagnostics.log("render", "delta=${delta.take(600)}")
                 // 串行化：与缩略图渲染互斥，避免并发抢占 Vulkan GPU
                 if (!gate.tryLock(20, java.util.concurrent.TimeUnit.SECONDS)) {
@@ -1750,12 +1843,18 @@ fun SpektraScreen(
                         // 条件必须和引擎那边完全一致（`di_active_ = digital_intermediate
                         // && !scan_film`）：直扫底片时出的已经是"被扫描的底片画面"，
                         // 不是 Cineon 码值，再套一遍 DI 视图就又灰一层。
-                        val diView = diActive && !scanFilm
-                        val b = if (rawBmp != null && diView) {
+                        val diView = diActive && !effectiveScan
+                        val b0 = if (rawBmp != null && diView) {
                             val viewed = DiView.apply(rawBmp)
                             if (viewed !== rawBmp) rawBmp.recycle()
                             viewed
                         } else rawBmp
+                        // r169：工作空间色域 → sRGB 显示变换（和 DI 视图同一位置）。
+                        val b = if (b0 != null && GamutProof.needsProof(canvasGamut)) {
+                            val proofed = GamutProof.toDisplay(b0, canvasGamut)
+                            if (proofed !== b0) b0.recycle()
+                            proofed
+                        } else b0
                         Diagnostics.log("render", "    bitmap ${System.currentTimeMillis() - tb}ms")
                         result = b
                         // 失败时把引擎自己的话留下：`spk_last_error` 里写着哪个节点、
@@ -1793,6 +1892,20 @@ fun SpektraScreen(
                                 Diagnostics.log("render", "IMPRINT ${m.value}")
                             }
                         } catch (e: Exception) { /* 诊断失败不影响渲染 */ }
+                    }
+                    // r171.9：场景宽容度测量。和 overscan 诊断同位置（session 还有效），
+                    // 只测不渲；失败只留状态不炸渲染。
+                    if (latitudeOn && sess != 0L) {
+                        try {
+                            val js = eng.sceneLatitude(sess, null)
+                            if (js.startsWith("{") && !js.contains("\"error\"")) {
+                                latitudeJson = js
+                            } else {
+                                Diagnostics.log("latitude", "测量失败：$js")
+                            }
+                        } catch (e: Exception) {
+                            Diagnostics.log("latitude", "测量异常：${e.message}")
+                        }
                     }
                     setStep(2, true, false); setStep(3, true, false)
                 }
@@ -1928,7 +2041,7 @@ fun SpektraScreen(
                 // 一次卡死之后整场都印不出字，而开关看着还是开的/或者被悄悄关了用户没发现。
                 // 现在只临时省略文字，并明确写在状态栏；换片幅或重开文字开关就再试一次。
                 Diagnostics.log("heal", "结论：卡死由【边码文字】引起 —— 关字即出图；开关保持开启，换片幅后重试")
-                status = "该片幅下边码文字会让引擎卡住，本次先省略；换片幅或重开「边码文字」会再试"
+                status = "当前片幅下边码文字渲染失败，本次已跳过；更换片幅或重启「边码文字」后将重试"
                 return b2
             }
             forceNoEdgeText = false        // 不是文字的问题，把开关还给用户
@@ -1941,13 +2054,13 @@ fun SpektraScreen(
             if (b3 != null) {
                 overscanActive = false     // 界面同步关掉
                 Diagnostics.log("heal", "结论：卡死由【片边 $overscanFormat】本身引起；已关片边出图")
-                status = "该构图下片边会卡死引擎，已临时关闭片边（可用「诊断」导出日志）"
+                status = "当前构图下片边渲染失败，已临时关闭；可通过「诊断」导出日志"
                 return b3
             }
             forceNoOverscan = false
         }
         Diagnostics.log("heal", "三级重试都没出图（连片边都关了），问题在更底层")
-        status = "渲染卡死（三级重试均失败），请用「诊断」导出日志"
+        status = "渲染失败（三次重试均未成功），请通过「诊断」导出日志"
         return null
     }
 
@@ -2060,21 +2173,30 @@ fun SpektraScreen(
         return out
     }
 
+    // 屏幕上**真正需要**的那一批：可见集为空（首帧、或面板还没布局）时退回全组，
+    // 否则第一帧会一格图都没有。
+    //
+    // r148.4：补渲循环的"还缺几张"必须和这里用同一个判据。之前 `missingNow()` 数的是
+    // 整组 122 支，而 renderMissingThumbs 只渲可见的 32 支 —— 122−32=90，于是每张照片
+    // 导入后都白跑 4 轮 × 1.2 s（日志里"还缺 90 格"和同一毫秒的"网格…缺 0"互相打脸），
+    // 实际一张都没补，最后一次还会误报"等下次切换再试"。
+    fun thumbNeed(section: Int, filmId: String, printId: String): List<Variant> {
+        val activeId = if (section == 1) printId else filmId
+        val pool = if (section == 1) PRINT_VARIANTS else FILM_VARIANTS
+        val vis = visibleStock
+        return (if (vis.isEmpty()) pool else pool.filter { it.id in vis })
+            .sortedBy { if (it.id == activeId) 0 else 1 }
+    }
+
     // 主渲染优先补渲：先吃磁盘缓存，再只渲当前组真正缺的那几张。
     fun renderMissingThumbs(eng: SpektraEngine, ts: Triple<FloatArray, Int, Int>, photoKey: String,
                             section: Int, filmId: String, printId: String) {
-        val activeId = if (section == 1) printId else filmId
         // [r17] 「胶片本色」换的是滤片，同一张照片渲出来的颜色是另一套 —— 磁盘缓存必须分命名空间，
         // 否则开了本色却读到"自动配平"那批图，看起来就是开关没反应。
         val pk = if (filmTrueColor) "$photoKey#vc" else photoKey
         // [r15] 当前选中的那一格排到最前面：开了自动曝光以后每张都多一次测光，
         // 整组渲完要几秒；至少让用户先看到自己正看着的那个型号是对的。
-        val pool = if (section == 1) PRINT_VARIANTS else FILM_VARIANTS
-        // 只渲屏幕上那一组：可见集为空（首帧、或面板还没布局）时退回全部，
-        // 否则第一帧会一格图都没有。
-        val vis = visibleStock
-        val need = (if (vis.isEmpty()) pool else pool.filter { it.id in vis })
-            .sortedBy { if (it.id == activeId) 0 else 1 }
+        val need = thumbNeed(section, filmId, printId)
         // 1) 磁盘命中：同一张照片＋同一组胶片/相纸，颜色不会变，没必要重算
         val fromDisk = HashMap<String, Bitmap>()
         if (pk.isNotEmpty()) {
@@ -2088,7 +2210,7 @@ fun SpektraScreen(
                 ThumbStore.load(ctx, pk, fs, ps)?.let { fromDisk[k] = it }
             }
             if (fromDisk.isNotEmpty()) {
-                thumbBase = thumbBase + fromDisk
+                synchronized(thumbLock) { thumbBase = thumbBase + fromDisk }
                 Diagnostics.log("thumb", "磁盘命中 ${fromDisk.size} 张（section=$section）")
             }
         }
@@ -2101,7 +2223,7 @@ fun SpektraScreen(
         runCatching {
             val add = renderThumbs(eng, ts, pk, filmId, printId, missing, section) { thumbReq != myReq }
             // 合并时以"渲染结果 + 已命中"为准；期间若被清空（换照片）就不再写回旧图
-            if (thumbReq == myReq) thumbBase = thumbBase + add
+            if (thumbReq == myReq) synchronized(thumbLock) { thumbBase = thumbBase + add }
         }
     }
 
@@ -2216,7 +2338,7 @@ fun SpektraScreen(
                     // [r49.1] 数字中间片例外：引擎给的是 Cineon 码值，必须和预览/单张
                     // 导出一样先过 DI 视图，而且 16 bit 通道里也是码值，不能拿来调色。
                     // 之前这里直接 apply16 → 批量出来的 DI 片子是一批灰图。
-                    val diView = diActive && !scanFilm
+                    val diView = diActive && !effectiveScan
                     val toned = if (diView) {
                         val raw = frame.toBitmap() ?: throw IllegalStateException("转换失败")
                         val viewed = DiView.apply(raw)
@@ -2252,7 +2374,7 @@ fun SpektraScreen(
     val compPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         val cur = photoData
         if (uri == null) return@rememberLauncherForActivityResult
-        if (cur == null) { status = "请先导入一张照片，再来叠第二张"; return@rememberLauncherForActivityResult }
+        if (cur == null) { status = "请先导入底片，再选择第二张进行叠片"; return@rememberLauncherForActivityResult }
         compositeBusy = true
         status = if (compMode == 1) "正在拼半格组…" else "正在叠两次曝光…"
         Thread {
@@ -2321,6 +2443,13 @@ fun SpektraScreen(
                     // RAW 检测：photopicker 的 Uri 尾段只有数字无扩展名，用 DISPLAY_NAME 拿真实文件名
                     val seg = rawDisplayName(ctx, pending)
                     photoIsRaw = RAW_EXTS.any { seg.endsWith(".$it") }
+                    // r169：哈苏 3FR 的机内裁切。只在导入那一刻读文件头，
+                    // 结果存 state；其它 RAW / JPEG 一律清空。
+                    cameraCrop = if (seg.endsWith(".3fr", ignoreCase = true)) {
+                        val r = ctx.contentResolver.openInputStream(pending)?.use { HasselbladCrop.read(it) }
+                        if (r != null) Diagnostics.log("import", "3FR 机内裁切 ${"%.4f".format(r.x)},${"%.4f".format(r.y)} ${"%.4f".format(r.w)}×${"%.4f".format(r.h)}")
+                        r
+                    } else null
                     // [r11 第 4 批] 记下源片：导出命名 token 的「原片名」+ 继承 EXIF 的来源
                     srcUri = pending
                     srcName = displayStemName(ctx, pending)
@@ -2363,6 +2492,11 @@ fun SpektraScreen(
                     // （以前这里是套完曲线再 makeThumb，所谓"原图"其实是套过解码曲线的图），
                     // 场景重算也从它出发。SceneCurve.apply 返回新数组，原片本身不被改写，
                     // 所以这里不需要额外复制，不涨内存。
+                    // r171.9.4：导入新照片时清掉上一张的宽容度测量与待提交 delta。
+                    // 否则开关关着时 latitudeJson 还是旧片的，点「按建议调整冲洗」
+                    // 会把旧片的 params_delta 套到新片上 —— 引擎接受但效果全错。
+                    latitudeJson = null
+                    latitudeDeltaRef.set(null)
                     val baseDecoded = decoded
                     if (!photoIsRaw && !sceneCurve.isIdentity) {
                         decoded = Triple(SceneCurve.apply(decoded.first, sceneCurve), decoded.second, decoded.third)
@@ -2378,7 +2512,7 @@ fun SpektraScreen(
                     // 还挂在引擎锁后面排队，它拿到锁后会往"新照片"的 key 里写旧图
                     // （out 的 key 只有 胶片@相纸，没有照片指纹），画面上就是新图配旧样片。
                     thumbReq++
-                    thumbBase = emptyMap()
+                    synchronized(thumbLock) { thumbBase = emptyMap() }
                     thumbCache = emptyMap()
                     photoData = decoded
                     // 台账要报「工作源」而不是预览小图：导出、片边、裁切都按工作源算。
@@ -2419,7 +2553,17 @@ fun SpektraScreen(
                             ?: eng.open(decoded.first, decoded.second, decoded.third, 3,
                                         "{\"preview_long_edge\":1280}")
                     } ?: 0L
-                    if (s == 0L) throw IllegalStateException("打开图片失败：${eng.lastError()}")
+                    if (s == 0L) {
+                        // r148.4：闸门 60 s 超时（大画布在渲、或引擎卡死）时，RAW 的会话
+                        // 已经在解码阶段建好，却一次都没被接管 —— 不管它，这几百 MB
+                        // （45 MP 的 float + GPU 缓冲）就一直挂在 native 里。
+                        // 只有"没接管成功"才释放；接管成功时所有权已经移交给 session。
+                        rawInfo?.session?.takeIf { it != 0L }?.let {
+                            runCatching { eng.sessionRelease(it) }
+                            Diagnostics.log("import", "闸门超时未接管，已释放 RAW 会话")
+                        }
+                        throw IllegalStateException("打开图片失败：${eng.lastError()}")
+                    }
                     session = s
                     // [r25] RAW 的 float 是线性 ProPhoto：这里的 true 让 makeThumb 补上
                     // ProPhoto→sRGB 矩阵与 sRGB 编码曲线，否则长按「原图」是一片死黑。
@@ -2456,7 +2600,7 @@ fun SpektraScreen(
                     // [r94] 换了一张底片 = 新的一卷：撤销栈不能跨片。跨片的"撤销"会把
                     // 上一张的裁剪、片边、配方整套套到这一张上，用户根本没想做这件事。
                     undoStack.clear(); redoStack.clear(); pushHistory()
-                    status = if (b != null) "冲洗完成" else if (renderWedged) "引擎卡死，正在重建…" else "冲洗未完成，点'诊断'"
+                    status = if (b != null) "冲洗完成" else if (renderWedged) "引擎异常，正在重建…" else "冲洗未完成，点'诊断'"
                 } catch (t: Throwable) { status = "导入失败：${t.message}"; Diagnostics.log("import", "异常: ${t.message}") }
                 finally { importBusy = false }
             }
@@ -2482,7 +2626,7 @@ fun SpektraScreen(
     val trueColorFirst = remember { booleanArrayOf(true) }
     LaunchedEffect(filmTrueColor) {
         if (trueColorFirst[0]) { trueColorFirst[0] = false; return@LaunchedEffect }
-        thumbBase = emptyMap()
+        synchronized(thumbLock) { thumbBase = emptyMap() }
         thumbCache = emptyMap()
         thumbReq++
         // [r19] 换挡时给一句人话：这个开关只写成「校色 / 原色」两个词，不说清它改了什么，
@@ -2513,7 +2657,7 @@ fun SpektraScreen(
         val eng0 = engine ?: run { status = "引擎未就绪"; return@LaunchedEffect }
         val u = srcUri ?: run { status = "还没有照片可应用"; return@LaunchedEffect }
         if (photoIsRaw) {
-            status = "RAW 的像素在引擎里，解码曲线要先重新导入原片才生效"
+            status = "RAW 照片不支持解码曲线重算，请重新导入原片后调整"
             Diagnostics.log("scene", "跳过：RAW 没有可复算的 Java 侧像素")
             return@LaunchedEffect
         }
@@ -2553,7 +2697,7 @@ fun SpektraScreen(
                     renderedEv = exposureEv
                     status = if (cfg.isIdentity) "解码曲线已复位（与原片一致）" else "解码曲线已应用"
                 } else {
-                    status = "解码曲线重算未出图，点「诊断」看日志"
+                    status = "解码曲线重算失败，请通过「诊断」导出日志"
                 }
             } catch (t: Throwable) {
                 status = "解码曲线应用失败：${t.message}"
@@ -2576,12 +2720,9 @@ fun SpektraScreen(
                 // 现在最多补 4 轮、每轮隔 1.2 s，缺多少渲多少；集齐（或重试用尽）就停。
                 // 判定"缺"用的是**当前这一组**的 key，不是 thumbBase 的总张数 ——
                 // 另一组（胶片页 26 / 相纸页 8）张数不同，不能混着算。
-                fun missingNow(): Int {
-                    val ids = if (section == 1) PRINT_VARIANTS else FILM_VARIANTS
-                    return ids.count { v ->
-                        val k = if (section == 0) "${v.id}@$printVariant" else "$filmVariant@${v.id}"
-                        thumbBase[k] == null
-                    }
+                fun missingNow(): Int = thumbNeed(section, filmVariant, printVariant).count { v ->
+                    val k = if (section == 0) "${v.id}@$printVariant" else "$filmVariant@${v.id}"
+                    thumbBase[k] == null
                 }
                 repeat(4) { attempt ->
                     if (!isActive) return@withContext
@@ -2795,15 +2936,21 @@ fun SpektraScreen(
         else if (step == 2 && ms < 12) toneFast = false
     }
 
-    // ---- 预览 HDR（r49）----
+    // ---- 真 HDR 预览（r149.8）----
     //
-    // 有 HDR 面板就走**真的**：把预览写成 RGBA_F16 + EXTENDED_SRGB（scRGB）位图，
-    // 再把窗口切到 COLOR_MODE_HDR —— 高光的值可以真的超过 1.0，屏幕上就有比界面白
-    // 更亮的东西。观片台的灯箱用的是同一套机制（LtHdr）。
+    // 用户要的是**真 HDR**：高光能真的比界面白更亮，和导出的 Ultra HDR 一致，
+    // 不是 8bit 模拟。做法只有一条：RGBA_F16 + scRGB 位图（值可 >1.0）+ 把窗口
+    // 切到 COLOR_MODE_HDR。三者缺一不可 —— 只有 F16 而不切窗口，>1 的值会被
+    // SDR 合成压回 1.0；只有窗口而位是 8bit，则没有可发光的像素。
     //
-    // 没有 HDR 面板（API<34、屏不支持、或 F16 位图建不出来）时退回旧的"SDR 模拟"：
-    // 同一条曲线、峰值降到 1.5×，压进 0~1 显示。两条路都用 UltraHdrJpeg 里那**一条**
-    // 曲线，预览与导出不会各自漂移。
+    // r149.7 曾因误判把这条路砍成 8bit：当时拿 `getPixel()` 比较 F16 与 SDR 位图，
+    // 看到 30→3 以为 F16 偏暗 10×。其实 getPixel() 对 scRGB F16 返回**线性值**
+    // （30 的 sRGB 0.118 → 线性 0.013 → ×255=3），对 SDR 返回 sRGB 编码值 —— 两者
+    // 不同域，30→3 恰好是标准 sRGB→线性转换，F16 位图一直是**正确的**。
+    //
+    // F16 位图的生成已修好（direct buffer，见 hdrLookHdr），曲线与导出共用
+    // GAIN_ANCHORS，所以预览和导出是同一条 HDR 曲线。切窗口失败/F16 建不出来时
+    // 才退回 8bit 模拟，绝不把预览弄黑。
     var hdrPanel by remember { mutableStateOf(false) }
     var hdrPrevMode by remember { mutableIntStateOf(ActivityInfo.COLOR_MODE_DEFAULT) }
     LaunchedEffect(preview, previewHdr) {
@@ -2813,20 +2960,23 @@ fun SpektraScreen(
             hdrPreviewBmp = null
             return@LaunchedEffect
         }
-        val hdr = withContext(Dispatchers.Default) { UltraHdrJpeg.hdrLookHdr(src) }
+        // r151：走**和导出完全相同**的管线 —— SDR 主图原样 + gain map，
+        // 让系统硬件 Canvas 在 HDR 窗口里自动提亮高光。不再用 F16 重算整张图
+        // （那条路把中低调也改了，预览暗部死黑、和导出对不上）。
+        val hdr = withContext(Dispatchers.Default) { UltraHdrJpeg.attachGainMap(src) }
         if (hdr != null) {
             if (!hdrPanel) {
                 hdrPrevMode = LtHdr.prevMode(ctx as? Activity)
-                hdrPanel = LtHdr.supported(ctx) && LtHdr.enter(ctx as? Activity)
+                // 主界面 SDR UI 为主 + 小块 HDR 照片：headroom 1.5（官方 mixed 建议）
+                hdrPanel = LtHdr.supported(ctx) && LtHdr.enter(ctx as? Activity, 1.5f)
             }
             if (hdrPanel) { hdrPreviewBmp = hdr; return@LaunchedEffect }
             if (!hdr.isRecycled) hdr.recycle()
         }
-        // 兜底：切不进 HDR（或 F16 建不出来）就退回 SDR 模拟，绝不因此把预览弄黑
+        // 兜底：只有真切不进 HDR 才退回 8bit 模拟
         if (hdrPanel) { LtHdr.exit(ctx as? Activity, hdrPrevMode); hdrPanel = false }
         hdrPreviewBmp = withContext(Dispatchers.Default) { UltraHdrJpeg.hdrLook(src) }
     }
-    // 离开这一页时一定要把窗口模式还原，否则整个 App 都会停在 HDR（SDR 界面会发灰）
     DisposableEffect(Unit) {
         onDispose {
             if (hdrPanel) { LtHdr.exit(ctx as? Activity, hdrPrevMode); hdrPanel = false }
@@ -3115,9 +3265,12 @@ fun SpektraScreen(
             Box(Modifier.fillMaxSize().then(
                 if (overlayOpen) Modifier.liquidSource(navSrc) else Modifier
             )) {
+            // [r171.9.8] 不再传 scale/pan：PhotoBackdrop 的实现早在 r148.2 就
+            // 收缩成一层底色，这两个参数标着 UNUSED_PARAMETER 根本不读。但
+            // 在组合期读 scaleAnim.value / panAnim.value 会把整个外层 Box 订阅
+            // 到动画状态 —— 拖照片时每帧全屏重组一次，正是"触摸发黏"的来源。
             PhotoBackdrop(backdropSrc, roomTint,
                 Modifier.fillMaxSize().liquidSource(liquidSrc),
-                scale = scaleAnim.value, pan = panAnim.value,
                 // 顶栏实测高度（首帧还没量到时按 58dp 兜底，否则照片会先闪一下）
                 topInset = with(lden0) { maxOf(topH.toFloat(), 58.dp.toPx()).toDp() },
                 // [r124] 传 lambda 而不是先算成 Dp：这个数跟着 layFrac 每帧变，
@@ -3139,21 +3292,20 @@ fun SpektraScreen(
                         .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
                             val ns = (scaleAnim.value * zoom).coerceIn(1f, 4f)
                             // [r115] 一放大就让位。
-                            //
-                            // 放大是为了看细节，而面板占着屏幕下半截 —— 用户于是要
-                            // 先放大、再腾出手去收面板、再拖到想看的位置，三步。
-                            // iOS 的相册在双指张开的一瞬间就把工具收掉。这里按
-                            // 「缩放确实发生了」而不是「手指落下了」触发，所以轻点
-                            // 画面不会误收。
                             if (kotlin.math.abs(zoom - 1f) > 0.02f && ns > 1.06f &&
                                 sheetFrac.value > peekFrac + 0.02f
                             ) {
                                 sheetPinned = false
                                 animTo(peekFrac)
                             }
-                            animScope.launch {
+                            // [r171.9.8] 和 r118 的 dragSheet 同型的不跟手：
+                            // 原来每个 move 都 `launch { snapTo }`，Animatable 的
+                            // MutatorMutex 会取消前一个协程，值落后手指一两帧、松手补一跳。
+                            // UNDISPATCHED 让 snapTo 当场写入；pan 先算成局部值，
+                            // 不再读协程里已过期的 panAnim.value 累加。
+                            val panNow = panAnim.value
+                            animScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                                 scaleAnim.snapTo(ns)
-                                // 只有纯拖动(zoom≈1)才更新平移，缩放时保持图片居中、不跑位
                                 if (zoom <= 1.0001f) {
                                     val mul = if (ns > 1f) ns else 1f
                                     val ib = preview; val iw = ib?.width ?: 0; val ih = ib?.height ?: 0
@@ -3162,13 +3314,22 @@ fun SpektraScreen(
                                     val pw = dw * ns; val ph = dh * ns
                                     val mx = maxOf(0f, (pw - prevW) / 2f)
                                     val my = maxOf(0f, (ph - prevH) / 2f)
-                                    panAnim.snapTo(Offset((panAnim.value.x + pan.x * mul).coerceIn(-mx, mx), (panAnim.value.y + pan.y * mul).coerceIn(-my, my)))
+                                    panAnim.snapTo(Offset((panNow.x + pan.x * mul).coerceIn(-mx, mx), (panNow.y + pan.y * mul).coerceIn(-my, my)))
                                 }
                             }
                         } }
                         // 长按看原图 + 双击弹簧缩放（可中断：手指再次落下即打断，从当前值继续）
+                        // [r171.9.8] 原来 onPress 一按下就 showOriginal=true，导致每次
+                        // 拖照片都先闪成原图再闪回 —— 这就是"触摸发飘"的直接来源之一。
+                        // 改成按住超过 300ms 才算长按；拖动/短按根本不切画面。
                         .pointerInput(Unit) { detectTapGestures(
-                            onPress = { showOriginal = true; tryAwaitRelease(); showOriginal = false },
+                            onPress = {
+                                // [r171.9.8] 按下瞬间不再切原图 —— 只在 onLongPress
+                                // 真正判定长按后才切，抬手这里一律还原。
+                                tryAwaitRelease()
+                                showOriginal = false
+                            },
+                            onLongPress = { showOriginal = true },
                             onDoubleTap = {
                                 if (scaleAnim.value > 1.6f) {
                                     animScope.launch {
@@ -3398,7 +3559,10 @@ fun SpektraScreen(
                     if (status != null) lastStatus.value = status
                     androidx.compose.animation.AnimatedVisibility(
                         visible = status != null,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            // r148.3：长句（"该片幅下边码文字会让引擎卡住…"）原来会一路
+                            // 顶到屏幕两边，左右各留 20dp 才像一条"提示"而不是一条横幅。
+                            .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
                         // [r108] 只淡入太"轻"了：一句提示从 0 到 1 地浮出来，像图层透明度
                         // 在动，不像一个东西出现。补上 6dp 的上浮和 0.94→1 的缩放 ——
                         // 三个通道一起给，"出现"才读得出来。退场仍然只有淡出（注意力
@@ -3471,9 +3635,13 @@ fun SpektraScreen(
                     // 90dp 下限保留：再矮连把手和片名都放不下。
                     .layout { measurable, c ->
                         val gap = Dv.Space.float.toPx()
-                        // 没有照片时空状态要占舞台中央；控制台按默认 45% 开会正好
-                        // 压住两枚主按钮。无片时压到 34%，位子让给入口。
-                        val frac = if (photoBmp == null) 0.34f else sheetFrac.value
+                        // [r148.1] 无片时不再把面板压到 34%。
+                        //
+                        // 34% 是为了给空状态的入口让位置，但它同时把面板自己的内容
+                        // 挤没了 —— 片库只剩一行被切断的分组标题，看起来像坏了。
+                        // 现在面板照常按档位走；空状态改为**按舞台可用高度自适应**
+                        // （见 Chrome.kt EmptyStage），按钮不会再被面板切掉。
+                        val frac = sheetFrac.value
                         val h = (maxH.toPx() * frac - gap)
                             .coerceAtLeast(90.dp.toPx()).roundToInt()
                         val placeable = measurable.measure(c.copy(minHeight = h, maxHeight = h))
@@ -3640,8 +3808,8 @@ fun SpektraScreen(
                             ParamStrip(
                                 listOf(
                                     "片幅" to FORMATS.getOrElse(formatIdx) { "" }.substringBefore(' '),
-                                    (if (scanFilm) "直扫" else "相纸") to
-                                        (if (scanFilm) "底片" else shortLabelOf(printVariant)),
+                                    (if (effectiveScan) "直扫" else "相纸") to
+                                        (if (effectiveScan) "底片" else shortLabelOf(printVariant)),
                                     "EV" to "%+.2f".format(exposureEv),
                                 )
                             )
@@ -3665,24 +3833,29 @@ fun SpektraScreen(
                     // 挤到换行。这里改成一枚 22dp 高的紧凑药丸：只写 HDR，
                     // 状态交给左侧的小点和字重 —— 开 = 深点 + 半粗，关 = 灰点。
                     // 内容描述仍是"HDR 模拟"，无障碍和以前一致。
+                    // [r148.2] HDR 从"玻璃药丸"改成**一枚指示灯键**。
+                    //
+                    // 原来这颗自带 glassBead 的四层体积，尺寸又是全头部最小
+                    // 的 —— 一颗小玻璃珠夹在片名和导出之间，用户说"HDR 的
+                    // 开关很突兀"。它本来就是一个**开关的状态**，不是按钮：
+                    // 开 = 琥珀点 + 琥珀字 + 14% 淡底，关 = 灰点 + 灰字 + 无底。
                     Box(
-                        Modifier.padding(end = 4.dp)
-                            // [r135] 同 glassBead 的 elevation 约定（阴影不再走
-                            // Modifier.shadow，否则会从半透明玻璃内部透出内框）。
-                            .glassBead(radius = Dv.rChip, selected = previewHdr, elevation = 4.dp)
+                        Modifier.padding(end = 2.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (previewHdr) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
                             .iosTap(pressScale = 0.94f, pressDim = 0.85f, haptic = true) {
                                 if (session != 0L) previewHdr = !previewHdr
                             }
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
                             .semantics { contentDescription = "HDR 模拟" },
                         contentAlignment = Alignment.Center,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(4.dp).clip(CircleShape)
-                                .background(if (previewHdr) Dv.label1 else Dv.label3))
+                                .background(if (previewHdr) Dv.accent else Dv.label4))
                             Spacer(Modifier.width(4.dp))
                             Text("HDR",
-                                color = if (previewHdr) Dv.label1 else Dv.label2,
+                                color = if (previewHdr) Dv.accent else Dv.label3,
                                 fontSize = 10.5.sp,
                                 fontWeight = if (previewHdr) FontWeight.SemiBold else FontWeight.Medium)
                         }
@@ -3809,9 +3982,14 @@ fun SpektraScreen(
                             // [r49] 打开直扫底片时也要把 DI 关掉。两个开关在 UI 上本来就互斥
                             // （DI 的选中态是 `diActive && !scanFilm`），但以前只改了显示、
                             // 没改状态：直扫一关，DI 又"自己亮回来"，看着像卡住。
-                            scanFilm = scanFilm,
+                            scanFilm = effectiveScan,
                             onScanFilm = { scanFilm = it; if (it) diActive = false; renderTick++ },
                             diActive = diActive,
+                            // 派生显示：规则开着、当前是正片、且确实在直扫，才算"生效中"。
+                            // 用户手动点了相纸后开关会自动显示为关（但规则保留，下次选正片仍生效）。
+                            autoScanPositive = autoScanPositive,
+                            onAutoScanPositive = { autoScanPositive = it; renderTick++ },
+                            isPositiveFilm = isPositiveFilm(filmVariant),
                             // 选相纸/开片边都该关掉中间片：它们是两条互斥的"出片终点"
                             onDi = { diActive = it; if (it) scanFilm = false; renderTick++ },
                             exposureEv = exposureEv, onEvChange = { exposureEv = it }, onEvCommit = { renderTick++ },
@@ -3820,8 +3998,51 @@ fun SpektraScreen(
                                 if (ids != visibleStock) { visibleStock = ids; thumbReq++ }
                             },
                             reduceMotion = reduceMotion,
+                            // r157：空状态（还没导入照片）用真实胶片包装盒当格子图，
+                            // 不再拿引擎彩条测试帧当缩略图；一旦导入真照片，photoBmp 非空，
+                            // 这里立刻切回原来的缩略图路径，显示那张照片在各胶片下的效果。
+                            usePackageArt = photoBmp == null,
                         )
-                        2 -> ToneTab(
+                        2 -> Column(Modifier.fillMaxSize()) {
+                            // r171.9：宽容度卡（可开关）。引擎有 API 但 App 一直没用 ——
+                            // 这里显示"这支胶片能吃几档、建议推拉多少"，一键提交。
+                            val lj = latitudeJson
+                            val stops = lj?.let { latNum(it, "latitude_stops") }
+                            val hiPull = lj?.let { latNum(it, "highlight_pull_back") }
+                            val shPull = lj?.let { latNum(it, "shadow_pull_back") }
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("宽容度", color = Dv.label1, fontSize = Dv.Type.body.sp, modifier = Modifier.weight(1f))
+                                if (stops != null) Text(
+                                    "%.1f 档".format(stops), color = Dv.label2, fontSize = Dv.Type.body.sp,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                DvToggle(latitudeOn, {
+                                    latitudeOn = it
+                                    if (!it) latitudeDeltaRef.set(null)   // 关开关时撤掉映射
+                                    renderTick++
+                                }, desc = "场景宽容度")
+                            }
+                            if (latitudeOn && stops == null) {
+                                Text("测量中…（下一次渲染完成后出结果）", color = Dv.label3, fontSize = 10.5.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp))
+                            } else if (stops != null) {
+                                Text(
+                                    "高光 ${if (hiPull != null) "%+.2f".format(hiPull) else "—"} · " +
+                                    "阴影 ${if (shPull != null) "%+.2f".format(shPull) else "—"} EV",
+                                    color = Dv.label2, fontSize = 10.5.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp),
+                                )
+                                Text(
+                                    // r171.9.3：映射节点已移植，按钮恢复真实功能。
+                                    "按建议调整冲洗", color = Dv.accent, fontSize = 10.5.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)
+                                        .iosTap { applyLatitudeSuggestion(lj!!) },
+                                )
+                            }
+                            ToneTab(
                             cfg = tone,
                             hist = toneHist,
                             onChange = { tone = it },
@@ -3841,7 +4062,8 @@ fun SpektraScreen(
                                 }
                             },
                             reduceMotion = reduceMotion,
-                        )
+                            )
+                        }
                         3 -> FormatTab(
                             formatIdx = formatIdx, onFormat = { formatIdx = it; renderTick++ },
                             antihalationRemoved = antihalationRemoved, onAntihalation = { antihalationRemoved = it; renderTick++ },
@@ -3874,7 +4096,7 @@ fun SpektraScreen(
                             onUndoComposite = {
                                 compositeFrom?.let { u ->
                                     pairActive = false; compositeFrom = null
-                                    if (srcUri == u) status = "这已经是叠片前那张" else pendingImport.value = u
+                                    if (srcUri == u) status = "当前已是叠片前的原片" else pendingImport.value = u
                                 }
                             },
                             overscanActive = overscanActive, onOverscanActive = { on ->
@@ -3920,12 +4142,12 @@ fun SpektraScreen(
                             },
                             onEdgeExtraCommit = { renderTick++ },
                             // [r11 第 2 批] 几何。滑杆拖动只改值，松手才渲染。
-                            cropRatioIdx = cropRatioIdx, onCropRatio = { cropRatioIdx = it; renderTick++ },
-                            rotationDeg = rotationDeg, onRotation = { rotationDeg = it },
-                            onRotationCommit = { renderTick++ },
-                            quarterTurns = quarterTurns, onQuarterTurns = { quarterTurns = it; renderTick++ },
-                            flipH = flipH, onFlipH = { flipH = it; renderTick++ },
-                            flipV = flipV, onFlipV = { flipV = it; renderTick++ },
+                            cropRatioIdx = cropRatioIdx, onCropRatio = { cropRatioIdx = it; cameraCrop = null; renderTick++ },
+                            rotationDeg = rotationDeg, onRotation = { rotationDeg = it; cameraCrop = null },
+                            onRotationCommit = { cameraCrop = null; renderTick++ },
+                            quarterTurns = quarterTurns, onQuarterTurns = { quarterTurns = it; cameraCrop = null; renderTick++ },
+                            flipH = flipH, onFlipH = { flipH = it; cameraCrop = null; renderTick++ },
+                            flipV = flipV, onFlipV = { flipV = it; cameraCrop = null; renderTick++ },
                             // [r11 第 1 批] 暗房 / 相机：状态仍是各自独立的 var，这里组装成
                             // Cfg 传进去，回调再写回 —— 不重构成大对象，避免动到已有渲染逻辑。
                             darkroom = DarkroomCfg(
@@ -3985,6 +4207,8 @@ fun SpektraScreen(
                             trueColorCastY = if (filmTrueColor) (filmCastCc(filmVariant)?.get(1) ?: 0f) else 0f,
                             // 日期后背的「DATA」面需要这张照片自己的 EXIF 数据
                             hasShootingData = photoDataLine.isNotBlank(),
+                            canvasGamut = canvasGamut, onCanvasGamut = { canvasGamut = it; renderTick++ },
+                            cameraCropActive = cameraCrop != null,
                             reduceMotion = reduceMotion,
                         )
                     }
@@ -4010,7 +4234,7 @@ fun SpektraScreen(
                             ActionCell("分享成片", "把当前预览发出去") {
                                 showMore = false
                                 val p = preview
-                                if (p == null) { status = "还没有可分享的成片，请先冲洗照片" } else {
+                                if (p == null) { status = "暂无可分享的成片，请先冲洗照片" } else {
                                     Thread {
                                         runCatching {
                                             val f = File(ctx.cacheDir, "share_${System.currentTimeMillis()}.jpg")
@@ -4125,13 +4349,13 @@ fun SpektraScreen(
             onDismiss = { showResetConfirm = false }) {
             Text("会清空：曝光与影调 · 裁剪/拉直/转向/翻转 · 片边与日期后背 · 暗房滤片与预闪 · 相机 · 色彩模式。\n胶片与相纸的选择保留。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp))
             Spacer(Modifier.height(8.dp))
             Hairline(alpha = 0.06f)
             ActionRow("恢复默认参数", danger = true) {
                 showResetConfirm = false
                 resetAllAdjustments()
-                status = "已恢复默认参数（胶片与相纸保持不变）"
+                status = "已恢复默认参数，胶片与相纸保持不变"
             }
             Hairline(alpha = 0.06f)
             ActionRow("取消") { showResetConfirm = false }
@@ -4198,8 +4422,13 @@ fun SpektraScreen(
             // [r114] 整屏浮层也跟着浮起来：左右 8dp、底 8dp、28dp 圆角、外投影。
             // 它和主界面控制面板、DvSheet 现在是同一张卡片 —— 打开导出时，
             // 底下那层控制面板的形状不会"换一个形状"，只是换了一张脸。
-            Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)
-                .padding(start = Dv.Space.float, end = Dv.Space.float, bottom = Dv.Space.float)
+            // [r148.2] 导出浮层从 94% 收到 82%，左右各让 20dp。
+            //
+            // 一页设置撑满整屏时，顶栏贴着状态栏、底栏贴着手势条，读起来像
+            // 另一个 App 的"设置页"，而不是从控制面板升起来的一张表。收到
+            // 82% 之后它是一张**卡片**：四周留出机身的黑，圆角也终于看得见。
+            Column(Modifier.fillMaxWidth().fillMaxHeight(0.82f)
+                .padding(start = 20.dp, end = 20.dp, bottom = 20.dp)
                 .shadow(elevation = 32.dp, shape = RoundedCornerShape(Dv.rSheet), clip = false,
                     ambientColor = Color.Black, spotColor = Color.Black)
                 // [r115] 导出层也是真玻璃：它盖在主界面上，玻璃里是那张照片和面板的
@@ -4281,12 +4510,12 @@ fun SpektraScreen(
                         }
                         val ok = exportOk
                         Spacer(Modifier.height(14.dp))
-                        if (!allDone) Text("正在${cur ?: "冲洗"}…",
+                        if (!allDone) Text("正在进行${cur ?: "冲洗"}…",
                             color = Dv.label2, fontSize = 12.sp, letterSpacing = 0.2.sp)
                         when (ok) {
                             true -> Text("已加入${if (exportInfo.contains("照片")) "“照片”" else "文件"}。",
                                 color = Dv.label2, fontSize = 12.sp)
-                            false -> Text("导出失败，请点“诊断”导出日志。", color = Dv.red, fontSize = 12.sp)
+                            false -> Text("导出失败，请通过「诊断」导出日志", color = Dv.red, fontSize = 12.sp)
                             else -> {}
                         }
                         Spacer(Modifier.weight(1f))
@@ -4312,7 +4541,7 @@ fun SpektraScreen(
                             // [r11 第 4 批] 命名 token 的三份取值。直扫底片时相纸位写 film-scan：
                             // 那份文件确实没有经过相纸，名字里不该出现纸名。
                             srcName = srcName, filmName = labelOf(filmVariant),
-                            printName = if (scanFilm) "film-scan" else labelOf(printVariant),
+                            printName = if (effectiveScan) "film-scan" else labelOf(printVariant),
                             onExport = { fmt, color, sizeL, q, saveDest, stem, onDone ->
                                 val eng = engine; val sess = session
                                 if (eng == null || sess == 0L) { status = "引擎未就绪，无法导出"; onDone(); return@ExportPanel }
@@ -4428,7 +4657,7 @@ fun SpektraScreen(
                                                     "${"%.1f".format(attemptCanvasPx * 0.8 / 1e6)}MP")
                                                 mainHandler.post { runCatching { recoverRender("导出时设备丢失") } }
                                                 exportOk = false
-                                                status = "导出失败：画面太大，GPU 设备丢失（已记下本机上限，重建引擎后重试会自动按更小尺寸出图）"
+                                                status = "导出失败：画布尺寸超出设备上限，已自动降档重试"
                                                 onDone(); return@Thread
                                             }
                                             // 预算算漏了（例如布局还没生成）：降一档重试一次，不逐级探
@@ -4624,7 +4853,7 @@ fun SpektraScreen(
                                         // 每一步（调色 / 尺寸 / EXIF / HDR 增益图）都不需要再
                                         // 知道"这是不是 DI"。16 bit 那条路要跳过 —— 那里面是码值。
                                         // 条件与预览/引擎同一条：DI 而且不是直扫底片。
-                                        val diView = diActive && !scanFilm
+                                        val diView = diActive && !effectiveScan
                                         val fullBase = if (diView) {
                                             val v = DiView.apply(fullRaw)
                                             if (v !== fullRaw) fullRaw.recycle()
@@ -4649,7 +4878,7 @@ fun SpektraScreen(
                                             append("胶片: ${labelOf(filmVariant)}")
                                             append(
                                                 when {
-                                                    scanFilm -> " · 直扫底片（未经相纸）"
+                                                    effectiveScan -> " · 直扫底片（未经相纸）"
                                                     diActive -> " · 数字中间片（平扫，不经相纸）"
                                                     else -> " · 相纸: ${labelOf(printVariant)}"
                                                 }
@@ -4859,10 +5088,10 @@ fun SpektraScreen(
                                                 ExportStore.record(
                                                     ctx = ctx, bmp = out,
                                                     filmId = filmVariant, filmLabel = labelOf(filmVariant),
-                                                    printId = if (scanFilm || diActive) "" else printVariant,
+                                                    printId = if (effectiveScan || diActive) "" else printVariant,
                                                     printLabel = labelOf(printVariant),
                                                     mode = when {
-                                                        scanFilm -> "直扫底片"
+                                                        effectiveScan -> "直扫底片"
                                                         diActive -> "数字中间片"
                                                         else -> "相纸"
                                                     },
@@ -5046,7 +5275,33 @@ fun SpektraScreen(
         }
     }
 
-    DisposableEffect(Unit) { onDispose { val e = engine; if (session != 0L) e?.sessionRelease(session); e?.destroy() } }
+    // r148.4：退出时**先抢渲染闸门**再销毁引擎。
+    //
+    // 原来这里是裸调 `destroy()`：渲染/导出/批量冲洗跑在裸 Thread 或
+    // NonCancellable 协程上，Activity 一 finish 它们可能还停在 native 里，VkDevice
+    // 被主线程释放之后它们下一次进 nativeRender 就是 use-after-free。
+    // 抢不到闸门 = 确实还有调用卡在里面，这时候宁可把这块显存漏给进程（马上要退，
+    // 系统会回收），也不要在退出那一瞬间崩一次。
+    DisposableEffect(Unit) {
+        onDispose {
+            val e = engine ?: return@onDispose
+            val s = session
+            val gate = renderGate
+            val got = runCatching {
+                gate.tryLock(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+            if (!got) {
+                Diagnostics.log("dispose", "闸门 1.5s 没抢到，跳过引擎销毁（避免在飞线程 use-after-free）")
+                return@onDispose
+            }
+            try {
+                if (s != 0L) runCatching { e.sessionRelease(s) }
+                runCatching { e.destroy() }
+            } finally {
+                runCatching { gate.unlock() }
+            }
+        }
+    }
 }
 
 fun labelOf(variantId: String): String =
@@ -5417,7 +5672,15 @@ val CROP_RATIOS: List<Pair<String, Double>> = listOf(
  * （拖到 45° 时画面自动缩小到还放得下的部分）。
  */
 private fun computeCrop(w: Double, h: Double, ratioIdx: Int, rotDeg: Double,
-                        quarterTurns: Int = 0): DoubleArray {
+                        quarterTurns: Int = 0,
+                        cameraCrop: HasselbladCrop.Rect? = null): DoubleArray {
+    // r169：3FR 机内裁切是**绝对矩形**，不是居中比例 —— 直接采用，
+    // 不再按 cropRatioIdx / 拉直 / 转向算（那些操作会由调用方清掉 cameraCrop）。
+    if (cameraCrop != null) {
+        return doubleArrayOf(
+            cameraCrop.x.coerceIn(0.0, 1.0), cameraCrop.y.coerceIn(0.0, 1.0),
+            cameraCrop.w.coerceIn(0.01, 1.0), cameraCrop.h.coerceIn(0.01, 1.0))
+    }
     var cw = 1.0
     var ch = 1.0
     val ratio = CROP_RATIOS.getOrNull(ratioIdx)?.second ?: 0.0
@@ -5725,10 +5988,28 @@ private fun importRaw(ctx: Context, uri: Uri, eng: SpektraEngine): RawImport? {
                 "SSBO ${eng.maxStorageBufferRange / 1048576} MiB"
         )
 
+        // r171.7：读 RAW 内嵌的镜头校正参数。Sony ARW 的畸变、DNG 的
+        // WarpRectilinear/FixVignetteRadial。校正在引擎解码后、spk_open 前
+        // 一次性做完，之后所有预览/冲洗/导出都拿到校正后的像素。
+        // 注意：read() 会 use 掉输入流，兜底必须另开一次（同一个 Uri 可以重复 open）。
+        val lensJson = try {
+            val embedded = ctx.contentResolver.openInputStream(uri)?.use { LensProfile.read(it) }
+            embedded ?: ctx.contentResolver.openInputStream(uri)?.use {
+                LensProfile.fromDatabase(ctx, it, null, null)   // 兜底：EXIF 镜头名查 lensfun 库
+            }
+        } catch (t: Throwable) { null }
+        val openJson = if (lensJson == null) "{\"preview_long_edge\":1280}"
+                       else "{\"preview_long_edge\":1280,\"lens_profile\":$lensJson}"
+        Diagnostics.log("import", when {
+            lensJson == null -> "镜头校正：无内嵌参数且未匹配到镜头库，原样解码"
+            lensJson.contains("\"centre\"") && !lensJson.contains("\"vignetting\"") -> "镜头校正：已应用（内嵌或镜头库），解码后一次校正"
+            else -> "镜头校正：已应用，解码后一次校正"
+        })
+
         // 小图缓冲按 1:1 上限分配，实际写回长度由 outSize 决定。
         val thumbBuf = FloatArray(IMPORT_PREVIEW_EDGE * IMPORT_PREVIEW_EDGE * 3)
         val session = eng.decodeRawOpen(
-            f.absolutePath, workPixels, "{\"preview_long_edge\":1280}", thumbBuf
+            f.absolutePath, workPixels, openJson, thumbBuf
         ) ?: return null
         if (session.thumbW <= 0 || session.thumbH <= 0) {
             Diagnostics.log("import", "小图生成失败（thumb=0），缩略图将退回工作源降采样")
@@ -5749,11 +6030,16 @@ private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, 
     while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
     var bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
-    bmp = applyExifRotation(bmp, uri, ctx)
+    // r148.4：旋转和缩放都会 new 出一张新位图。原来直接 `bmp = ...` 覆盖，上一张
+    // 24–48 MB 的 ARGB_8888 只能等 GC —— 而这里经常连着调两次（导入一次、
+    // 每条解码曲线松手再一次），低内存机型会直接 OOM，被上层吞成"应用失败"。
+    val rotated = applyExifRotation(bmp, uri, ctx)
+    if (rotated !== bmp) { runCatching { bmp.recycle() }; bmp = rotated }
     val scale = minOf(1f, maxEdge.toFloat() / maxOf(bmp.width, bmp.height))
     if (scale < 1f) {
         val nw = (bmp.width * scale).toInt().coerceAtLeast(1); val nh = (bmp.height * scale).toInt().coerceAtLeast(1)
-        bmp = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+        val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+        if (scaled !== bmp) { runCatching { bmp.recycle() }; bmp = scaled }
     }
     val fw = bmp.width; val fh = bmp.height; val n = fw * fh
     val px = IntArray(n); bmp.getPixels(px, 0, fw, 0, 0, fw, fh)

@@ -135,11 +135,15 @@ fun TopBar(
         Text("DEYVA", color = Dv.label1, fontSize = 12.sp, fontWeight = FontWeight.Bold,
             letterSpacing = 3.0.sp)
         Spacer(Modifier.weight(1f))
+        // [r171.9.9] 顶栏图标收紧：热区 44 → 38dp、去掉中间的 2dp Spacer。
+        // 图标本身尺寸不变（19–21dp），只是热区外圈瘦了 6dp —— 一排五个
+        // 图标挨得更紧，同时 38dp 仍是可点的最小舒适热区。
         CameraEntry(onCamera)
-        Spacer(Modifier.width(2.dp))
-        DvIconButton(Glyph.Plus, "导入照片", onPickPhoto, tint = Dv.label1, glyphSize = 21.dp)
-        DvIconButton(Glyph.Grid, "相册", onGallery, tint = Dv.label2, glyphSize = 19.dp)
-        DvIconButton(Glyph.More, "更多", onMore, tint = Dv.label2, glyphSize = 19.dp)
+        // [r171.9.8] 明/夜切换：一枚图标，跟相机入口同构（同样 iosTap）。
+        ThemeToggle()
+        DvIconButton(Glyph.Plus, "导入照片", onPickPhoto, tint = Dv.label1, glyphSize = 21.dp, box = 38.dp)
+        DvIconButton(Glyph.Grid, "相册", onGallery, tint = Dv.label2, glyphSize = 19.dp, box = 38.dp)
+        DvIconButton(Glyph.More, "更多", onMore, tint = Dv.label2, glyphSize = 19.dp, box = 38.dp)
     }
 }
 
@@ -158,10 +162,28 @@ fun TopBar(
  * 个热区），唯一多出来的是颜色 —— 琥珀。身份靠颜色表达，不靠加一个容器。
  * 这也是这一代唯一说得通的"主操作"标记：整条胶囊里只有它有颜色。
  */
+/** 顶栏明/夜切换：单图标，点一下切换；图标本身用 Dv.accent 提示它是可操作项。 */
+@Composable
+private fun ThemeToggle() {
+    val night = DvTheme.night.value
+    Box(
+        Modifier.size(38.dp)
+            .semantics { contentDescription = if (night) "切换明亮界面" else "切换夜色界面" }
+            .iosTap(pressScale = 0.90f, pressDim = 0.6f, haptic = true) { DvTheme.toggle() },
+        contentAlignment = Alignment.Center,
+    ) {
+        ProGlyph(
+            if (night) ProIcon.Sun else ProIcon.Moon,
+            Dv.label2,
+            Modifier.size(19.dp),
+        )
+    }
+}
+
 @Composable
 private fun CameraEntry(onClick: () -> Unit) {
     Box(
-        Modifier.size(44.dp)
+        Modifier.size(38.dp)
             .semantics { contentDescription = "拍照" }
             .iosTap(pressScale = 0.90f, pressDim = 0.6f, haptic = true, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -231,8 +253,12 @@ fun DvGhostButton(label: String, onClick: () -> Unit) {
 fun DvMiniButton(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
         modifier.height(30.dp)
-            // [r135] 同上：阴影走 glassBead 环形软影，不要 Modifier.shadow。
-            .glassBead(radius = Dv.rChip, selected = false, elevation = 5.dp)
+            // [r148.2] 表内小键从玻璃扣改成**一枚刻线的实心键**：
+            // 石墨底 + 1px 发丝边，没有高光、没有影子。它和参数行在同一条
+            // 横线上，任何体积感都会让这一行看起来"鼓了一块"。
+            .clip(RoundedCornerShape(Dv.rChip))
+            .background(Dv.raisedHigh)
+            .border(1.dp, Dv.separator, RoundedCornerShape(Dv.rChip))
             .iosTap(pressDim = 0.80f, haptic = true) { onClick() }
             .padding(horizontal = 13.dp),
         contentAlignment = Alignment.Center,
@@ -257,17 +283,41 @@ fun DvScreenBar(
     liquid: LiquidSource? = null,
     onBack: (() -> Unit)? = null,
     /**
-     * [r134] 暗底（如全屏看图的黑底）。默认 false 是亮底语义（近黑字）。
+     * r134 暗底（如全屏看图的黑底）。默认 false 是亮底语义（近黑字）。
      * 暗底下玻璃透出黑，文字/图标必须换成白色系，否则"透明了但字没了"。
      * 注意：必须放在 trailing 之前，否则调用方的 trailing lambda 会被误判成本参数。
      */
-    dark: Boolean = true,
+    // [r171.9.9] 默认跟随主题：原来固定 true（白字），明亮主题下相册/
+    // 观片台的顶栏变成深底配白字，返回箭头和标题淡得看不清。
+    // 只有全屏看图那张黑底页面仍显式传 dark=true。
+    dark: Boolean = false,
+    /**
+     * r171.9.9 灯箱关灯时顶栏随之暗下去的系数（0 = 正常，1 = 全暗）。
+     * 观片台关灯后整块灯箱压暗，亮着的顶栏会像一条贴上去的白条。
+     */
+    dim: Float = 0f,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
-    // 文字/图标在两种底下的语义色，统一在这里取，避免逐行 if。
-    val ink1 = if (dark) Color(0xFFF2F2EF) else Dv.label1
-    val ink3 = if (dark) Color(0xFF8A8A86) else Dv.label3
-    val backBg = if (dark) Color(0x1AFFFFFF) else Dv.Surface.raised
+    // [r171.9.9] 文字色直接读主题 state，不走默认参数。
+    //
+    // 原来 `dark: Boolean = !DvTheme.night.value` 的默认值在调用点求值，
+    // 明亮主题下相册/观片台那两处没显式传 dark 的调用，拿到的是**组合首次
+    // 执行时**的 night 值（那时还是默认的 true），于是 dark=true → 白字
+    // 画在白底上，返回箭头和标题几乎隐形（截图实测）。
+    // 现在 body 内直接读 state，主题切换必然触发重组；dark 参数只保留
+    // "强制白字"（全屏看图那张黑底页显式传 true）的语义。
+    val lightInk = !DvTheme.night.value
+    val d = dim.coerceIn(0f, 1f)
+    val ink1 = if (dark) Color(0xFFF2F2EF) else if (lightInk) Color(0xFF1A1815) else Color(0xFFF1EFE9)
+    val ink3 = if (dark) Color(0xFF8A8A86) else if (lightInk) Color(0xFF6E695F) else Dv.label3
+    val backBg = if (dark) Color(0x1AFFFFFF) else if (lightInk) Color.Black.copy(alpha = 0.06f) else Dv.Surface.raised
+    // 关灯：文字往暗里压，背景跟着灯箱一起沉下去；不用改布局，只改颜色。
+    // 暗下去的是背景；文字只压到中性灰，仍要在近黑顶栏上读得清。
+    val ink1Dim = if (d <= 0f) ink1 else androidx.compose.ui.graphics.lerp(ink1, Color(0xFFA8A29A), d)
+    val ink3Dim = if (d <= 0f) ink3 else androidx.compose.ui.graphics.lerp(ink3, Color(0xFF7E7A74), d)
+    val barBg = if (d <= 0f) Dv.panelRaised.copy(alpha = 0.96f)
+                else androidx.compose.ui.graphics.lerp(Dv.panelRaised, Color(0xFF121114), d).copy(alpha = 0.96f)
+    val barEdge = if (d <= 0f) Dv.Edge.idle else androidx.compose.ui.graphics.lerp(Dv.Edge.idle, Color(0xFF2C2A28), d)
     // [r115] 屏级栏从"贴顶通栏"改成**浮起的玻璃胶囊** —— 和主界面顶栏同一件东西。
     //
     // 上一代它是通栏 + 26sp 大标题：那是网页的 page header，靠一条边线和正文分开。
@@ -284,13 +334,15 @@ fun DvScreenBar(
             // [r135] 屏级栏也走 ringShadow。它是半透明玻璃（tint 0.16~0.26），
             // 12dp 的平台阴影会从内部透出一圈暗框 —— 在已导出 / 批量冲洗 /
             // 观片台这些**没有采样源**的页面上最明显（顶栏退化成填充玻璃）。
-            .ringShadow(Dv.rChip, 12.dp)
+            // [r171.9.9] 明亮主题下去掉 ringShadow：6 圈黑 stroke 在浅色底上
+            // 读成顶栏外一圈灰光晕，违反极简。明亮主题用一条发丝边就够。
+            .then(if (DvTheme.night.value && d < 0.5f) Modifier.ringShadow(Dv.rChip, 12.dp) else Modifier)
             .clip(RoundedCornerShape(Dv.rChip))
             // 品类标准 · 精细版：屏级栏是实色石墨胶囊，不再套液态金属渐变。
             // 顶栏只有 52dp 高，折射几乎看不出来，却把整条栏抬成一块银灰亮片；
             // 在近黑舞台里它比照片还抢眼，违反 Photo-First。
-            .background(Dv.panelRaised.copy(alpha = 0.96f))
-            .border(1.dp, Dv.Edge.idle, RoundedCornerShape(Dv.rChip))
+            .background(barBg)
+            .border(1.dp, barEdge, RoundedCornerShape(Dv.rChip))
             .padding(start = if (onBack != null) 7.dp else 16.dp, end = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -306,19 +358,19 @@ fun DvScreenBar(
                 androidx.compose.foundation.Canvas(Modifier.size(14.dp)) {
                     val w = size.width; val h = size.height
                     val st = 1.9.dp.toPx()
-                    drawLine(ink1, Offset(w * 0.62f, h * 0.14f), Offset(w * 0.30f, h * 0.5f),
+                    drawLine(ink1Dim, Offset(w * 0.62f, h * 0.14f), Offset(w * 0.30f, h * 0.5f),
                         strokeWidth = st, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                    drawLine(ink1, Offset(w * 0.30f, h * 0.5f), Offset(w * 0.62f, h * 0.86f),
+                    drawLine(ink1Dim, Offset(w * 0.30f, h * 0.5f), Offset(w * 0.62f, h * 0.86f),
                         strokeWidth = st, cap = androidx.compose.ui.graphics.StrokeCap.Round)
                 }
             }
             Spacer(Modifier.width(11.dp))
         }
-        Text(title, color = ink1, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+        Text(title, color = ink1Dim, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.2).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (meta != null) {
             Spacer(Modifier.width(8.dp))
-            Text(meta, color = ink3, fontSize = 12.sp, fontFamily = Dv.mono,
+            Text(meta, color = ink3Dim, fontSize = 12.sp, fontFamily = Dv.mono,
                 modifier = Modifier.padding(top = 3.dp))
         }
         Spacer(Modifier.weight(1f))
@@ -492,18 +544,13 @@ fun RowScope.ActionCell(
 ) {
     Column(
         Modifier.weight(1f).heightIn(min = 74.dp)
-            // [r122] 方格从"不透明卡片"改成**一层薄玻璃**。
-            //
-            // 它压在一张本来就已经是玻璃的表上。两层实色白叠起来，第二层就
-            // 不再是玻璃，而是一张贴纸 —— 用户看到的"每个按钮都像糊了一块纸"
-            // 就是这个。
-            // [r123] 换成 glassBead（四层体积）+ 4dp 投影。这一格现在是这张
-            // 表里**唯一可点的东西**，它必须比表本身更"凸"：
-            // 上亮下暗的填充、顶面反光、下缘内侧阴影、上白下深的外缘。
-            // [r135] 投影从 Modifier.shadow 移到 glassBead 内部（环形软影）。
-            // 半透明玻璃 + 平台阴影 = 阴影从玻璃里透出来，就是那个"内框"。
-            .glassBead(radius = Dv.rBtn, selected = false, elevation = 7.dp)
-            .iosTap(pressScale = 0.97f, pressDim = 0.6f, haptic = true) { onClick() }
+            // [r148.2] 方格不再浮起。玻璃四层 + 7dp 环影在近黑面板上等于
+            // 一块块发亮的贴片，七格排开就是"更多"页最吵的部分。现在它是
+            // **机身面板上的一个凹位**：一格极淡的石墨 + 1px 发丝边。
+            .clip(RoundedCornerShape(Dv.rBtn))
+            .background(Dv.panelRaised)
+            .border(1.dp, Dv.separator, RoundedCornerShape(Dv.rBtn))
+            .iosTap(pressScale = 0.98f, pressDim = 0.6f, haptic = true) { onClick() }
             .padding(start = 14.dp, end = 12.dp, top = 13.dp, bottom = 13.dp),
     ) {
         Text(label, color = if (danger) Dv.red else Dv.label1, fontSize = 14.sp,
@@ -536,20 +583,29 @@ fun RowScope.EmptyCell() {
  */
 @Composable
 fun ActionRow(label: String, danger: Boolean = false, onClick: () -> Unit) {
-    val src = remember { MutableInteractionSource() }
-    Box(
-        Modifier.fillMaxWidth().height(52.dp)
-            .padding(horizontal = 8.dp, vertical = 2.dp)
-            // [r135] 同上：ActionRow 是"关于/删除确认"里那一排选项，内框就出在
-            // 这里的 Modifier.shadow 上。
-            .glassBead(radius = Dv.rBtn, selected = false, elevation = 6.dp)
-            // 按下 0.5 → 0.85：亮底上 0.5 的行会直接"消失"半格，
-            // 读起来像那行被删了。亮底的按下反馈只能是很轻的一档。
-            .iosTap(pressDim = 0.85f) { onClick() }
-            .padding(horizontal = Dv.Space.gutter - 8.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(label, color = if (danger) Dv.red else Dv.label1, fontSize = 15.sp)
+    // [r148.2] 「关于」界面那一叠玻璃条**全部拆掉**。
+    //
+    // 原来每行是一枚独立的玻璃扣（上亮下暗 + 6dp 环影）：在一张已经浮起来
+    // 的表里再叠七颗玻璃，用户的原话是"非常突兀"。而且它和下面的发丝线、
+    // 上面的正文字号完全不是一套语言 —— 一张清单变成了七张卡片。
+    //
+    // 现在就是一张**清单**：一行 50dp、字左对齐、行底一根缩进发丝线，
+    // 右侧一个 "›" 表示这行可以去。层级交给纸面本身，不再叠材料。
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().height(50.dp)
+                .iosTap(pressDim = 0.55f) { onClick() }
+                .padding(start = Dv.Space.gutter, end = Dv.Space.gutter),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, color = if (danger) Dv.red else Dv.label1, fontSize = 14.sp,
+                letterSpacing = 0.2.sp)
+            Spacer(Modifier.weight(1f))
+            Text("›", color = Dv.label4, fontSize = 16.sp,
+                modifier = Modifier.padding(bottom = 1.dp))
+        }
+        Box(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter).height(1.dp)
+            .background(Dv.separator.copy(alpha = 0.55f)))
     }
 }
 
@@ -570,18 +626,31 @@ fun SheetGroup(text: String, index: Int? = null) {
     }
 }
 
-/** 悬在画面上的状态提示。 */
+/**
+ * 悬在画面上的状态提示。
+ *
+ * r148.3：底从"米白纸"改成深色浮层。
+ *
+ * 原来写的是 `fill = 0xF2FFFFFF`（近白）配 `Dv.label1`（#F1EFE9）—— 翻黑之后
+ * 这就是白底白字，对比度 1.02:1，"已导入 4032×3024，正在冲洗…" 这类话根本读不出来。
+ * 这处注释和 [DvToggle] 的轨道是同一批残留：当年整个界面上真的铺着米白纸，
+ * 白底配深字是对的；改成黑铝机身之后没人回头看它。
+ *
+ * 现在是一条比底亮一级的暗面 + 一根同色发丝边（琥珀 / 失败用红）。它要浮在
+ * 照片上，所以底必须接近不透明 —— 半透明会在亮照片上被冲淡，字又没了。
+ */
 @Composable
 fun StatusPill(text: String, warn: Boolean) {
+    val tint = if (warn) Dv.red else Dv.accent
     Row(
-        Modifier.glass(radius = Dv.rChip,
-            fill = if (warn) Color(0xFFFDEBE8) else Color(0xF2FFFFFF),
-            rimTop = 0.90f, rimBottom = 0.09f, topHaze = 0.30f)
+        Modifier.clip(RoundedCornerShape(Dv.rChip))
+            .background(if (warn) Color(0xF2201416) else Color(0xF21C1C22))
+            .border(1.dp, tint.copy(alpha = 0.30f), RoundedCornerShape(Dv.rChip))
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(if (warn) Dv.red else Dv.accent))
+        Box(Modifier.size(6.dp).clip(CircleShape).background(tint))
         Text(text, color = if (warn) Dv.red else Dv.label1, fontSize = 12.sp, maxLines = 2)
     }
 }
@@ -602,27 +671,52 @@ fun EmptyStage(onImport: () -> Unit, onCamera: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         val availH = if (maxHeight.value.isFinite() && maxHeight.value > 0f) maxHeight else 420.dp
         val availW = if (maxWidth.value.isFinite() && maxWidth.value > 0f) maxWidth else 320.dp
-        val frameH = (availH - 160.dp).coerceIn(96.dp, 300.dp)
+        // [r148.1] 空状态必须**装得进舞台**。
+        //
+        // 以前相框高度写的是 `(availH - 160.dp).coerceIn(96.dp, 300.dp)`：那个
+        // 96dp 的下限是硬的，面板在半开档时舞台只剩 ~220dp，96 + 160 直接超出去，
+        // 底下两枚按钮被舞台下沿（也就是面板上沿）横切掉一半 —— 真机上就是
+        // "按钮只露出上半截"。
+        // 现在按可用高度倒算：先留出文案块 + 按钮的固定开销，剩下的才给相框；
+        // 剩得太少（< 72dp）就干脆不画框，只留字和入口，保证永远不被切。
+        val blockH = 132.dp
+        val gapL = if (availH < 300.dp) 14.dp else Dv.Space.l
+        val frameH = (availH - blockH - gapL).coerceIn(0.dp, 300.dp)
+        val showFrame = frameH >= 72.dp
         val frameW = minOf(availW - 64.dp, frameH * 1.44f)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(
-                Modifier.width(frameW).height(frameH)
-                    // [r135] 26dp 的平台阴影 + 78% 白的玻璃 ⇒ 阴影从内部透出，
-                    // 真机上这只"空相框"里会多出一个内缩的矩形轮廓。
-                    // 换 ringShadow，阴影只留在外缘。
-                    .ringShadow(Dv.rCard, 26.dp)
-                    .glass(radius = Dv.rCard, fill = Dv.Surface.raised,
-                        rimTop = 0.22f, rimBottom = 0.08f, topHaze = 0.10f),
-                contentAlignment = Alignment.Center,
-            ) {
-                GlyphIcon(Glyph.Roll, Dv.label3, 46.dp)
+            if (showFrame) {
+                Box(
+                    Modifier.width(frameW).height(frameH)
+                        // [r135] 26dp 的平台阴影 + 78% 白的玻璃 ⇒ 阴影从内部透出，
+                        // 真机上这只"空相框"里会多出一个内缩的矩形轮廓。
+                        // 换 ringShadow，阴影只留在外缘。
+                        // [r171.9.8] 明亮主题：不用 glass（白边/白雾在米白底上
+                        // 叠出内缩轮廓），也不用 ringShadow（6 圈黑 stroke 在浅底
+                        // 上读成一层灰框）。相框是**不透明**的，可以安全用原生
+                        // shadow；夜色仍保留原来的 glass + ringShadow。
+                        .then(if (DvTheme.night.value) Modifier
+                            .ringShadow(Dv.rCard, 26.dp)
+                            .glass(radius = Dv.rCard, fill = Dv.Surface.raised,
+                                rimTop = 0.22f, rimBottom = 0.08f, topHaze = 0.10f)
+                        else Modifier
+                            .shadow(10.dp, androidx.compose.foundation.shape.RoundedCornerShape(Dv.rCard),
+                                ambientColor = Color.Black.copy(alpha = 0.10f),
+                                spotColor = Color.Black.copy(alpha = 0.10f))
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(Dv.rCard))
+                            .background(Dv.panelRaised)
+                            .border(1.dp, Dv.Edge.idle, androidx.compose.foundation.shape.RoundedCornerShape(Dv.rCard))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    GlyphIcon(Glyph.Roll, Dv.label3, if (frameH < 110.dp) 32.dp else 46.dp)
+                }
+                Spacer(Modifier.height(gapL))
             }
-            Spacer(Modifier.height(Dv.Space.l))
             Text("还没有照片", color = Dv.label1, fontSize = 22.sp, fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.2).sp)
             Spacer(Modifier.height(6.dp))
-            Text("导入一张，或者现在拍一张。", color = Dv.label3, fontSize = 13.sp)
-            Spacer(Modifier.height(Dv.Space.l))
+            Text("可导入照片或使用相机拍摄。", color = Dv.label3, fontSize = 13.sp)
+            Spacer(Modifier.height(gapL))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 DvPrimaryButton("导入照片", onClick = onImport)
                 DvGhostButton("用相机拍", onClick = onCamera)

@@ -52,7 +52,9 @@ enum class ExportFormat(val label: String, val ext: String) {
     // 见 HeifExport.available —— 免得点了之后导不出来。
     HEIF("HEIF", "heic"),
 }
-val EXPORT_COLOR_SPACES = listOf("sRGB", "Display P3")  // Display P3 导出会嵌入 ICC，相册按 P3 正确显示
+// r171.9：补全导出色域。四个都在引擎 output_color_space 里支持；
+// 非 sRGB 导出会嵌入对应 ICC，相册/修图软件按目标色域解释。
+val EXPORT_COLOR_SPACES = listOf("sRGB", "Display P3", "ProPhoto RGB", "Adobe RGB (1998)")
 val EXPORT_SIZES = listOf("全尺寸", "2048", "1600", "1280")
 // [r40] 档位的真实像素值。`size` 存的是**索引**，旧版直接拿它当长边算，于是选
 // 「2048」（索引 1）时面板显示 "1 × 0 · 0.0 MP"；竖幅照片还会把 sourceW 当长边。
@@ -106,14 +108,18 @@ data class ProgressStep(val label: String, var done: Boolean = false, var active
 // iOS 分段胶囊：父级用 panel 分组背景，选中项橙色填充（选中态不单靠颜色，仍保留文字与字重）
 @Composable
 fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
+    // [r148.2] 选中从"琥珀实心胶囊"改成 14% 淡底 + 琥珀字。
+    // 一整排实心琥珀块在暗底上是三四个发光的色块，比内容还抢眼；淡底
+    // 足够交代"选的是这个"，也让一整页只有主按钮是一块实色。
     Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onClick() }
         .clip(androidx.compose.foundation.shape.CircleShape)
-        .background(if (sel) Dv.accent else Color.Transparent)
+        .background(if (sel) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
         .padding(horizontal = 12.dp, vertical = 7.dp)) {
         // [r114] 选中 = 琥珀实心胶囊 + 深褐字（13:1）。
         // 这条反色关系只对"有色实心面"成立：琥珀上的字必须是 accentInk，不能用白 ——
         // 白字在琥珀上只有 2.1:1，r111 那次白底白字的翻车就是同一种错。
-        Text(label, color = if (sel) Dv.accentInk else Dv.label2, fontSize = 12.sp, maxLines = 1,
+        Text(label, color = if (sel) Dv.accent else Dv.label2, fontSize = 12.sp, maxLines = 1,
+             softWrap = false,
              overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
              fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
     }
@@ -171,14 +177,14 @@ private fun SegTrack(
     modifier: Modifier = Modifier,
     content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
-    // [r122] 白 5.5% 轨 + 白 70% 边 → 亮底上的凹槽。
-    // 这套组合在暗底上是"一个浅槽"，翻到米白之后两样都消失了。
-    Row(modifier.glassWell(
-            radius = Dv.rChip,
-            fill = Color.Black.copy(alpha = 0.05f),
-            depth = 0.09f,
-        )
-        .padding(3.dp),
+    // [r148.2] 分段轨不再有凹槽。5% 黑在近黑面板上是空的、玻璃内阴影又
+    // 在格与格之间压出一道脏边。现在只有一圈 1px 发丝边：它界定的是一组
+    // 互斥选项，不是一个"凹进去的容器"。
+    Row(modifier
+        .clip(RoundedCornerShape(Dv.rChip))
+        .background(Dv.root)
+        .border(1.dp, Dv.separator.copy(alpha = 0.7f), RoundedCornerShape(Dv.rChip))
+        .padding(2.dp),
         verticalAlignment = Alignment.CenterVertically, content = content)
 }
 
@@ -193,35 +199,57 @@ private fun SegTrack(
 @Composable
 private fun SegCell(
     label: String, sub: String, sel: Boolean, enabled: Boolean,
-    modifier: Modifier = Modifier, onClick: () -> Unit,
+    modifier: Modifier = Modifier, first: Boolean = false, last: Boolean = false,
+    onClick: () -> Unit,
 ) {
+    // [r148.2] 格式格重排：这一排 5 格是真机上"显示不全"的那一处。
+    //
+    // 三个原因叠在一起：① 每格 padding 4+4，实际可用宽度只有 ~62dp；
+    // ② 主标 11sp、副标也是 11sp，副标"增益图/半体积"占满整格；③ 文字
+    // 没有 softWrap=false，字宽不够时按词折行，再被 maxLines=1 切掉下缘。
+    // 现在 padding 收到 2dp、主标 10sp、副标 8.5sp，两行都禁止换行 ——
+    // 五格各自居中，最后两格不再贴边。
+    // [r148.5] 首末格的选中底色要和分段轨的胶囊端部**同心**。
+    //
+    // 轨是 `rChip = 100dp` 的真圆角（实际被 coerce 到半高），内缩 2dp；而格子的
+    // 选中底色原是 4dp 圆角矩形 → 选中 **JPEG（首格）或 HEIF（末格）** 时，方角顶到
+    // 胶囊弧线外面，被 track 的 clip 削掉一角，看起来就是"橙色的边显示不全"。
+    // 现在首格左上/左下、末格右上/右下用同一档大圆角（同样会被 coerce 到半高），
+    // 与外轨平行；中间格保持 4dp。
+    val endRadius = Dv.rChip
+    val shape = RoundedCornerShape(
+        topStart = if (first) endRadius else 4.dp,
+        bottomStart = if (first) endRadius else 4.dp,
+        topEnd = if (last) endRadius else 4.dp,
+        bottomEnd = if (last) endRadius else 4.dp,
+    )
     Column(
-        modifier.clip(RoundedCornerShape(Dv.rTile))
-            .background(if (sel) Dv.accent else Color.Transparent)
+        modifier.clip(shape)
+            .background(if (sel) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
             .iosTap(enabled = enabled, pressScale = 0.95f, pressDim = 0.85f, haptic = true, onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 5.dp),
+            .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            label, maxLines = 1,
+            label, maxLines = 1, softWrap = false,
             color = when {
-                sel -> Dv.accentInk        // 琥珀实心上的字（见 SegChip 的说明）
+                sel -> Dv.accent
                 !enabled -> Dv.label4
                 else -> Dv.label2
             },
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
                          else androidx.compose.ui.text.font.FontWeight.Medium,
         )
-        Spacer(Modifier.height(1.dp))
+        Spacer(Modifier.height(2.dp))
         Text(
-            sub, maxLines = 1,
+            sub, maxLines = 1, softWrap = false,
             color = when {
-                sel -> Dv.accentInk.copy(alpha = 0.66f)
+                sel -> Dv.accent.copy(alpha = 0.62f)
                 !enabled -> Dv.label4
-                else -> Dv.label4
+                else -> Dv.label3
             },
-            fontSize = 11.sp,
+            fontSize = 8.5.sp,
         )
     }
 }
@@ -246,7 +274,7 @@ private fun formatNote(f: ExportFormat, heifOk: Boolean): String = when (f) {
     ExportFormat.JPEG -> "有损压缩，任何设备都能打开；日常分享用这个。"
     ExportFormat.PNG -> "无损、支持透明，文件较大；需要再修图时用。"
     ExportFormat.TIFF -> "16 位无损，给后期留足余量；单张动辄几十 MB。"
-    ExportFormat.UHDR_JPEG -> "8 位主图 + 增益图。RAW 输入会多印一帧 3 档，把压在纸白里的高光读回来；JPEG 输入没有这份余量。"
+    ExportFormat.UHDR_JPEG -> "8 位主图 + 增益图，扩展高光动态范围；RAW 输入效果更佳。"
     ExportFormat.HEIF -> if (heifOk)
         "HEVC 编码，体积约为 JPEG 的一半；容器不带 ICC，色彩固定 sRGB。"
     else "系统低于 Android 9，或本机没有 HEVC 编码器 —— 这一档不可选。"
@@ -368,12 +396,14 @@ fun ExportPanel(
         ExportSection("格式", formatDepth(format))
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             SegTrack(Modifier.fillMaxWidth()) {
-                ExportFormat.values().forEach { f ->
+                val all = ExportFormat.values()
+                all.forEachIndexed { i, f ->
                     SegCell(
                         label = formatShort(f), sub = formatSub(f, heifOk),
                         sel = f == format,
                         enabled = f != ExportFormat.HEIF || heifOk,
                         modifier = Modifier.weight(1f),
+                        first = i == 0, last = i == all.lastIndex,
                     ) {
                         format = f
                         // HEIF 只按 sRGB 编码，切过去时把色彩一起归位，
@@ -403,13 +433,23 @@ fun ExportPanel(
                 nativeW.toLong() * nativeH > sourceW.toLong() * sourceH * 105 / 100) {
                 Text("相机原生 $nativeW×$nativeH；“全尺寸”= 工作源 $sourceW×$sourceH（本机单块缓冲装不下原生）",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 12.sp,
-                    modifier = Modifier.padding(start = 60.dp, end = Dv.Space.gutter, top = 3.dp))
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 3.dp))
             }
         }
         // ---------- 色彩（HDR JPEG 主图固定 sRGB、HEIF 不带 ICC —— 都只按 sRGB 出字节）----------
         if (format != ExportFormat.UHDR_JPEG && format != ExportFormat.HEIF) {
             ExportRow("色彩") {
-                SegTrack { EXPORT_COLOR_SPACES.forEach { c -> SegChip(c, c == color) { color = c } } }
+                // r171.9.1：四个色域挤在一行时「Adobe RGB (1998)」会被裁成一个字母。
+                // 用短名（含义不变：P3 = Display P3，另两个是专有名），四个才放得下。
+                SegTrack { EXPORT_COLOR_SPACES.forEach { c ->
+                    val short = when (c) {
+                        "Display P3" -> "P3"
+                        "ProPhoto RGB" -> "ProPhoto"
+                        "Adobe RGB (1998)" -> "Adobe"
+                        else -> c
+                    }
+                    SegChip(short, c == color) { color = c }
+                } }
             }
         }
         // ---------- 质量 ----------
@@ -602,10 +642,21 @@ object Exporter {
         0.5151215, 0.2919769, 0.1571045,
         0.2411957, 0.6922455, 0.0665588,
         -0.0010529, 0.0418854, 0.7840729)
+    // ProPhoto / Adobe RGB 的 RGB→XYZ(D50)，与 GamutProof 显示变换用同一组原色。
+    private val proPhotoToXyzD50 = doubleArrayOf(
+        0.7976749, 0.1351917, 0.0313534,
+        0.2880402, 0.7118741, 0.0000857,
+        0.0000000, 0.0000000, 0.8252100)
+    private val adobeRgbToXyzD50 = doubleArrayOf(
+        0.5767309, 0.1855540, 0.1881852,
+        0.2973769, 0.6273491, 0.0752741,
+        0.0270343, 0.0706872, 0.9911085)
 
     // 返回需嵌入的 ICC；sRGB 省略（系统默认按 sRGB 解释）
     private fun iccFor(colorSpace: String): ByteArray? = when (colorSpace) {
         "Display P3" -> buildIccV2("Display P3", displayP3ToXyzD50)
+        "ProPhoto RGB" -> buildIccV2("ProPhoto RGB", proPhotoToXyzD50)
+        "Adobe RGB (1998)" -> buildIccV2("Adobe RGB (1998)", adobeRgbToXyzD50)
         else -> null
     }
 

@@ -173,138 +173,64 @@ fun TickerSlider(
             val cx = xOf(value.coerceIn(start, valueRange.endInclusive))
             val dx = xOf(default.coerceIn(start, valueRange.endInclusive))
 
-            // ---------------- 玻璃槽（r122） ----------------
+            // ------------------------------------------------------------
+            // [r148.2] 读数杆重画：从"玻璃槽 + 玻璃珠"改成**一根刻度尺**。
             //
-            // r121 这里是 iOS 那套：4dp 平面胶囊 + 白色圆 knob。翻亮之后它
-            // 整个失效了 —— 槽用 `Surface.raised`（纯白）画在白面板上，等于
-            // 没有槽；刻度线是白 30%，在白底上完全看不见。用户看到的就是
-            // "一条什么都没有的横线 + 一颗白球"，于是他说"拖动条也要做成
-            // 液态玻璃"。
+            // 上一版是给米白纸写的：槽是 7% 黑（在近黑面板上不存在）、下沿
+            // 一道白线（在黑底上就是一条刺眼的白边）、右上角一颗白球
+            // （整屏最亮的圆形物）。真机上读起来是"一根白棍在黑色里划"，
+            // 用户说"拨杆不好看，换一种样式"。
             //
-            // 亮底上的玻璃槽必须**凹进去**：上缘是深线（影子落进槽里）、
-            // 下缘是白线（槽的下沿受光）。这和按钮的"上白下深"正好相反，
-            // 因为一个是凸起、一个是凹陷。这一条是整根滑杆成立的关键。
-            // [r122] compact 8 → 10dp。
-            //
-            // 8dp 的槽在 600dpi 的屏上只有 13px 高，配上 5.5% 的黑，肉眼读到的
-            // 是一条"若有若无的灰线"。滑杆是一个**可以抓的东西**，它首先要被看见。
-            val trackH = (if (compact) 10f else 11f) * density
-            val trackRect = Size(usableW, trackH)
-            val trackTL = Offset(edgePad, cy - trackH / 2f)
-            val trackR = androidx.compose.ui.geometry.CornerRadius(trackH / 2f)
+            // 现在只留四样，全部是线：
+            //   ① 1px 基线（发丝线）        —— 这根杆量的是哪一段
+            //   ② 每个大档一根 3dp 短刻度    —— 刻度在哪，值是读得出来的
+            //   ③ 中立位到游标的 2dp 琥珀线  —— 我加了多少 / 减了多少
+            //   ④ 3×16dp 的琥珀游标          —— 值现在在哪
+            // 没有球、没有槽、没有影子。它和相机的刻度轨、页签的下划线
+            // 是同一套语言：颜色只在"值"上出现，结构全部由线交代。
+            // ------------------------------------------------------------
 
-            // 槽体：半透明深色（比纸暗一档），它才是"凹洞"的底面
-            drawRoundRect(
-                Color.Black.copy(alpha = 0.07f),
-                topLeft = trackTL, size = trackRect, cornerRadius = trackR,
-            )
-            // 槽的内侧阴影：上缘一条 1px 深线 + 往下 30% 淡出 —— 光从上来，
-            // 射进槽里的第一段一定是最暗的
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    0f to Color.Black.copy(alpha = 0.10f),
-                    0.45f to Color.Transparent,
-                    endY = trackH,
-                ),
-                topLeft = trackTL, size = trackRect, cornerRadius = trackR,
-            )
-            // 槽的下沿受光：一条极细的白线，压在槽底内侧 1px
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    0.55f to Color.Transparent,
-                    1f to Color.White.copy(alpha = 0.85f),
-                    endY = trackH,
-                ),
-                topLeft = trackTL, size = trackRect, cornerRadius = trackR,
-                style = Stroke(1.dp.toPx()),
-            )
-
-            // ② 中立位刻度：上下各 7dp。亮底上它是**黑** 22%，
-            //    画在槽里而不是压在槽上（比槽高 4dp，两头露出来）
+            // ① 基线
             drawLine(
-                Color.Black.copy(alpha = 0.24f),
-                Offset(dx, cy - 7.dp.toPx()), Offset(dx, cy + 7.dp.toPx()),
+                Dv.separator,
+                Offset(edgePad, cy), Offset(w - edgePad, cy),
                 strokeWidth = 1.dp.toPx(),
             )
 
-            // ③ 已走段：琥珀玻璃条。
-            //
-            // 不是一块平涂的琥珀：上缘亮一档、下缘深一档、两端胶囊。
-            // 这三样让它读成"槽里的一段有色玻璃"，而不是"一条涂料"。
-            if (abs(cx - dx) > 1f) {
-                val l = minOf(cx, dx); val r2 = maxOf(cx, dx)
-                val segH = trackH - 2.dp.toPx()
-                val segTL = Offset(l, cy - segH / 2f)
-                val segSize = Size(r2 - l, segH)
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        0f to Color(0xFFF7AE3C),
-                        0.45f to Dv.accent,
-                        1f to Color(0xFFC9760A),
-                    ),
-                    topLeft = segTL, size = segSize,
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(segH / 2f),
-                )
-                // 顶部一条高光：玻璃条受光的那一面
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        0f to Color.White.copy(alpha = 0.55f),
-                        0.5f to Color.Transparent,
-                        endY = segH * 0.55f,
-                    ),
-                    topLeft = segTL, size = segSize,
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(segH / 2f),
+            // ② 大档刻度。档数太多的杆（200 档）不画 —— 会糊成一条实心带。
+            val majors = (span / majorStep).roundToInt()
+            if (majors in 1..48) {
+                for (i in 0..majors) {
+                    val v = start + i * majorStep
+                    if (v > valueRange.endInclusive + 1e-4f) break
+                    val x = xOf(v)
+                    val isNeutral = abs(v - default) < (majorStep * 0.01f + 1e-4f)
+                    val hh = (if (isNeutral) 6f else 3.5f) * density
+                    drawLine(
+                        if (isNeutral) Dv.label3 else Dv.separator,
+                        Offset(x, cy - hh), Offset(x, cy + hh),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+            }
+
+            // ③ 已走段：从中立位长出去，不是从最左端 —— 双极参数才读得出方向
+            if (abs(cx - dx) > 0.5f) {
+                drawLine(
+                    Dv.accent,
+                    Offset(dx, cy), Offset(cx, cy),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round,
                 )
             }
 
-            // ④ knob：玻璃球（r122）。
-            //
-            // 上一版是一颗纯白圆 + 一圈黑晕。翻亮之后白球压在米白面板上只剩
-            // 一个灰边，读起来像"一个洞"。现在的构造是四层：
-            //   投影 → 球体（左上亮、右下暗的径向渐变）→ 一圈亮边 → 一点高光
-            // 它就是一颗小的、实心的玻璃珠。
-            val kr = (if (compact) 8f else 9f) * density * (if (dragging) 1.08f else 1f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    listOf(Color.Black.copy(alpha = 0.30f), Color.Transparent),
-                    center = Offset(cx, cy + 2f * density),
-                    radius = kr * 1.9f,
-                ),
-                radius = kr * 1.9f,
-                center = Offset(cx, cy + 2f * density),
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    0f to Color(0xFFFFFFFF),
-                    0.42f to Color(0xFFFDFBF6),
-                    1f to Color(0xFFE7E0D2),
-                    center = Offset(cx - kr * 0.35f, cy - kr * 0.40f),
-                    radius = kr * 1.5f,
-                ),
-                radius = kr,
-                center = Offset(cx, cy),
-            )
-            drawCircle(
-                color = Color.White.copy(alpha = 0.95f),
-                radius = kr * 0.98f,
-                center = Offset(cx, cy),
-                style = Stroke(1.dp.toPx()),
-            )
-            drawCircle(
-                color = Color.Black.copy(alpha = 0.10f),
-                radius = kr,
-                center = Offset(cx, cy),
-                style = Stroke(0.8.dp.toPx()),
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    0f to Color.White.copy(alpha = 0.85f),
-                    1f to Color.Transparent,
-                    center = Offset(cx - kr * 0.32f, cy - kr * 0.34f),
-                    radius = kr * 0.75f,
-                ),
-                radius = kr * 0.75f,
-                center = Offset(cx - kr * 0.32f, cy - kr * 0.34f),
+            // ④ 游标：一根 3dp 宽的琥珀竖条，拖动时两头顶出去 2dp
+            val half = (if (dragging) 10f else 8f) * density
+            drawRoundRect(
+                color = Dv.accent,
+                topLeft = Offset(cx - 1.5f * density, cy - half),
+                size = Size(3f * density, half * 2f),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5f * density),
             )
         }
         if (showReset) {
@@ -336,13 +262,11 @@ private fun ResetDot(enabled: Boolean, onClick: () -> Unit) {
             ),
         contentAlignment = Alignment.Center,
     ) {
-        // [r122] 颜色全部翻过来：r121 这里是"白 9% 底 + 白 90% 图标"，
-        // 在白面板上等于一个**隐形按钮** —— 用户根本不知道那个回位钮在哪。
+        // [r148.2] 回位钮不再是一枚圆形玻璃：那在白纸上是一个槽，在近黑
+        // 面板上却是一块比周围亮的圆盘，每根滑杆右边都挂一颗。现在只剩
+        // 一根 12dp 的 ↺ 线，颜色随可用/不可用变——没有底、没有边。
         Box(
-            Modifier.size(26.dp).clip(androidx.compose.foundation.shape.CircleShape)
-                .background(Color.Black.copy(alpha = if (enabled) 0.055f else 0.025f))
-                .border(1.dp, Color.Black.copy(alpha = if (enabled) 0.13f else 0.05f),
-                    androidx.compose.foundation.shape.CircleShape),
+            Modifier.size(26.dp),
             contentAlignment = Alignment.Center,
         ) {
             Canvas(Modifier.size(12.dp)) {

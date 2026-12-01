@@ -75,6 +75,57 @@ object LightboxSound {
 
     fun play(ctx: Context) = Pcm.play(ctx, oneShot(ctx), Pcm.SR)
 
+    // ---------------------------------------------------------------- 手动开关灯（r148.6）
+    //
+    // 观片台的灯是**手按的开关**：点一下「关灯」，灯管灭掉，耳朵应该同时听到那一声
+    // 塑料翘板的「咔」。但在此之前，只有 live 动画里才有声音（[clip] 那条 4.55 s 的
+    // 整条音轨），手动开关是完全哑的 —— 按下去只有画面在变，手感像开关没接通。
+    //
+    // 开灯和关灯不是同一条声，这一点必须分开：
+    //   · 开灯：咔（0）→ 镇流器起振（0.14 s）→ 嗡鸣，取 1.65 s，尾巴 0.3 s 淡出；
+    //   · 关灯：只有那一下咔，取 0.34 s。灯都灭了还在嗡是不对的，
+    //     所以整段嗡鸣直接不取，末尾再补 0.12 s 淡出防止硬切爆音。
+    //
+    // 用 [play] 播（USAGE_MEDIA，跟媒体音量走）：这是"房间里的声音"，不是提示音。
+    // 三段都用 [oneShot] 那一份 PCM 裁，不再多读一次 assets。
+
+    @Volatile
+    private var onCache: ShortArray? = null
+
+    @Volatile
+    private var offCache: ShortArray? = null
+
+    /** 开灯：咔 + 起振 + 一小段嗡鸣。 */
+    fun switchOn(ctx: Context): ShortArray {
+        onCache?.let { return it }
+        val src = oneShot(ctx)
+        val out = src.copyOf(minOf(src.size, (1.65f * Pcm.SR).toInt()))
+        shape(out, tailSec = 0.30f, gain = 0.78f)
+        onCache = out
+        return out
+    }
+
+    /** 关灯：只留那一下咔，压到 62%。 */
+    fun switchOff(ctx: Context): ShortArray {
+        offCache?.let { return it }
+        val src = oneShot(ctx)
+        val out = src.copyOf(minOf(src.size, (0.34f * Pcm.SR).toInt()))
+        shape(out, tailSec = 0.12f, gain = 0.62f)
+        offCache = out
+        return out
+    }
+
+    /** 整体增益 + 尾部线性淡出（硬切一定会有一声爆音）。 */
+    private fun shape(pcm: ShortArray, tailSec: Float, gain: Float) {
+        val total = pcm.size
+        val st = (total - tailSec * Pcm.SR).toInt().coerceIn(0, total)
+        val fadeLen = (total - st).coerceAtLeast(1)
+        for (i in 0 until total) {
+            val g = if (i < st) gain else gain * (total - i) / fadeLen
+            pcm[i] = (pcm[i] * g).toInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
     /**
      * 兜底：采样读不到时不能让观片台变成哑的。
      *

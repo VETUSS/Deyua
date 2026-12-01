@@ -55,6 +55,18 @@ LibRaw 0.22.2            LGPL-2.1（RAW 解码）
    GPL-3.0 的源码提供义务一并履行。这也是 LibRaw 以静态方式链接进
    libjni_raw.so 仍然合规的原因。
 
+lensfun 镜头校正数据库（精简衍生版）  LGPL-3.0（代码）/ CC BY-SA 3.0（数据）
+   https://github.com/lensfun/lensfun
+   本项目从上游数据库的 XML 标定数据中提取畸变曲线（ptlens / poly3），
+   转成 assets/lensfun_db.json（1401 支镜头，364 KB）。没有复制 XML 原文。
+   该衍生数据按 CC BY-SA 3.0 同样署名、同许可分发。
+
+   许可证全文：notices/LENSFUN-LGPL-3.0.txt、notices/LENSFUN-CC-BY-SA-3.0.txt
+
+   说明：我们没有链接 lensfun 库，只使用其公开数据库的数据并按其公式
+   自行实现径向校正（cpp/lens_correct.cpp）。数据的 CC BY-SA 3.0 义务
+   由本节署名与同许可声明履行。
+
 ================================================================================
 四、字体
 ================================================================================

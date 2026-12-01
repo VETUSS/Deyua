@@ -21,6 +21,11 @@
 //      传感器连同遮罩一起 demosaic，就是导出图右边/底部那条黑边）。
 #include <jni.h>
 #include <libraw/libraw.h>
+#include "lens_correct.hpp"
+#include "raw_black.hpp"
+
+// 镜头校正日志：JNI 层不引入 Diagnostics，直接写 stderr（logcat 可见）。
+static inline void lens_log(const char* m) { std::fprintf(stderr, "lens: %s\n", m); }
 #include <unistd.h>
 
 #include <algorithm>
@@ -474,7 +479,48 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
             return 0;
         }
 
+        // r171.9：RAW 黑电平回补。先测量再决定，正确解码的文件零改动。
+        {
+            std::string berr;
+            const auto rb = spkhost::raw_black_repair(photo.rgb.data(),
+                static_cast<int>(photo.width), static_cast<int>(photo.height), berr);
+            if (rb.applied) lens_log("RAW 黑电平已回补");
+            else if (!berr.empty()) lens_log(berr.c_str());
+        }
+
         const char* pj = params_json ? env->GetStringUTFChars(params_json, nullptr) : nullptr;
+        // r171.7：镜头校正。参数由 Kotlin 从 RAW 内嵌标签读出、夹在 params_json 的
+        // "lens_profile" 键里。校正在 demosaic 后、spk_open 前一次性做完，
+        // 之后所有预览/冲洗/导出都拿到校正后的像素。失败只记日志，不废掉照片。
+        if (pj) {
+            std::string pjs(pj);
+            std::string lp;
+            // 粗提 "lens_profile":{...} —— 用大括号配对，兼容嵌套的 curve 对象。
+            const std::string key = "\"lens_profile\"";
+            const size_t at = pjs.find(key);
+            if (at != std::string::npos) {
+                size_t b = pjs.find('{', at + key.size());
+                if (b != std::string::npos) {
+                    int depth = 0; size_t e = b;
+                    for (; e < pjs.size(); ++e) {
+                        if (pjs[e] == '{') ++depth;
+                        else if (pjs[e] == '}' && --depth == 0) { ++e; break; }
+                    }
+                    lp = pjs.substr(b, e - b);
+                }
+            }
+            if (!lp.empty()) {
+                spkhost::LensProfile prof;
+                std::string lerr;
+                if (spkhost::lens_profile_from_json(lp, prof, lerr) &&
+                    spkhost::lens_apply(photo.rgb.data(), static_cast<int>(photo.width),
+                                        static_cast<int>(photo.height), prof, lerr)) {
+                    lens_log("applied");
+                } else {
+                    lens_log(lerr.c_str());
+                }
+            }
+        }
         spk_image image{};
         image.data = photo.rgb.data();
         image.width = photo.width;

@@ -91,14 +91,33 @@ private fun querySpektraPhotos(ctx: Context, hidden: Set<String> = emptySet()): 
     // 静态成片在 `Pictures/Deyva`；动态照片改到了 `DCIM/Camera`（相册的动态照片
     // 索引只挂在这个桶上，见 LiveMovie.saveImage 的注释）。两条都要收，否则导出的
     // Live 图在本软件相册里会凭空消失。
-    val selection = "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR " +
-        "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
-        "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?))"
-    ctx.contentResolver.query(
-        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection,
-        arrayOf("Pictures/Deyva/%", "DCIM/Camera/%", "Deyva_Live_%"),
-        "${MediaStore.Images.Media.DATE_ADDED} DESC"
-    )?.use { c ->
+    //
+    // r148.4：`RELATIVE_PATH` 是 **API 29** 才有的列，而 minSdk 是 24。之前这里
+    // 无条件用它拼 selection，Android 7/8/9 上 query() 直接抛
+    // "no such column: relative_path"，相册一打开就崩（调用点没有 try/catch）。
+    // 老系统只认 DATA（绝对路径），按它做 LIKE 是当年唯一可行的写法。
+    val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR " +
+            "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
+            "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?))" to
+            arrayOf("Pictures/Deyva/%", "DCIM/Camera/%", "Deyva_Live_%")
+    } else {
+        @Suppress("DEPRECATION")
+        "(${MediaStore.Images.Media.DATA} LIKE ? OR " +
+            "(${MediaStore.Images.Media.DATA} LIKE ? AND " +
+            "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?))" to
+            arrayOf("%/Pictures/Deyva/%", "%/DCIM/Camera/%", "Deyva_Live_%")
+    }
+    // 兜底：列名/权限因 ROM 而异，查询失败不该把整个相册页一起带崩 —— 给空表，
+    // 用户在界面上看到的是"暂无成片"，日志里留一行可查。
+    val cursor = runCatching {
+        ctx.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection,
+            selectionArgs, "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )
+    }.onFailure { Diagnostics.log("gallery", "查询相册失败：${it.message}（sdk=${Build.VERSION.SDK_INT}）") }
+        .getOrNull()
+    cursor?.use { c ->
         val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
         val dateCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
         while (c.moveToNext()) {
@@ -712,7 +731,7 @@ fun GalleryPage(onClose: () -> Unit, onOpenLightTable: (List<GalleryPhoto>) -> U
         DvSheet("删除成片", liquid = galSrc, onDismiss = { confirmDelete = null }) {
             Text("这张照片也保存在系统相册里，请选择删除方式。", color = Dv.label3,
                 fontSize = 12.sp, lineHeight = 17.sp,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp))
             Spacer(Modifier.height(6.dp))
             Hairline(alpha = 0.06f)
             ActionRow("仅从 Deyva 移除") {

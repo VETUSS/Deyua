@@ -292,7 +292,7 @@ fun ToneTab(
                 // ---------- 0 · 白平衡 ----------
                 Section("白平衡", "white balance", 0, 0 in open, ::toggle,
                     trailing = { Dot(cfg.touched(0)) }) {
-                    Text("与冲洗出来的色温叠乘，不重新冲洗 —— 拖动是实时的",
+                    Text("与冲洗色温叠乘，拖动实时预览",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                         modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
                     ParamBlock("色温", "%+.0f".format(cfg.temp), note = "← 冷 / 暖 →") {

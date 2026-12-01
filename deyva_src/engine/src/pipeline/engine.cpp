@@ -342,9 +342,7 @@ struct spk_engine {
         // host half and its two kernels are in this build (see
         // windows_unported.hpp), so the mask is a real, working effect.
         // [DEYVA r45] Nor is `digital_intermediate`: spk_di_encode is ported.
-        Json unported = Json::array();
-        for (const char* feature : {"scene_latitude_mapping"})
-            unported.push(Json(std::string(feature)));
+        Json unported = Json::array(); // [r171.9.3] Scene Latitude 映射已移植
         backend.set("unsupported_features", std::move(unported));
 #endif
         // Concurrent entry is safe: there is no numba here, and renders on

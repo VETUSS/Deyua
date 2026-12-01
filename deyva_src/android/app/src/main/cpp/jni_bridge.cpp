@@ -150,6 +150,21 @@ Java_com_spektra_android_SpektraEngine_nativeOverscanLayout(JNIEnv* env, jobject
     return js;
 }
 
+// r171.9：场景宽容度（RFC-023）。只测量+求解，不渲染；返回对象里
+// scene/medium/suggest/fit 都在 out_json，fit.params_delta 可直接给 set_params。
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_spektra_android_SpektraEngine_nativeSceneLatitude(JNIEnv* env, jobject, jlong sessionPtr, jstring request) {
+    CHECK_NULL_SESSION(env, sessionPtr, nullptr)
+    const char* req = request ? env->GetStringUTFChars(request, nullptr) : nullptr;
+    char* out = nullptr;
+    spk_status st = spk_scene_latitude(sess(sessionPtr), req, &out);
+    if (req) env->ReleaseStringUTFChars(request, req);
+    if (st != SPK_OK) { free(out); return to_jstring(env, spk_last_error(nullptr)); }
+    jstring js = to_jstring(env, out ? out : "{}");
+    free(out);
+    return js;
+}
+
 // 渲染进度：引擎正在跑哪个节点。spk_progress 故意不拿 session 锁（和
 // spk_cancel 一样），所以渲染卡死时另一个线程也能读到 stage —— 这正是判断
 // "卡在片边光栅化" 还是 "卡在 Vulkan 提交" 的唯一现场证据。

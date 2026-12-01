@@ -212,20 +212,19 @@ fun AboutSheet(ctx: Context, liquid: LiquidSource? = null, onDismiss: () -> Unit
     // 前后脚打开，标题会"跳"一下字号间距。
     DvSheet("关于", meta = if (version.isBlank()) null else "v$version", liquid = liquid, onDismiss = onDismiss) {
         Text("胶片模拟冲洗 · 作者 Vetus", color = Dv.label3, fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 18.dp))
+            modifier = Modifier.padding(horizontal = Dv.Space.gutter))
 
             Spacer(Modifier.height(12.dp))
             BuildBadge(report)
             Spacer(Modifier.height(10.dp))
 
             Text(
-                "签名与安装来源用于区分官方构建与二次打包。校验不通过不影响任何功能 —— " +
-                    "Deyva 以 GPL-3.0 分发，你有权运行自己修改的版本。\n" +
-                    "更新在应用内下载，落盘后按发布页给出的 SHA-256 校验，通过才交给系统安装。",
+                "校验用于区分官方与二次打包，不影响功能。Deyva 以 GPL-3.0 分发；\n" +
+                    "更新在应用内下载并按 SHA-256 校验。",
                 // [r122] 这段是玻璃上的长正文。label2 的暖灰压在模糊照片上会
                 // 掉到 4:1 以下，读起来像"字被水泡过"。正文一律用 label1 的 86%。
                 color = Dv.label1.copy(alpha = 0.86f), fontSize = 12.sp, lineHeight = 17.sp,
-                modifier = Modifier.padding(horizontal = 18.dp),
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter),
             )
 
             Spacer(Modifier.height(8.dp))
@@ -300,7 +299,7 @@ fun AboutSheet(ctx: Context, liquid: LiquidSource? = null, onDismiss: () -> Unit
                     line,
                     color = if ((st as? UpdState.Note)?.fail == true) Dv.red else Dv.label3,
                     fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 4.dp),
+                    modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp),
                 )
             }
             (st as? UpdState.Working)?.let { w ->
@@ -340,7 +339,7 @@ fun AboutSheet(ctx: Context, liquid: LiquidSource? = null, onDismiss: () -> Unit
                         "本应用以 GPL-3.0-or-later 分发，发布前必须在 BuildIntegrity.SOURCE_URL " +
                         "填入源码仓库地址，或在安装包旁附上源码。\n\n" +
                         "相关条款：GPL-3.0 第 6 条 Conveying Non-Source Forms。\n\n" +
-                        "当前签名证书 SHA-256：\n" + (report.signer ?: "（读取失败）")
+                        "当前签名证书 SHA-256：\n" + (report.signer ?: "读取失败")
                 } else {
                     runCatching {
                         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))

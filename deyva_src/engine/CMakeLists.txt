@@ -124,6 +124,7 @@ if(NOT APPLE)
             spk_overscan_canvas spk_overscan_add_mask
             spk_overscan_film_present spk_overscan_light
             spk_mask_reduce spk_mask_epilogue
+        spk_scene_latitude
             CACHE INTERNAL "")
         set(vulkan_spirv)
         file(GLOB vulkan_includes "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/vulkan/*.glsl")

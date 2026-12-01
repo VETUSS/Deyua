@@ -86,6 +86,13 @@ data class RollFrame(
     val dev: Boolean = false,
     /** 同一枪的 RAW（DNG 文件名，在同一个卷目录里）。没有就是 null。 */
     val raw: String? = null,
+    /**
+     * r153：这一张实际用的胶片/相纸（逐张覆盖卷的设置）。
+     * null = 跟随所在卷（旧卷、没临时改过胶片的所有照片都是 null）。
+     * 冲洗时优先用这两个，回退到卷的 stock/print。
+     */
+    val film: String? = null,
+    val print: String? = null,
 ) {
     val shutterText: String get() = CamRulerSpec.shutterLabel(shutterNs.toFloat())
     val sizeText: String
@@ -167,6 +174,8 @@ object RollStore {
                         ev = fo.optInt("ev"),
                         dev = fo.optBoolean("dev", false),
                         raw = fo.optString("raw", "").takeIf { it.isNotEmpty() },
+                        film = fo.optString("film", "").takeIf { it.isNotEmpty() },
+                        print = fo.optString("print", "").takeIf { it.isNotEmpty() },
                     )
                 }
                 out += FilmRoll(
@@ -203,6 +212,8 @@ object RollStore {
                         put("ev", fr.ev)
                         put("dev", fr.dev)
                         fr.raw?.let { put("raw", it) }
+                        fr.film?.let { put("film", it) }
+                        fr.print?.let { put("print", it) }
                     })
                 }
                 arr.put(JSONObject().apply {
@@ -285,6 +296,18 @@ object RollStore {
             if (r.id != rollId) r else r.copy(frames = (r.frames + frame).sortedBy { it.ts })
         }
         save(ctx, out)
+        return out
+    }
+
+    /**
+     * r153：换掉某一卷装的胶片/相纸（"装进本卷"）。
+     * 只改卷头、不动已拍的帧 —— 那些帧若当时用了逐张覆盖，仍按自己的胶片冲洗。
+     */
+    @Synchronized
+    fun setStock(ctx: Context, rolls: List<FilmRoll>, rollId: String, stock: String, print: String): List<FilmRoll> {
+        val out = rolls.map { if (it.id == rollId) it.copy(stock = stock, print = print) else it }
+        save(ctx, out)
+        Diagnostics.log("roll", "换片 ${rolls.firstOrNull { it.id == rollId }?.name} → $stock / $print")
         return out
     }
 
@@ -599,7 +622,7 @@ fun RollsPage(
         if (rolls.isEmpty()) {
             Spacer(Modifier.height(40.dp))
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("柜子是空的", color = CamSkin.inkDim, fontSize = 13.sp)
+                Text("暂无胶卷", color = CamSkin.inkDim, fontSize = 13.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "按一次快门就会装进第一卷。每卷有独立的胶片型号，冲洗时各按各的曲线走。",
@@ -751,7 +774,7 @@ fun RollDetailPage(
         if (roll.frames.isEmpty()) {
             Spacer(Modifier.height(20.dp))
             Text(
-                "这一卷还是空的。按快门拍几张，或者从相册加进来。",
+                "本卷暂无底片，请拍摄或从相册导入。",
                 color = CamSkin.inkFaint, fontSize = 10.sp, lineHeight = 15.sp,
             )
         }
@@ -797,7 +820,7 @@ fun RollDetailPage(
                 if (picked.isNotEmpty()) confirmingDelete = true
             }
             Spacer(Modifier.weight(1f))
-            PageChip("倒掉整卷", false) { confirmingRoll = true }
+            PageChip("删除整卷", false) { confirmingRoll = true }
         }
         Spacer(Modifier.height(26.dp))
     }
@@ -843,7 +866,7 @@ fun RollDetailPage(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 22.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                PageChip("删掉这张", false) {
+                PageChip("删除此张", false) {
                     onDeleteFrames(setOf(f.id))
                     preview = null
                 }
@@ -873,7 +896,7 @@ fun RollDetailPage(
         AlertDialog(
             onDismissRequest = { renaming = false },
             containerColor = CamSkin.bodyDeep,
-            title = { Text("给这一卷起个名字", color = CamSkin.ink, fontSize = 14.sp) },
+            title = { Text("输入卷名", color = CamSkin.ink, fontSize = 14.sp) },
             text = {
                 OutlinedTextField(
                     value = text, onValueChange = { if (it.length <= 24) text = it },
@@ -897,10 +920,10 @@ fun RollDetailPage(
         AlertDialog(
             onDismissRequest = { confirmingDelete = false },
             containerColor = CamSkin.bodyDeep,
-            title = { Text("删掉 $n 张底片？", color = CamSkin.ink, fontSize = 14.sp) },
+            title = { Text("删除 $n 张底片？", color = CamSkin.ink, fontSize = 14.sp) },
             text = {
                 Text(
-                    "底片文件会一起删掉，不能恢复。已经冲洗出去的照片不受影响。",
+                    "底片文件将一并删除且不可恢复，已冲洗的成片不受影响。",
                     color = CamSkin.inkFaint, fontSize = 10.5.sp, lineHeight = 15.sp,
                 )
             },
@@ -912,7 +935,7 @@ fun RollDetailPage(
                 }) { Text("删除", color = Color(0xFFFF6B5E)) }
             },
             dismissButton = {
-                TextButton({ confirmingDelete = false }) { Text("留着", color = CamSkin.inkDim) }
+                TextButton({ confirmingDelete = false }) { Text("保留", color = CamSkin.inkDim) }
             },
         )
     }
@@ -920,10 +943,10 @@ fun RollDetailPage(
         AlertDialog(
             onDismissRequest = { confirmingRoll = false },
             containerColor = CamSkin.bodyDeep,
-            title = { Text("倒掉「${roll.name}」？", color = CamSkin.ink, fontSize = 14.sp) },
+            title = { Text("删除整卷「${roll.name}」？", color = CamSkin.ink, fontSize = 14.sp) },
             text = {
                 Text(
-                    "整卷 ${roll.count} 张底片会一起删掉，不能恢复。",
+                    "整卷 ${roll.count} 张底片将一并删除且不可恢复。",
                     color = CamSkin.inkFaint, fontSize = 10.5.sp, lineHeight = 15.sp,
                 )
             },
@@ -931,10 +954,10 @@ fun RollDetailPage(
                 TextButton({
                     confirmingRoll = false
                     onDeleteRoll()
-                }) { Text("倒掉", color = Color(0xFFFF6B5E)) }
+                }) { Text("删除", color = Color(0xFFFF6B5E)) }
             },
             dismissButton = {
-                TextButton({ confirmingRoll = false }) { Text("留着", color = CamSkin.inkDim) }
+                TextButton({ confirmingRoll = false }) { Text("保留", color = CamSkin.inkDim) }
             },
         )
     }

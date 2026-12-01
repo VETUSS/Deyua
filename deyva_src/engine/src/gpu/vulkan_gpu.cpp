@@ -116,6 +116,7 @@ constexpr KernelSpec kKernels[] = {
     // reads as "the star filter does nothing" on screen. Adding a .comp and a
     // call site is not enough; the table is the whitelist.
     {"spk_star_smear", 4, kWorkgroup},
+    {"spk_scene_latitude", 4, kWorkgroup}, // [r171.9.3] RFC-023 映射
 };
 
 const KernelSpec* find_kernel(const char* name) {

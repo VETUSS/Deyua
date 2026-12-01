@@ -126,7 +126,9 @@ import kotlin.math.roundToInt
  * [dark] 给观片台用：灯箱是黑的，米白的系统栏悬在它上面像一道白框。
  */
 object SysBar {
-    val light: Int = 0xFF0D0D0F.toInt()   // = Dv.stage（暗色世界）
+    /** 浅色界面用的栏色。r171.9.8 起跟随主题：夜色是黑，明亮是 Dv.stage 米白。 */
+    val light: Int get() = if (DvTheme.night.value) 0xFF0D0D0F.toInt()
+                          else android.graphics.Color.parseColor("#EDE8DF")
     val dark: Int = 0xFF000000.toInt()
 }
 
@@ -184,7 +186,13 @@ fun DvSysBars(statusDark: Boolean, navDark: Boolean = statusDark) {
             }
         }
     }
-    LaunchedEffect(statusDark, navDark) {
+    // [r171.9.9] 把主题也纳入 key：从观片台/相册返回主界面后，SysBarOwner 被
+    // 上一层的 onDispose 清成 null；这时主界面的 statusDark 没变，LaunchedEffect
+    // 不会重跑，状态栏就停在上一层留下的颜色。用户再切明/夜主题时，虽然
+    // statusDark 变了，但 owner 检查（current !== token）会直接 return —— 
+    // 于是"下半屏已切夜色、状态栏还是白的"。这里在 owner 为空时重新认领。
+    LaunchedEffect(statusDark, navDark, DvTheme.night.value) {
+        if (SysBarOwner.current == null) SysBarOwner.current = token
         if (SysBarOwner.current !== token) return@LaunchedEffect
         val w = ctx.dvActivity()?.window
         val ctl = w?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -202,6 +210,32 @@ private object SysBarOwner {
     @Volatile var current: Any? = null
 }
 
+/**
+ * 全局明/夜主题（r171.9.8）。
+ *
+ * 原来 Dv 的颜色是写死的深色常量，App 只有夜色一套。现在把 Dv 的颜色改成
+ * getter：读的时候按 [night] 取对应色板，Composable 里读取会自动订阅，
+ * 切换一次全界面跟着重组 —— 几百处 `Dv.label1` 调用点一个都不用改。
+ *
+ * 持久化沿用相机页 cam_prefs 的惯例，另开一个 ui_prefs，不影响相机皮肤。
+ */
+object DvTheme {
+    val night = mutableStateOf(true)   // 默认夜色，与现状一致
+    private var prefs: android.content.SharedPreferences? = null
+
+    /** MainActivity.onCreate 调一次，读取持久化选择。 */
+    fun init(ctx: android.content.Context) {
+        if (prefs != null) return
+        prefs = ctx.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
+        night.value = prefs!!.getBoolean("nightUi", true)
+    }
+
+    fun toggle() {
+        night.value = !night.value
+        prefs?.edit()?.putBoolean("nightUi", night.value)?.apply()
+    }
+}
+
 object Dv {
     // ==================================================================
     // 面（r121：整代翻亮）。
@@ -212,13 +246,13 @@ object Dv {
     // 完全相反 —— 玻璃是**一块白色的、半透的、有厚度的东西压在纸上**，
     // 投影、白边、折射三样同时成立，这才是 iOS 26 在浅色下的样子。
     // ==================================================================
-    val stage = Color(0xFF0D0D0F)         // 舞台纸：照片像一张相纸压在米白纸上
-    val root = Color(0xFF111114)          // app 底：米白
-    val panel = Color(0xFF17171B)         // 面板 / 表：暖白
-    val panelRaised = Color(0xFF1F1F24)   // 抬起一级：纯白
-    val raisedHigh = Color(0xFF29292F)    // 抬起两级
-    val separator = Color(0xFF2E2E35)
-    val label4 = Color(0xFF7E7E88)        // 只用于图形，永远不要用它写字
+    val stage: Color get() = if (DvTheme.night.value) Color(0xFF0D0D0F) else Color(0xFFEDE8DF)         // 舞台纸：照片像一张相纸压在米白纸上
+    val root: Color get() = if (DvTheme.night.value) Color(0xFF111114) else Color(0xFFF5F1E8)          // app 底：米白
+    val panel: Color get() = if (DvTheme.night.value) Color(0xFF17171B) else Color(0xFFFFFFFF)         // 面板 / 表：暖白
+    val panelRaised: Color get() = if (DvTheme.night.value) Color(0xFF1F1F24) else Color(0xFFFFFFFF)   // 抬起一级：纯白
+    val raisedHigh: Color get() = if (DvTheme.night.value) Color(0xFF29292F) else Color(0xFFEAE4D9)    // 抬起两级
+    val separator: Color get() = if (DvTheme.night.value) Color(0xFF2E2E35) else Color(0xFFD8D1C4)
+    val label4: Color get() = if (DvTheme.night.value) Color(0xFF7E7E88) else Color(0xFF9A9488)        // 只用于图形，永远不要用它写字
 
     // ---- 玻璃层：叠在纸上的半透明白 ----
     //
@@ -248,16 +282,16 @@ object Dv {
      * 上等于看不见。那些地方应该用 [label4]。
      */
     object Surface {
-        val sunken = Color.White.copy(alpha = 0.05f)
-        val flat = Color.White.copy(alpha = 0.07f)
-        val raised = Color.White.copy(alpha = 0.11f)
-        val active = Color.White.copy(alpha = 0.15f)
+        val sunken: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.04f)
+        val flat: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.07f) else Color.Black.copy(alpha = 0.06f)
+        val raised: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.09f)
+        val active: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.12f)
     }
 
     /** 描边的两档：静置 / 选中。亮底上的描边是**深色**的。 */
     object Edge {
-        val idle = Color.White.copy(alpha = 0.10f)
-        val live = Color.White.copy(alpha = 0.22f)
+        val idle: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.12f)
+        val live: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.24f)
     }
 
     /** 投影的三档。亮底上阴影是"浮起"的主要证据，必须比暗底更深、更散。 */
@@ -268,23 +302,23 @@ object Dv {
     }
 
     // ---- 文字：近黑 → 三级暖灰（亮底语义）----
-    val label1 = Color(0xFFF1EFE9)
-    val label2 = Color(0xFFB7B4AC)
-    val label3 = Color(0xFFAEAABF)
-    val paper = Color(0xFF17171B)
+    val label1: Color get() = if (DvTheme.night.value) Color(0xFFF1EFE9) else Color(0xFF1A1815)
+    val label2: Color get() = if (DvTheme.night.value) Color(0xFFB7B4AC) else Color(0xFF4A463F)
+    val label3: Color get() = if (DvTheme.night.value) Color(0xFFA8A49B) else Color(0xFF6E695F)  // r167：从中性暖灰系取，不再偏紫
+    val paper: Color get() = if (DvTheme.night.value) Color(0xFF17171B) else Color(0xFFFFFFFF)
 
     // ---- 信号：一个暖琥珀，只标"当前 / 主操作" ----
     //
     // 亮底上琥珀要压深一档：原来的 #FFB43D 在米白上偏"贴纸黄"，
     // #EE9412 才读得出"一块上过釉的橙色"。
-    val accent = Color(0xFFF0A53B)
-    val accentInk = Color(0xFF17120A)     // 琥珀实心上的字：白（深褐在亮底上发闷）
-    val accentSoft = Color(0x33F0A53B)
-    val accentDim = Color(0x1AF0A53B)
-    val orangeLight = Color(0xFFD8D3C8)   // 遗留：中性读数
-    val blue = Color(0xFF7FA9F5)          // 链接 / 次级动作
-    val green = Color(0xFF57C98A)
-    val red = Color(0xFFFF7466)           // 失败 / 破坏性
+    val accent: Color get() = if (DvTheme.night.value) Color(0xFFF0A53B) else Color(0xFFC77A10)
+    val accentInk: Color get() = if (DvTheme.night.value) Color(0xFF17120A) else Color(0xFFFFFFFF)     // 琥珀实心上的字：白（深褐在亮底上发闷）
+    val accentSoft: Color get() = accent.copy(alpha = 0.20f)
+    val accentDim: Color get() = accent.copy(alpha = 0.10f)
+    val orangeLight: Color get() = if (DvTheme.night.value) Color(0xFFD8D3C8) else Color(0xFF6E695F)   // 遗留：中性读数
+    val blue: Color get() = if (DvTheme.night.value) Color(0xFF7FA9F5) else Color(0xFF2D5FBF)          // 链接 / 次级动作
+    val green: Color get() = if (DvTheme.night.value) Color(0xFF57C98A) else Color(0xFF1E8A52)
+    val red: Color get() = if (DvTheme.night.value) Color(0xFFFF7466) else Color(0xFFC5382B)           // 失败 / 破坏性
 
     // ---- 圆角：五档，按层级，不按心情 ----
     val rSheet = 28.dp    // 底部表 / 浮层面板
@@ -979,7 +1013,7 @@ fun UnderlineTabs(
     // 滑块再用它做真正的折射 —— 这样拖过去的时候，**底下的字会穿过玻璃被弯折**。
     // 上一版字画在滑块上面，玻璃只是块白渐变，字根本没进过采样，所以永远
     // 只是"白块压黑字"，用户原话："没有做出玻璃折射的那种效果"。
-    val segSource = rememberLiquidSource(active = true)
+    // [r148.2] 分类条不再有玻璃滑块：见下面 BoxWithConstraints 的说明。
 
     LaunchedEffect(index) {
         if (dragging) return@LaunchedEffect
@@ -997,10 +1031,14 @@ fun UnderlineTabs(
         modifier.then(widthMod).height(h)
             // [r122] 槽从"平涂灰块"换成凹玻璃：上缘深、下沿白、内部一层上缘阴影。
             // 这三点合起来才让"凹"读得出来 —— 平涂的灰在米白上没有方向。
+            // [r148.1] 槽的凹感从 0.11 收到 0.02、底色 5% → 3.5%。
+            // 之前这条横贯整块的浅灰槽 + 内阴影，在面板上像"又一块面板"，
+            // 里面的白胶囊再浮一层，两层面板叠三层玻璃。现在槽几乎看不见，
+            // 只负责给选中块一个落点。
             .glassWell(
                 radius = radius,
-                fill = Color.Black.copy(alpha = 0.05f),
-                depth = 0.11f,
+                fill = Color.Black.copy(alpha = 0.035f),
+                depth = 0.02f,
             )
             .padding(pad)
             .pointerInput(n) {
@@ -1086,6 +1124,7 @@ fun UnderlineTabs(
                 (if (dragging) dragPos else pos.value).roundToInt().coerceIn(0, n - 1)
             }
         }
+        val segSource = rememberLiquidSource(active = true)
         // [r130] 绘制顺序反过来：**先画文字并录进采样源，再把玻璃指示器盖上去**。
         // 只有字先进入 source.layer，玻璃才采得到它 —— 拖动时隔着玻璃看到的那份
         // 字才会被 SDF 折射弯折、带出彩边。上一版指示器先画、字后画，字压在白块
@@ -1111,8 +1150,9 @@ fun UnderlineTabs(
                         // 6/5dp（放大回落到 ~11–14%，凸透镜的弯折/高光/彩边全留着，
                         // 玻璃效果一点没减）；② 选中格源字减 1sp 抵消剩余放大，视觉
                         // 上四个字一样大。玻璃层、采样、高光参数一概未动。
-                        fontSize = ((if (compact) 11.5f else if (dense) 12.5f else 13f)
-                            - if (sel) 1f else 0f).sp,
+                        // [r148.1] 指示块不再是凸透镜，选中格的字不会被放大，
+                        // 所以不再做 -1sp 的抵消 —— 四个字必须一样大。
+                        fontSize = (if (compact) 11.5f else if (dense) 12.5f else 13f).sp,
                         fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
                         letterSpacing = 0.sp,
                         maxLines = 1,
@@ -1145,33 +1185,15 @@ fun UnderlineTabs(
                 // 影子只在槽里那一点空间，给大了会被圆角裁成一条直线。
                 // [r135] 从 Modifier.shadow 换成 ringShadow：这一枚是半透明
                 // 玻璃，平台阴影会从它内部透出一圈暗框（"滑块里有个小方块"）。
-                .ringShadow(glassRadius, 2.5.dp)
-                .liquidGlass(
-                    source = segSource,
-                    radius = glassRadius,
-                    // [r130] 模糊**关掉**。1.5dp 会把字糊成一片，读起来是磨砂
-                    // 不是玻璃。真玻璃是清的：字要锐利地穿过来，靠下面的
-                    // SDF 位移把它弯折，这才是"凸透镜"。
-                    blur = 0.dp,
-                    // [r133] 10→6dp：真机上选中字被放大约 20%，比邻格大一圈。
-                    // 6dp 让放大回落到约 11%，玻璃的弯折/高光/彩边全部保留。
-                    refractionHeight = 6.dp,
-                    refractionAmount = 0.dp,
-                    depthEffect = 1.0f,
-                    dispersion = 0.10f,
-                    refractionPad = true,
-                    // [r134] 0.06→0.03：滑块玻璃更透，白度降、下层字透得更多。
-                    // 用户要"米白更透亮"，玻璃的厚度交给 rim/bevel/高光，不再靠
-                    // 整块白 tint。
-                    tint = Color.White.copy(alpha = 0.03f),
-                    rimTop = 0.30f, rimBottom = 0.14f,
-                    specular = 0.34f, bevel = 0.55f,
-                    capRim = 0.58f, topSheen = 0.30f, cornerGlow = 0.62f,
-                    shine = false,
-                    lens = true,
-                    // 视觉左上角在 source（整排文字）坐标系里的位置。
-                    sampleAt = { Offset(pNow() * segPx, 0f) },
-                )
+                // [r148.1] 指示块从"凸透镜玻璃珠"改成**一层淡琥珀**。
+                //
+                // 原来这枚是整屏最亮的东西：白 tint + 上缘高光 + 描边 + 一
+                // 圈 ringShadow，在深色面板上像一颗弹珠滚在页签里，和周围
+                // 的发丝线、平涂刻度完全不是一套语言。用户说的"胶囊玻璃突兀"
+                // 就是它。
+                // 现在只留一层 14% 的琥珀 + 选中字同色：位置靠"颜色块在动"
+                // 交代（没有折射、没有影子、没有边），和滑杆的琥珀游标一致。
+                .background(Dv.accent.copy(alpha = 0.14f), RoundedCornerShape(glassRadius))
         )
     }
 }
@@ -1239,13 +1261,19 @@ fun DvPickerBar(
         runCatching { scroll.animateScrollTo((segPx * index).toInt() - 120) }
     }
 
+    // [r148.2] 厂商 / 系列这条**滑动胶囊**改成一根刻字条。
+    //
+    // 原来是"凹槽 + 一颗液态玻璃滑块"：槽是 5% 黑（在近黑面板上根本不存在），
+    // 滑块却有高光、有折射、有边缘受光 —— 整屏最亮的四块玻璃全在这里，
+    // 用户说"厂商系列的滑动胶囊很突兀"就是这个。
+    // 现在和页签、号数用同一套：没有底、没有玻璃，选中项由**一根琥珀短横**
+    // 交代，字在它上面一档白。滑块的位移动画保留（拖动仍然是连续的）。
     BoxWithConstraints(
         modifier.height(h)
-            .glassWell(radius = radius, fill = Color.Black.copy(alpha = 0.05f), depth = 0.11f)
-            .padding(pad)
+            .padding(horizontal = pad)
             .horizontalScroll(scroll)
     ) {
-        Row(Modifier.width(segW * n).fillMaxHeight().liquidSource(segSource)) {
+        Row(Modifier.width(segW * n).fillMaxHeight()) {
             labels.forEachIndexed { i, label ->
                 val sel = i == index
                 val ink by androidx.compose.animation.animateColorAsState(
@@ -1261,7 +1289,7 @@ fun DvPickerBar(
                 }
             }
         }
-        // 玻璃滑块：同样采样上面的文字层，拖动/点击时字在玻璃里被折。
+        // 指示条：一条贴在槽底的琥珀短横。没有底、没有边、没有影子。
         val pNow = { pos }
         Box(
             Modifier.width(segW).fillMaxHeight()
@@ -1316,27 +1344,17 @@ fun DvPickerBar(
                         }
                     }
                 }
-                .liquidGlass(
-                    source = segSource,
-                    radius = radius - pad,
-                    blur = 0.dp,
-                    // [r133] 8→5dp：分类槽只有 30dp 高，8dp 时选中字被放大约
-                    // 27%（「全部」明显比别的分类大一圈）。5dp 回落到约 14%，
-                    // 玻璃折射与边缘受光不变。
-                    refractionHeight = 5.dp,
-                    refractionAmount = 0.dp,
-                    depthEffect = 1.0f,
-                    dispersion = 0.08f,
-                    refractionPad = true,
-                    // [r134] 0.07→0.04：分类滑块玻璃更透。
-                    tint = Color.White.copy(alpha = 0.04f),
-                    rimTop = 0.28f, rimBottom = 0.12f,
-                    specular = 0.30f, bevel = 0.52f,
-                    capRim = 0.55f, topSheen = 0.28f, cornerGlow = 0.58f,
-                    shine = false,
-                    lens = true,
-                    sampleAt = { Offset(pNow() * segPx, 0f) },
-                )
+                .drawBehind {
+                    val selW = 18.dp.toPx()
+                    val y = size.height - 1.5.dp.toPx()
+                    drawLine(
+                        color = Dv.accent,
+                        start = Offset((size.width - selW) / 2f, y),
+                        end = Offset((size.width + selW) / 2f, y),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                    )
+                }
         )
     }
 }
@@ -1374,83 +1392,45 @@ fun DvChip(
     crisp: Boolean = false,
 ) {
     val fg by androidx.compose.animation.animateColorAsState(
-        if (selected) Dv.label1 else Dv.label2, fluidSpec(false), label = "chipFg")
+        if (selected) Dv.accent else Dv.label2, fluidSpec(false), label = "chipFg")
     // [r131] 和分段滑块**同款**的真凸透镜玻璃：每个 chip 自带一个采样源，
     // 把自己的暖白底 + 文字录进去，再盖一层 lens 玻璃采样 —— 字在玻璃里被
     // 轻轻放大、边缘弯折。之前用的 glassBead 是不透明的四层绘制，字画在玻璃
     // **上面**，永远只是"白纸上压黑字"，用户原话："那些没有的都加上现在这个效果"。
-    val src = rememberLiquidSource(active = true)
     val hp = if (dense) 9.dp else 12.dp
     val vp = if (dense) 5.dp else 6.5.dp
+
+    // [r148.1] 胶囊从"真凸透镜玻璃"改成**平贴**。
+    //
+    // 之前每颗胶囊都是一个独立的采样源 + 折射层 + 高光环：在米白面板上，
+    // 一排四五个就等于四五块悬着的玻璃贴纸，字还被边缘的弯折啃掉一点。
+    // 用户原话是"选项胶囊那些玻璃效果比较突兀，想跟界面融在一起"。
+    //
+    // 现在的做法和页面里的滑杆、分隔线同一套语言：
+    //   · 未选：透明底 + 1px 发丝边，字取二级灰 —— 它是"一排选项里的一个"，
+    //     不是一枚按钮；
+    //   · 选中：琥珀 15% 的淡底 + 琥珀字，只保留一层颜色，不描边、不投影。
+    // 层级仍然清楚（颜色比描边更直接），但不再有第二层玻璃。
+    val bg by androidx.compose.animation.animateColorAsState(
+        if (selected) Dv.accent.copy(alpha = 0.16f) else Color.Transparent,
+        fluidSpec(false), label = "chipBg")
     Box(
         modifier.padding(end = if (dense) 5.dp else 6.dp)
-            // 浮起只靠影子说。亮底上一点点带 alpha 的投影就够，多了会被
-            // 水平滚动容器裁成一条横线（r129 的教训）。
-            // [r135] ringShadow：chip 也是半透明玻璃，平台阴影会从里面透出来。
-            .ringShadow(Dv.rChip, if (selected) 2.5.dp else 2.dp)
+            .clip(RoundedCornerShape(Dv.rChip))
+            // [r148.2] 未选不再描 1px 边。
+            // 一排筛选项各带一圈框，读起来是一排按钮而不是一条状态带；
+            // 在近黑面板上那圈 2A2A2A 还会把每个字框成一个小格子。现在
+            // 未选就是一粒字，选中才出现一层淡琥珀 —— 和刻字键同一套。
+            .background(bg)
             .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true, onClick = onClick)
+            .padding(horizontal = hp, vertical = vp),
+        contentAlignment = Alignment.Center,
     ) {
-        // ① 采样源：带明暗的底 + 文字。这一层自己把 chip 的尺寸撑开（玻璃层再
-        //    matchParentSize 盖上来），所以 clip / background 都要排在
-        //    liquidSource **之后**，才会被录进 layer 里。
-        //
-        //    [r131] 底不能用纯色：纯白底 + 深字，lens 折射把字往中心收时，
-        //    背景是恒色，采出来还是恒色 —— 眼睛读不到"玻璃在弯折什么东西"。
-        //    给底一条从暖白到略深的渐变，字下方的底被折射时会有细微弯折，
-        //    这才是"字在玻璃里"的可见证据（分段滑块的槽也是深一档的）。
-        Row(
-            Modifier.clip(RoundedCornerShape(Dv.rChip))
-                .liquidSource(src)
-                .background(
-                    Brush.verticalGradient(
-                        // [r134] 纯白/近白 → 半透明暖白：胶囊不再"一块白贴纸"，
-                        // 透出下层纸色与玻璃，白度降一档、透明感更足。上下仍保留
-                        // 明暗差（玻璃厚度的来源），只是整体更透。
-                        0f to (if (selected) Color(0x99FFFFFF) else Color(0x80FFFFFF)),
-                        1f to (if (selected) Color(0x80F5F1E9) else Color(0x66EFEAE0)),
-                    )
-                )
-                .padding(horizontal = hp, vertical = vp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Text(label, color = fg, fontSize = size.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                letterSpacing = 0.sp, maxLines = 1)
-        }
-        // ② 真凸透镜玻璃盖上去，采样上面那层字。参数跟分段滑块同一档：
-        //    blur=0（清透不磨砂）、lens=true、低 tint 让字透上来、dispersion
-        //    只留一点彩。chip 高约 26dp，半高 13dp，refractionHeight 5~6dp
-        //    给出 k≈0.20 的放大 —— 够读出玻璃，又不会把小字撕碎。
-        // ② 真凸透镜玻璃盖上去，采样上面那层字。参数跟分段滑块同一档：
-        //    blur=0（清透不磨砂）、lens=true、低 tint 让字透上来、dispersion
-        //    只留一点彩。chip 高约 26dp，半高 13dp，refractionHeight 5~6dp
-        //    给出 k≈0.20 的放大 —— 够读出玻璃，又不会把小字撕碎。
-        //    [r132.1] crisp（曲线通道 chip）**不套这一层**：r131 全 App 玻璃化后，
-        //    四个紧密排列的 11sp 小 chip 采样错位 —— glass 层被拉成整条宽度、
-        //    字被截断，只剩一个胶囊 + 一条长条（用户说的"选项没显示全"）。
-        //    crisp 直接以采样源 Row（渐变底 + 字）作为最终外观：四个按钮各自
-        //    独立、完整可读。其余胶囊仍走 glass，r131 效果不变。
-        if (!crisp) {
-            Box(Modifier.fillMaxSize().liquidGlass(
-                source = src,
-                radius = Dv.rChip,
-                blur = 0.dp,
-                // [r131] 和分段滑块同一档参数：滑块 40dp 高，chip 只有 26dp，
-                // 折射位移按高度比例收到 9/7dp（k≈0.3，和滑块 10dp 相当）。
-                refractionHeight = if (selected) 9.dp else 7.dp,
-                refractionAmount = 0.dp,
-                depthEffect = 1f,
-                dispersion = 0.08f,
-                tint = Color.White.copy(alpha = if (selected) 0.08f else 0.05f),
-                rimTop = if (selected) 0.32f else 0.26f, rimBottom = 0.12f,
-                specular = if (selected) 0.36f else 0.28f, bevel = 0.55f,
-                capRim = 0.60f, topSheen = 0.32f, cornerGlow = 0.64f,
-                shine = false,
-                lens = true,
-                sampleAt = { Offset.Zero },
-            ))
-        }
+        Text(
+            label, color = fg, fontSize = size.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            letterSpacing = 0.sp, maxLines = 1,
+        )
     }
 }
 
@@ -1466,20 +1446,26 @@ fun DvChip(
 fun DvToggle(checked: Boolean, onChange: (Boolean) -> Unit, desc: String? = null,
              enabled: Boolean = true) {
     val knob by animateFloatAsState(if (checked) 1f else 0f, fluidSpec(false), label = "knob")
+    // [r148.2] 轨道从"黑 16%"改成 **Dv.raisedHigh**。
+    // 那个 16% 黑是给米白纸用的，在近黑面板上等于没有轨道 —— 关掉的开关
+    // 只剩一颗白 knob 浮着，用户根本不知道能点。同时整体 48×28 → 36×20：
+    // 设置行里的开关是状态指示，不该和主按钮抢体积。
     val track by androidx.compose.animation.animateColorAsState(
-        if (checked) Dv.accent else Color.Black.copy(alpha = 0.16f), fluidSpec(false), label = "track")
+        if (checked) Dv.accent else Dv.raisedHigh, fluidSpec(false), label = "track")
     Box(
-        Modifier.width(48.dp).height(28.dp)
+        Modifier.width(36.dp).height(20.dp)
             .semantics {
                 if (desc != null) contentDescription = desc
                 stateDescription = if (checked) "已开启" else "已关闭"
             }
             .iosTap(enabled = enabled, pressScale = 0.94f, pressDim = 0.85f, haptic = true) { onChange(!checked) }
-            .clip(CircleShape).background(track)
+            .clip(CircleShape)
+            .then(if (checked) Modifier else Modifier.border(1.dp, Dv.separator, CircleShape))
+            .background(track)
             .padding(3.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(Modifier.offset(x = (20.dp * knob)).size(22.dp)
+        Box(Modifier.offset(x = (16.dp * knob)).size(14.dp)
             .clip(CircleShape).background(Color.White)
             .then(Modifier.drawBehind {
                 // knob 的下缘一道淡影，让它看起来嵌在轨里
@@ -1614,3 +1600,42 @@ fun Modifier.sheetInset(alpha: Float = 0.0f, depth: Dp = 12.dp): Modifier =
             size = Size(size.width, depth.toPx()),
         )
     }
+
+/**
+ * 系统「自动旋转」开关的实时状态（r148.5）。
+ *
+ * 观片台能横能竖，靠的是把 Activity 的方向交回重力（FULL_SENSOR）。但那个旗子
+ * **会绕过用户自己设的方向锁定** —— 用户在下拉栏里锁了竖屏，一进观片台照样横过去，
+ * 退出又转回来，手感就是"我的锁定被这个 App 无视了"。
+ *
+ * 这里读 `Settings.System.ACCELEROMETER_ROTATION`（1 = 允许旋转，0 = 已锁定），
+ * 并用 ContentObserver 跟着走 —— 用户在观片台里下拉关掉/打开旋转，界面要立刻知道，
+ * 不需要退出重进。读系统设置不需要任何权限。
+ */
+@Composable
+fun rememberAutoRotateEnabled(): Boolean {
+    val ctx = LocalContext.current
+    var on by remember { mutableStateOf(readAutoRotate(ctx)) }
+    DisposableEffect(ctx) {
+        val obs = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { on = readAutoRotate(ctx) }
+        }
+        runCatching {
+            ctx.contentResolver.registerContentObserver(
+                android.provider.Settings.System.getUriFor(
+                    android.provider.Settings.System.ACCELEROMETER_ROTATION),
+                false, obs,
+            )
+        }
+        onDispose { runCatching { ctx.contentResolver.unregisterContentObserver(obs) } }
+    }
+    return on
+}
+
+/** 读一次系统自动旋转开关；读不到时按"允许旋转"处理（大多数机器的默认）。 */
+fun readAutoRotate(ctx: Context): Boolean = runCatching {
+    android.provider.Settings.System.getInt(
+        ctx.contentResolver,
+        android.provider.Settings.System.ACCELEROMETER_ROTATION, 1,
+    ) == 1
+}.getOrDefault(true)
