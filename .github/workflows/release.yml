@@ -63,18 +63,29 @@ jobs:
 
       - name: Publish
         run: |
-          set -euo pipefail
+          set -uo pipefail
           if [ -f assets/release-notes.md ]; then
             notes=(--notes-file assets/release-notes.md)
           else
             notes=(--notes "Deyva $TAG")
           fi
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$REPO" --title "Deyva $TAG" "${notes[@]}" --latest
-            gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" --clobber
+          log=/tmp/publish.log
+          if (
+            set -e
+            if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              echo RELEASE_EXISTS
+              gh release edit "$TAG" --repo "$REPO" --title "Deyva $TAG" "${notes[@]}" --latest
+              gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" --clobber
+            else
+              echo RELEASE_MISSING
+              gh release create "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" \
+                --title "Deyva $TAG" "${notes[@]}" --verify-tag --latest
+            fi
+          ) >"$log" 2>&1; then
+            cat "$log"
           else
-            gh release create "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" \
-              --title "Deyva $TAG" "${notes[@]}" --verify-tag --latest
+            echo "::error::$(tail -c 1200 "$log" | tr '\n' ' ')"
+            exit 1
           fi
 
       - name: Drop assets branch
