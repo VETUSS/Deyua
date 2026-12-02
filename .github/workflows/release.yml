@@ -74,7 +74,11 @@ jobs:
             set -e
             if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
               echo RELEASE_EXISTS
-              gh release edit "$TAG" --repo "$REPO" --title "Deyva $TAG" "${notes[@]}" --latest
+              # --draft=false 不能省：标签被删过一次之后，GitHub 会把原来的 Release
+              # 转成草稿。草稿对未登录的 API 与网页都是不可见的，`release edit`
+              # 也不会顺带发布它 —— 少这一个开关，工作流"成功"了但线上什么都没有。
+              gh release edit "$TAG" --repo "$REPO" --title "Deyva $TAG" \
+                "${notes[@]}" --draft=false --latest
               gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" --clobber
             else
               echo RELEASE_MISSING
