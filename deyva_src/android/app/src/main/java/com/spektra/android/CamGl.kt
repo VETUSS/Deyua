@@ -338,6 +338,13 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
         }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            // 上下文重建 = 上一次的 SurfaceTexture 已经没人用了，但它的 BufferQueue
+            // 还挂着（相机那一侧仍可能往里送帧）。不显式 release，反复进出相机页
+            // 会一路累积。先还旧的，再建新的。
+            runCatching { surface?.release() }
+            runCatching { tex?.release() }
+            surface = null
+            tex = null
             prog = buildProgram(VERT, FRAG)
             uSrc = GLES30.glGetUniformLocation(prog, "uSrc")
             uLut = GLES30.glGetUniformLocation(prog, "uLut")

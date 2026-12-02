@@ -1977,8 +1977,12 @@ fun SpektraScreen(
         renderWedged = false
         val t0 = System.currentTimeMillis()
         Diagnostics.log("heal", "开始重建引擎（$why）")
+        // 新引擎持有整个 VkDevice + 缓冲池。除了「接管成功」那一条路，其余出口
+        // （init 失败、重新 open 失败、异常）都必须把它销毁 —— 否则每自愈失败
+        // 一次就漏掉一整套显存，而自愈是会被反复触发的。
+        var neToFree: SpektraEngine? = null
         try {
-            val ne = SpektraEngine(ctx)
+            val ne = SpektraEngine(ctx).also { neToFree = it }
             if (ne.initError != null) {
                 Diagnostics.log("heal", "新引擎创建失败：${ne.initError}"); engineError = "引擎重建失败：${ne.initError}"; return
             }
@@ -1999,11 +2003,14 @@ fun SpektraScreen(
             }
             if (s == 0L) { Diagnostics.log("heal", "重新打开图片失败：${ne.lastError()}"); return }
             engine = ne
+            neToFree = null
             session = s
             renderGate = java.util.concurrent.locks.ReentrantLock()
             Diagnostics.log("heal", "自愈完成 ${System.currentTimeMillis() - t0}ms，会话已换新")
         } catch (t: Throwable) {
             Diagnostics.log("heal", "自愈异常：${t.message}")
+        } finally {
+            neToFree?.let { runCatching { it.destroy() } }
         }
     }
 
@@ -2454,6 +2461,11 @@ fun SpektraScreen(
             Diagnostics.log("import", "收到 Uri=$pending")
             importBusy = true
             withContext(Dispatchers.Default) {
+                // RAW 解码时引擎已经把会话建好（几十到几百 MB 的 native 内存），
+                // 但它要等到下面 `withEngineGate(open)` 才被接管。在那之前任何一步
+                // 抛异常（下采样 OOM、场景曲线、缩略图生成）都会让这份内存没人释放 ——
+                // 记着句柄，catch 里兜底。
+                var rawSession = 0L
                 try {
                     val eng = engine ?: throw IllegalStateException("引擎未就绪")
                     // [r40] 旧图**先不动**：解码成功之后再清。旧版在这里就清空，于是
@@ -2482,6 +2494,7 @@ fun SpektraScreen(
                         val imp = withEngineGate(90000L, "import raw") { importRaw(ctx, pending, eng) }
                         if (imp != null) {
                             rawInfo = imp.session
+                            rawSession = imp.session.session
                             decoded = imp.thumb
                             Diagnostics.log(
                                 "import",
@@ -2579,11 +2592,14 @@ fun SpektraScreen(
                         // 只有"没接管成功"才释放；接管成功时所有权已经移交给 session。
                         rawInfo?.session?.takeIf { it != 0L }?.let {
                             runCatching { eng.sessionRelease(it) }
+                            rawSession = 0L
                             Diagnostics.log("import", "闸门超时未接管，已释放 RAW 会话")
                         }
                         throw IllegalStateException("打开图片失败：${eng.lastError()}")
                     }
                     session = s
+                    // 所有权已交给 session，catch 不必再管它
+                    rawSession = 0L
                     // [r25] RAW 的 float 是线性 ProPhoto：这里的 true 让 makeThumb 补上
                     // ProPhoto→sRGB 矩阵与 sRGB 编码曲线，否则长按「原图」是一片死黑。
                     // [r49.3] 用 baseDecoded（未套解码曲线）：长按要对比的是「原片」，
@@ -2627,7 +2643,16 @@ fun SpektraScreen(
                     // 上一张的裁剪、片边、配方整套套到这一张上，用户根本没想做这件事。
                     undoStack.clear(); redoStack.clear(); pushHistory()
                     status = if (b != null) "冲洗完成" else if (renderWedged) "引擎异常，正在重建…" else "冲洗未完成，点'诊断'"
-                } catch (t: Throwable) { status = "导入失败：${t.message}"; Diagnostics.log("import", "异常: ${t.message}") }
+                } catch (t: Throwable) {
+                    // 导入中途失败（下采样 OOM / 缩略图 / EXIF）：RAW 会话如果还没被
+                    // 接管，必须还回 native，否则那几十到几百 MB 会一直挂着。
+                    if (rawSession != 0L) {
+                        runCatching { engine?.sessionRelease(rawSession) }
+                        Diagnostics.log("import", "导入失败，已释放未接管的 RAW 会话")
+                    }
+                    status = "导入失败：${t.message}"
+                    Diagnostics.log("import", "异常: ${t.message}")
+                }
                 finally { importBusy = false }
             }
         }
@@ -4709,6 +4734,19 @@ fun SpektraScreen(
                                             if (fullFrame != null) {
                                                 exportNote = "GPU 预算不足，本次按 $retryEdge 长边渲染"
                                             }
+                                        }
+                                        // 首次渲染与"降一档重试"都失败时，fullFrame 是 null。
+                                        // 以前这里直接 `fullFrame!!`，NPE 被最外层的
+                                        // `catch (e: Exception)` 收成一句「导出失败：null」，
+                                        // 真正的失败原因（lastRenderErr）反而丢了。先在这里
+                                        // 收口，把引擎给的错误原样交给用户。
+                                        if (fullFrame == null) {
+                                            val why = lastRenderErr ?: eng.lastError() ?: "未知原因"
+                                            Diagnostics.log("export", "全尺寸渲染失败：$why")
+                                            exportOk = false
+                                            status = "导出失败：全尺寸渲染失败（$why）"
+                                            onDone()
+                                            return@Thread
                                         }
                                         // [r40.6] 渲染自愈 —— 这是这一串问题的正解，不是又一次试探。
                                         //

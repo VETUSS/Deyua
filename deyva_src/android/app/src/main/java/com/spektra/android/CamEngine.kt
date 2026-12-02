@@ -117,6 +117,15 @@ class CamEngine(private val ctx: Context) {
         Thread(r, "cam-raw").apply { isDaemon = true }
     }
     private var previewSurface: Surface? = null
+    /**
+     * 当前会话实际绑定的那块 Surface。
+     *
+     * 与 [previewSurface] 分开：后者是"最近一次交上来的"，后者可能在 EGL 上下文
+     * 重建后换了一块新的，而会话还绑在旧的上面。不比较这两个，就会出现
+     * 「configure 成功、帧也在出，但输出进了一块没人显示的 Surface」——
+     * 症状和不出帧一样：黑屏、无报错。
+     */
+    private var sessionSurface: Surface? = null
     private var openId: String? = null
     private var boundPhysical: String? = null
     private var gen = 0
@@ -590,9 +599,12 @@ class CamEngine(private val ctx: Context) {
      */
     private fun openLens(target: Lens, force: Boolean = false) {
         val s = previewSurface ?: return
+        // 换镜头、尺寸变了、或者 **Surface 换了**（EGL 上下文重建后 CamGl 会交一块
+        // 新的 SurfaceTexture）都必须重建会话。最后这一条以前没比较：会话继续往
+        // 已失效的旧 Surface 上出帧，取景全黑且没有任何报错。
         val sameDevice = device != null && openId == target.openId && !force
         val sameTarget = lens?.key == target.key && boundPhysical == target.physicalId
-        if (sameDevice && sameTarget && session != null) return
+        if (sameDevice && sameTarget && session != null && sessionSurface === s) return
 
         lens = target
         // 换镜头是新的起点：降级档位与"这次能不能挂 RAW"都回到默认，
@@ -677,8 +689,14 @@ class CamEngine(private val ctx: Context) {
         disarmWatchdog()
         runCatching { session?.close() }
         session = null
+        sessionSurface = null
         runCatching { reader?.close() }
         reader = null
+        // 挂住等配对的那帧 RAW 也要还回去：它只在"下一帧 RAW 到来"时才被关，
+        // 拍完立刻退出相机/切镜头/重建会话的话，这块 Image（几十 MB 的
+        // GraphicBuffer）就一直没人认领 —— reader 关掉之后更不可能被消费。
+        runCatching { pendingRaw?.close() }
+        pendingRaw = null
         runCatching { rawReader?.close() }
         rawReader = null
         rawStreamSize = null
@@ -713,8 +731,15 @@ class CamEngine(private val ctx: Context) {
 
     private fun createSession(surface: Surface, previewSize: Size, captureSize: Size, g: Int, attempt: Int) {
         val dev = device ?: return
+        // 记下这一代会话绑的是哪块 Surface，供 openLens 判断"是不是同一块"。
+        sessionSurface = surface
         runCatching { reader?.close() }
         reader = null
+        // 挂住等配对的那帧 RAW 也要还回去：它只在"下一帧 RAW 到来"时才被关，
+        // 拍完立刻退出相机/切镜头/重建会话的话，这块 Image（几十 MB 的
+        // GraphicBuffer）就一直没人认领 —— reader 关掉之后更不可能被消费。
+        runCatching { pendingRaw?.close() }
+        pendingRaw = null
         runCatching { rawReader?.close() }
         rawReader = null
         rawStreamSize = null

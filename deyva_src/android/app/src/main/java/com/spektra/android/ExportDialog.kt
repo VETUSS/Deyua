@@ -46,6 +46,23 @@ import java.util.zip.Deflater
 val Orange = Dv.accent
 
 // ===== 导出选项 =====
+/**
+ * 扩展名 → 标准 MIME。
+ *
+ * 不能写 `"image/$ext"`：JPEG 会得到 `image/jpg`（标准是 `image/jpeg`），
+ * HEIC 得到 `image/heic`（标准是 `image/heif`）。MediaStore 能存下来，
+ * 但按 MIME 过滤的相册分组和分享目标识别不到这张图 —— 用户看到的是
+ * "导出了，但分享面板里找不到"。
+ */
+private fun exportMime(ext: String): String = when (ext.lowercase()) {
+    "jpg", "jpeg" -> "image/jpeg"
+    "heic", "heif" -> "image/heif"
+    "tif", "tiff" -> "image/tiff"
+    "png" -> "image/png"
+    "webp" -> "image/webp"
+    else -> "image/$ext"
+}
+
 enum class ExportFormat(val label: String, val ext: String) {
     JPEG("JPEG", "jpg"), PNG("PNG", "png"), TIFF("TIFF", "tiff"), UHDR_JPEG("HDR JPEG", "jpg"),
     // [r20] HEIF/HEIC（HEVC 编码）。设备没有 HEVC 编码器时整个选项不出现，
@@ -825,7 +842,7 @@ object Exporter {
             if (saveToPhotos) {
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/$ext")
+                    put(MediaStore.Images.Media.MIME_TYPE, exportMime(ext))
                     if (Build.VERSION.SDK_INT >= 29) {
                         put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Deyva")
                         put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -916,7 +933,7 @@ object Exporter {
             if (saveToPhotos) {
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, fname)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/$ext")
+                    put(MediaStore.Images.Media.MIME_TYPE, exportMime(ext))
                     if (Build.VERSION.SDK_INT >= 29) {
                         put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Deyva")
                         put(MediaStore.Images.Media.IS_PENDING, 1)
