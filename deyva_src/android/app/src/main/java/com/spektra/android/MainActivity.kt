@@ -2332,7 +2332,26 @@ fun SpektraScreen(
                         eng0.setParams(sess, delta)
                         // 测光失败不该让这张作废（例如自动测光被关掉）：照当前曝光继续
                         runCatching { eng0.solve(sess, "exposure") }
-                        eng0.renderFrame(sess, "full")
+                        try {
+                            eng0.renderFrame(sess, "full")
+                        } catch (t: Throwable) {
+                            // [r171.12] 片边画布是一整块 3×float 的 SSBO，128 MiB 的
+                            // Adreno（8 Gen 3 这一代）只装得下约 11 MP。full 档按源图
+                            // 排版的画布越过这条线时，dispatch 直接报
+                            // `spk_overscan_canvas: buffer exceeds maxStorageBufferRange`。
+                            // 单张导出早就有预算判定，批量这条一直没算过账 —— 这里补上：
+                            // 按同一套预算退回 live 档重渲一次。
+                            val area = overscanRatios(eng0, sess, px.second, px.third,
+                                overscanActive && !forceNoOverscan).area
+                            val plan = GpuBudget.planExport(eng0, px.second, px.third, 1.0, area, 0)
+                                ?: throw t
+                            Diagnostics.log("batch", "full 渲染失败（${t.message}），" +
+                                "按 ${plan.liveEdge} 长边重渲：${plan.note ?: "预算退回"}")
+                            runCatching {
+                                eng0.setParams(sess, "{\"preview_long_edge\":${plan.liveEdge}}")
+                            }
+                            eng0.renderFrame(sess, plan.tier)
+                        }
                     } ?: throw IllegalStateException("渲染失败")
                     // 影调（Layer 2）与主界面同一份配置，批量出的图和单张导出一致。
                     // [r49.1] 数字中间片例外：引擎给的是 Cineon 码值，必须和预览/单张
@@ -4618,12 +4637,14 @@ fun SpektraScreen(
                                                     Diagnostics.log("export", "renderFrame($tier) 抛异常：${t.message}")
                                                     lastRenderErr = t.message
                                                     null
-                                                } finally {
-                                                    // 无论成败都把预览尺寸还回去，否则导出后整场都变慢
-                                                    if (edge > 0) runCatching {
-                                                        eng.setParams(sess, "{\"preview_long_edge\":1280}")
-                                                    }
                                                 }
+                                                // [r171.12] 这里**不再**把 preview_long_edge 还原成 1280。
+                                                // 引擎改这个值会丢弃整个 live 档缓存（image 要重建、
+                                                // 负片要重develop），而 HDR 高光帧紧接着还要在同一个
+                                                // 档位与长边上重印一次 —— 中间的还原会让它变成一次
+                                                // 完整的重新 develop（大画布上多花 5 秒以上）。
+                                                // 还原统一放到导出线程的 finally（连同印相曝光一起），
+                                                // 所有 return@Thread 的失败出口也就都覆盖到了。
                                             }
 
                                         // 真要渲的画布像素：预算判过档就按降档后的长边折算，
@@ -4648,8 +4669,19 @@ fun SpektraScreen(
                                         Diagnostics.log("export", "显存整理：释放 " +
                                             "${freedBytes / 1048576}MiB 空闲块；${poolSummary(eng)}")
 
-                                        var fullFrame = renderExportFrame(
-                                            plan?.tier ?: "full", plan?.liveEdge ?: 0)
+                                        // [r171.12] 主图实际用的档位与长边，留给 HDR 高光帧。
+                                        //
+                                        // 高光帧原先是写死的 `renderFrame/reprintFrame("full")`。
+                                        // 但 `preview_long_edge` 只作用于 **live** 档 —— full 永远
+                                        // 是源图分辨率。于是"预算把主图降到 live/3749、高光帧却回
+                                        // full 渲 3988×2664"时，片边画布从 10.6 MP 涨到 12.0 MP
+                                        // （144 MB），在 128 MiB 的 maxStorageBufferRange 上直接
+                                        // 报 `spk_overscan_canvas: buffer exceeds ...`，整个 HDR
+                                        // 导出失败。高光帧必须与主图同档同边，否则两张尺寸还对不上，
+                                        // 增益图本身就是错的。
+                                        var usedTier = plan?.tier ?: "full"
+                                        var usedEdge = plan?.liveEdge ?: 0
+                                        var fullFrame = renderExportFrame(usedTier, usedEdge)
                                         if (fullFrame == null) {
                                             val firstErr = lastRenderErr ?: eng.lastError()
                                             if (GpuBudget.isDeviceLost(firstErr)) {
@@ -4671,7 +4703,9 @@ fun SpektraScreen(
                                             val retryEdge = (((plan?.liveEdge ?: maxOf(sourceW, sourceH)) * 3) / 4)
                                                 .coerceIn(640, 16384)
                                             Diagnostics.log("export", "首次渲染失败（$firstErr），降到 $retryEdge 长边重试")
-                                            fullFrame = renderExportFrame("live", retryEdge)
+                                            usedTier = "live"
+                                            usedEdge = retryEdge
+                                            fullFrame = renderExportFrame(usedTier, usedEdge)
                                             if (fullFrame != null) {
                                                 exportNote = "GPU 预算不足，本次按 $retryEdge 长边渲染"
                                             }
@@ -4761,6 +4795,9 @@ fun SpektraScreen(
                                                 }
                                                 if (fixed != null) {
                                                     fullFrame = fixed
+                                                    // 最终成图是在这个长边上排的版，高光帧要跟着它
+                                                    usedTier = "live"
+                                                    usedEdge = edge
                                                 } else {
                                                     exportNote = "这台机器无法完整写入 " +
                                                         "${keepW}x$keepH，降档两次仍有缺行。已按能写出" +
@@ -4949,22 +4986,52 @@ fun SpektraScreen(
                                                     hdrFrame16 = withEngineGate(120000L, "export hdr frame") {
                                                         try {
                                                             eng.setParams(sess, "{\"print_exposure\":$pe1}")
-                                                            eng.reprintFrame(sess, "full")
+                                                            // [r171.12] 必须与主图**同档同边**。
+                                                            // 走 full 会绕过预算：片边画布按源图尺寸
+                                                            // 重算（12.0 MP / 144 MB），在 128 MiB 的
+                                                            // maxStorageBufferRange 上直接抛
+                                                            // `spk_overscan_canvas: buffer exceeds ...`，
+                                                            // 整张 HDR 就废了。尺寸一旦不一致，增益图
+                                                            // 也会对不上，所以这一步不能省。
+                                                            if (usedEdge > 0) runCatching {
+                                                                eng.setParams(sess,
+                                                                    "{\"preview_long_edge\":$usedEdge}")
+                                                            }
+                                                            eng.reprintFrame(sess, usedTier)
                                                                 ?: run {
                                                                     // 没有负片缓存（比如刚导入就导出）就退回完整渲染
                                                                     Diagnostics.log("export", "高光帧 reprint 不可用，回退完整渲染")
-                                                                    eng.renderFrame(sess, "full")
+                                                                    eng.renderFrame(sess, usedTier)
                                                                 }
+                                                        } catch (t: Throwable) {
+                                                            Diagnostics.log("export",
+                                                                "高光帧渲染异常（${usedTier}/${usedEdge}）：${t.message}")
+                                                            null
                                                         } finally {
                                                             // 无论成败都要把印相曝光还回去，否则接下来的
                                                             // 预览/再导出会全部偏暗
                                                             runCatching { eng.setParams(sess, "{\"print_exposure\":$pe0}") }
+                                                            if (usedEdge > 0) runCatching {
+                                                                eng.setParams(sess, "{\"preview_long_edge\":1280}")
+                                                            }
                                                         }
                                                     }
                                                     hdrFrame = hdrFrame16?.toBitmap()
                                                     Diagnostics.log("export",
                                                         "HDR 高光帧 print_exposure $pe0→$pe1 (+${"%.2f".format(evStep)}EV) " +
-                                                        "ok=${hdrFrame != null} ${hdrFrame?.let { "${it.width}x${it.height}" }}")
+                                                        "tier=$usedTier/${usedEdge} ok=${hdrFrame != null} " +
+                                                        "${hdrFrame?.let { "${it.width}x${it.height}" }}")
+                                                    // 尺寸对不上就不能当增益图的参照：宁可只出单帧，
+                                                    // 也不要交一张亮部错位的 HDR。
+                                                    val hf = hdrFrame
+                                                    if (hf != null && (hf.width != full.width || hf.height != full.height)) {
+                                                        Diagnostics.log("export",
+                                                            "HDR 高光帧尺寸 ${hf.width}x${hf.height} " +
+                                                            "与主图 ${full.width}x${full.height} 不符，改用单帧增益图")
+                                                        hf.recycle()
+                                                        hdrFrame = null
+                                                        hdrFrame16 = null
+                                                    }
                                                 } else {
                                                     Diagnostics.log("export", "HDR 高光帧跳过：印相曝光已顶到 20，" +
                                                         "加不了档（$pe0→$pe1）")
@@ -5143,7 +5210,13 @@ fun SpektraScreen(
                                     } catch (e: Exception) {
                                         Diagnostics.log("export", "异常 ${e.message}")
                                         exportOk = false; status = "导出失败：${e.message}"
-                                    } finally { onDone() }
+                                    } finally {
+                                        // [r171.12] 导出临时抬高的预览长边统一在这里还原：
+                                        // 成功、失败、以及各处 return@Thread 都会走到这一步。
+                                        // 值本来就在 1280 时引擎视为无变化，不会丢缓存。
+                                        runCatching { eng.setParams(sess, "{\"preview_long_edge\":1280}") }
+                                        onDone()
+                                    }
                                 }.start()
                             },
                             onClose = { showExport = false },
