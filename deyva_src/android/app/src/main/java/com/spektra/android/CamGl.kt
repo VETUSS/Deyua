@@ -51,6 +51,15 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
 
     fun previewSurface(): Surface? = renderer.surface
 
+    /**
+     * 已经收到多少帧。
+     *
+     * 诊断用，也是"黑屏"这件事唯一能分清两种成因的证据：
+     * 计数不动 = 相机没往这块纹理里写；计数在涨 = 有帧但没画出来（着色器/几何/遮挡）。
+     * 没有这个数，两种故障在日志里长得一模一样。
+     */
+    fun framesSeen(): Int = renderer.frames
+
     /** 取景画布当前是横是竖（姿态判定的旁证：窗口横着，姿态就该是 90/270）。 */
     fun viewLandscape(): Boolean = renderer.viewW >= renderer.viewH
 
@@ -112,6 +121,12 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
 
         @Volatile var surface: Surface? = null
             private set
+
+        /** 收到过多少帧（相机往 SurfaceTexture 里写了多少次）。诊断见 [framesSeen]。 */
+        @Volatile var frames = 0
+            private set
+        /** 取帧失败的次数，只用来节流日志。 */
+        private var readFails = 0
 
         private var texId = 0
         private var tex: SurfaceTexture? = null
@@ -352,7 +367,10 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
 
             val st = SurfaceTexture(texId)
             st.setDefaultBufferSize(bufW, bufH)
-            st.setOnFrameAvailableListener { requestRender() }
+            st.setOnFrameAvailableListener {
+                frames++
+                requestRender()
+            }
             tex = st
             surface = Surface(st)
             onSurfaceReady?.invoke(surface!!)
@@ -405,6 +423,13 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
                 st.updateTexImage()
                 st.getTransformMatrix(stMatrix)
             } catch (t: Throwable) {
+                // 这里过去是静默 return：`updateTexImage` 抛一次就整屏黑，日志里一个字都没有。
+                // 取帧失败按帧计，前三次与之后每 120 次记一条，别把日志冲爆也不至于查不到。
+                if (readFails < 3 || readFails % 120 == 0) {
+                    Diagnostics.log("cam", "取景取帧失败（第 ${readFails + 1} 次）：" +
+                        "${t.javaClass.simpleName} ${t.message ?: ""}")
+                }
+                readFails++
                 return
             }
             System.arraycopy(stMatrix, 0, matrixCopy, 0, 16)

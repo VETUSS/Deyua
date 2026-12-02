@@ -577,7 +577,21 @@ fun CameraScreen(
                 rawCapable = cam.rawCapable()
             }
         }
-        cam.onReady = { size -> gl.post { previewInfo = "${size.width}×${size.height}" } }
+        cam.onReady = { size ->
+            gl.post {
+                previewInfo = "${size.width}×${size.height}"
+                // 2 s 后把 GL 侧的收帧数记一行：黑屏时这是唯一能分清"相机不出帧"
+                // 与"出了帧但没画出来"的证据（见 CamGl.framesSeen）。
+                val f0 = gl.framesSeen()
+                gl.postDelayed({
+                    val n = gl.framesSeen() - f0
+                    Diagnostics.log(
+                        "cam",
+                        "取景 2 s 收帧 $n" + if (n == 0) "（无帧：相机没往取景面写）" else "",
+                    )
+                }, 2000)
+            }
+        }
         cam.onCaptureSize = { size ->
             val mp = ((size.width.toLong() * size.height) / 1_000_000.0)
             gl.post {

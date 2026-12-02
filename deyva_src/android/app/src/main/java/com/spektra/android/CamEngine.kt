@@ -58,6 +58,19 @@ import kotlin.math.max
  */
 class CamEngine(private val ctx: Context) {
 
+    private companion object {
+        /**
+         * 会话配好之后多久还没有收到**任何一帧** capture result，就认定"配上了但不出图"。
+         *
+         * 1.5 s 是取景器能容忍的上限：正常机型首帧在 100~400 ms 内到。等得再久，
+         * 用户看到的就是一块黑玻璃，而他不会去看日志。
+         */
+        const val FIRST_FRAME_TIMEOUT_MS = 1500L
+
+        /** 最多降三档：不挂 RAW → 不绑子相机 → 常规像素档。再不行就明确报错。 */
+        const val MAX_DEGRADE = 3
+    }
+
     data class Reading(val iso: Int, val shutterNs: Long, val diopter: Float, val awbState: Int)
 
     var onScan: ((CamScan) -> Unit)? = null
@@ -232,6 +245,27 @@ class CamEngine(private val ctx: Context) {
     private var firstFrameAt = 0L
     private var displayRotation = 0
 
+    /**
+     * 这次会话到底有没有收到过任何一帧（capture result）。
+     *
+     * 与 [awaitingFirstFrame] 分开：后者管的是"AWB 收敛了没"（界面用它撤掉冻结帧），
+     * 这里管的是"相机到底还在不在出图"。配置成功但 HAL 一帧都不给，是
+     * configure 阶段看不出来的 —— 只有这个字段能发现，见 [armWatchdog]。
+     */
+    private var sawResult = false
+    /** 已经降了几档（0 = 用户/默认选的那套配置）。 */
+    private var degradeLevel = 0
+    /** 首帧看门狗。收到首帧、重建会话、关闭相机时都要撤掉。 */
+    private var watchdog: Runnable? = null
+    /**
+     * 本次会话允许挂 RAW。
+     *
+     * 与 [rawEnabled] 分开：[rawEnabled] 是**用户意图**，这个是**这次能不能挂**。
+     * 降级时只关这个，用户的开关不动 —— 否则"为了出图把 RAW 关了"会被回写成设置，
+     * 用户下次进来发现 RAW 自己关了。
+     */
+    private var allowRaw = true
+
     /** 最近一次成功下发的方案，用来判断"这次能不能只重建会话"。 */
     private var lastPreviewSize: Size? = null
     private var lastCaptureSize: Size? = null
@@ -372,6 +406,8 @@ class CamEngine(private val ctx: Context) {
         handler.post {
             if (rawEnabled == on) return@post
             rawEnabled = on
+            // 用户主动开 RAW = 明确表示要重新尝试，降级留下的"本次不挂"要撤掉。
+            if (on) allowRaw = true
             if (!on) {
                 runCatching { rawReader?.close() }
                 rawReader = null
@@ -559,6 +595,11 @@ class CamEngine(private val ctx: Context) {
         if (sameDevice && sameTarget && session != null) return
 
         lens = target
+        // 换镜头是新的起点：降级档位与"这次能不能挂 RAW"都回到默认，
+        // 否则在 A 镜头上降过档，切到 B 镜头会莫名其妙地一上来就没有 RAW。
+        degradeLevel = 0
+        allowRaw = true
+        disarmWatchdog()
         // 灯的归属要看得宽一点：多摄机器上灯挂在**其中一颗**（通常是逻辑主摄）身上，
         // 我们正在用的这颗可能是隐藏 id 的物理子头，它的 characteristics 里根本没有
         // FLASH_INFO_AVAILABLE。只要同一朝向里有一颗报了"有灯"，这一面就按有灯算。
@@ -633,6 +674,7 @@ class CamEngine(private val ctx: Context) {
         // 用户只能看着它烧电。这是最不能漏的一步。
         torchOn = false
         lightViaTorch = false
+        disarmWatchdog()
         runCatching { session?.close() }
         session = null
         runCatching { reader?.close() }
@@ -698,7 +740,7 @@ class CamEngine(private val ctx: Context) {
         runCatching { rawReader?.close() }
         rawReader = null
         rawStreamSize = null
-        val rawPair = if (rawEnabled) rawSpec(lens) else null
+        val rawPair = if (rawEnabled && allowRaw) rawSpec(lens) else null
         if (rawPair != null) {
             val rs = rawPair.second
             rawCharId = rawPair.first
@@ -765,6 +807,8 @@ class CamEngine(private val ctx: Context) {
                 if (boundPhysical != null) fallbackFactor = 1f
                 awaitingFirstFrame = true
                 firstFrameAt = System.currentTimeMillis()
+                sawResult = false
+                armWatchdog(g, surface, previewSize, captureSize)
                 applyRepeating()
                 lastCaptureSize = captureSize
                 onCaptureSize?.invoke(captureSize)
@@ -845,6 +889,99 @@ class CamEngine(private val ctx: Context) {
             .filter { it.width.toLong() * it.height <= 14_000_000L }
             .filter { abs(it.width.toFloat() / it.height - want) / want < 0.03f }
             .maxByOrNull { it.width.toLong() * it.height }
+    }
+
+    // ================================================================ 首帧看门狗
+
+    /**
+     * 会话建立成功、但一帧都不来 —— 这类故障 configure 阶段完全看不出来。
+     *
+     * 现场症状就是"打开相机界面没有画面"：权限给了，日志里还写着「会话就绪」，
+     * 屏幕上从第一秒到用户退出都是同一块黑玻璃，也没有任何报错。多摄机型上很常见，
+     * 成因通常是下面三种之一，而且它们都只在**部分机型**上触发：
+     *
+     *  1. **高像素档抢走了 sensor 读出模式**。默认"最高"档会选到 200MP 那一级
+     *     （`getHighResolutionOutputSizes` 并进来的），HAL 接受这个组合、把 sensor
+     *     切到全像素读出，但那条模式根本喂不动预览流；
+     *  2. **绑了物理子相机**。`setPhysicalCameraId` 之后 configure 成功、帧不流，
+     *     是几家国产多摄 HAL 都出现过的行为；
+     *  3. **RAW 多挂一路输出**。某些 HAL 在"预览 + JPEG + RAW"三路时会静默短路。
+     *
+     * 所以这里不只是超时报错，而是按上面三种成因**从后往前拆**，每拆一档重建一次
+     * 会话：不挂 RAW → 不绑子相机 → 退到常规像素档。三档都不行才报错，让用户看到
+     * 到底发生了什么，而不是对着一块黑屏猜。
+     */
+    private fun armWatchdog(g: Int, surface: Surface, previewSize: Size, captureSize: Size) {
+        disarmWatchdog()
+        val r = Runnable { onWatchdogTimeout(g, surface, previewSize, captureSize) }
+        watchdog = r
+        handler.postDelayed(r, FIRST_FRAME_TIMEOUT_MS)
+    }
+
+    private fun disarmWatchdog() {
+        watchdog?.let { handler.removeCallbacks(it) }
+        watchdog = null
+    }
+
+    private fun onWatchdogTimeout(g: Int, surface: Surface, previewSize: Size, captureSize: Size) {
+        watchdog = null
+        if (g != gen) return
+        if (sawResult) return
+        Diagnostics.log(
+            "cam",
+            "取景 ${FIRST_FRAME_TIMEOUT_MS} ms 无任何帧：档位=$degradeLevel " +
+                "绑定=${boundPhysical ?: "无"} 拍照=${captureSize.width}x${captureSize.height} " +
+                "RAW=${rawReader != null} 预览=${previewSize.width}x${previewSize.height}"
+        )
+        if (degradeLevel >= MAX_DEGRADE) {
+            onError?.invoke("相机没有画面输出（已依次尝试关闭 RAW、退回逻辑相机与常规像素档）")
+            return
+        }
+        val level = degradeLevel
+        degradeLevel++
+        gen++
+        val ng = gen
+        closeSession()
+        when (level) {
+            0 -> {
+                allowRaw = false
+                Diagnostics.log("cam", "降级 ①：本次会话不挂 RAW 输出")
+                createSession(surface, previewSize, captureSize, ng, 0)
+            }
+            1 -> {
+                allowRaw = false
+                if (boundPhysical != null) {
+                    boundPhysical = null
+                    fallbackFactor = lens?.intrinsicZoom ?: 1f
+                    Diagnostics.log("cam", "降级 ②：不绑物理子相机，改用逻辑相机 + 变焦比补倍率")
+                } else {
+                    Diagnostics.log("cam", "降级 ②：本来没绑子相机，保持逻辑相机")
+                }
+                createSession(surface, previewSize, captureSize, ng, 0)
+            }
+            else -> {
+                val smaller = fallbackCaptureSize(captureSize) ?: regularCaptureSize(captureSize)
+                Diagnostics.log("cam", "降级 ③：拍照档退到 ${smaller.width}x${smaller.height}")
+                lastCaptureSize = smaller
+                onCaptureSize?.invoke(smaller)
+                createSession(surface, previewSize, smaller, ng, 0)
+            }
+        }
+    }
+
+    /**
+     * 与 [fallbackCaptureSize] 的区别：那个只在**高于** 14 MP 时才给退路，
+     * 这个方法不管当前多大，都从这颗镜头的 JPEG 尺寸里挑一档"预览与拍照能同时开"
+     * 的常规尺寸（≤13 MP）。降级第三档用它，避免"已经不算大"时无档可降。
+     */
+    private fun regularCaptureSize(current: Size): Size {
+        val pool = lens?.jpegSizes.orEmpty().filter { it.width > 0 && it.height > 0 }
+        val want = aspect
+        val fit = pool.filter { it.width.toLong() * it.height <= 13_000_000L }
+        return fit.filter { abs(it.width.toFloat() / it.height - want) / want < 0.03f }
+            .maxByOrNull { it.width.toLong() * it.height }
+            ?: fit.maxByOrNull { it.width.toLong() * it.height }
+            ?: current
     }
 
     /**
@@ -1029,6 +1166,11 @@ class CamEngine(private val ctx: Context) {
     }
 
     private fun onResult(result: CaptureResult) {
+        if (!sawResult) {
+            sawResult = true
+            disarmWatchdog()
+            Diagnostics.log("cam", "取景首帧 ${System.currentTimeMillis() - firstFrameAt} ms")
+        }
         if (awaitingFirstFrame) {
             val state = result.get(CaptureResult.CONTROL_AWB_STATE)
             val converged = state == null || state == CaptureResult.CONTROL_AWB_STATE_CONVERGED
