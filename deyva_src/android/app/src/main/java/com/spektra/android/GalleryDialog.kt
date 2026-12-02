@@ -180,10 +180,18 @@ private suspend fun importToAlbum(ctx: Context, uris: List<Uri>): Pair<Int, Int>
                 }
                 val out = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     ?: error("insert 返回空")
-                resolver.openInputStream(u)?.use { ins ->
-                    resolver.openOutputStream(out)?.use { os -> ins.copyTo(os, 64 * 1024) }
-                        ?: error("打不开输出流")
-                } ?: error("打不开源文件")
+                // 复制失败时先把这条占位删掉：IS_PENDING=1 的行别的应用看不见，
+                // 用户也删不掉，攒多了就是一堆永远占着名字的幽灵条目。
+                val copied = runCatching {
+                    resolver.openInputStream(u)?.use { ins ->
+                        resolver.openOutputStream(out)?.use { os -> ins.copyTo(os, 64 * 1024) }
+                            ?: error("打不开输出流")
+                    } ?: error("打不开源文件")
+                }
+                if (copied.isFailure) {
+                    if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(out, null, null) }
+                }
+                copied.getOrThrow()
                 if (Build.VERSION.SDK_INT >= 29) {
                     values.clear()
                     values.put(MediaStore.Images.Media.IS_PENDING, 0)

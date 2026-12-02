@@ -838,7 +838,12 @@ object Exporter {
                 }
                 val resolver = ctx.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false to ext
-                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false to ext
+                // 流打不开就提前返回了，catch 分支管不到 —— 那行 IS_PENDING=1 的占位
+                // 会永远留在相册里（别的应用看不见，用户也删不掉），必须自己清掉。
+                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: run {
+                    if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
+                    return false to ext
+                }
                 if (Build.VERSION.SDK_INT >= 29) {
                     values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
@@ -924,7 +929,10 @@ object Exporter {
                 }
                 val resolver = ctx.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: run {
+                    if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
+                    return false
+                }
                 if (Build.VERSION.SDK_INT >= 29) {
                     values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)

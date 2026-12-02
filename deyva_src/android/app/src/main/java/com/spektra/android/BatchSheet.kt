@@ -137,8 +137,13 @@ fun saveJpegToGallery(ctx: Context, bmp: Bitmap, name: String): Boolean {
     val resolver = ctx.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
     return try {
-        resolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            ?: return false
+        // 不用 `?: return false`：那样会跳过下面的清理，在相册里留下一个
+        // IS_PENDING=1 的空条目（别的应用看不见，永远清不掉）。
+        val out = resolver.openOutputStream(uri) ?: error("无法打开相册写入流")
+        // compress 返回 false = 编码失败，文件是空的。以前这里不看返回值，
+        // 只要流拿到了就报成功，用户会在相册里找到一张打不开的图。
+        val encoded = out.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        if (!encoded) error("JPEG 编码失败")
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)

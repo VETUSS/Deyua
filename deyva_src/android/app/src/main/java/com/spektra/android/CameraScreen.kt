@@ -3149,7 +3149,16 @@ private fun mirrorToGallery(ctx: Context, bytes: ByteArray, ext: String, ts: Lon
             }
             val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                // 写不进去就别把 IS_PENDING 置 0：那样相册里会多出一张 0 字节的
+                // 可见空图（比留一个隐藏占位还糟）。写失败直接删掉这一行。
+                val okWrite = runCatching {
+                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        ?: error("相册写入流打不开")
+                }.isSuccess
+                if (!okWrite) {
+                    runCatching { ctx.contentResolver.delete(uri, null, null) }
+                    error("相册写入失败")
+                }
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 ctx.contentResolver.update(uri, values, null, null)
@@ -3187,7 +3196,16 @@ private fun mirrorRaw(ctx: Context, bytes: ByteArray, ts: Long) {
             }
             val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                // 写不进去就别把 IS_PENDING 置 0：那样相册里会多出一张 0 字节的
+                // 可见空图（比留一个隐藏占位还糟）。写失败直接删掉这一行。
+                val okWrite = runCatching {
+                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        ?: error("相册写入流打不开")
+                }.isSuccess
+                if (!okWrite) {
+                    runCatching { ctx.contentResolver.delete(uri, null, null) }
+                    error("相册写入失败")
+                }
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 ctx.contentResolver.update(uri, values, null, null)

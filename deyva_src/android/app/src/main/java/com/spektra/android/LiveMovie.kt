@@ -939,8 +939,12 @@ object LiveMovie {
         }
         val resolver = ctx.contentResolver
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        // 复制失败要删掉刚建的占位：IS_PENDING=1 的行在相册里不可见也删不掉。
         resolver.openOutputStream(uri)?.use { os -> file.inputStream().use { it.copyTo(os, 128 * 1024) } }
-            ?: return null
+            ?: run {
+                if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
         if (Build.VERSION.SDK_INT >= 29) {
             values.clear(); values.put(MediaStore.Video.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -976,7 +980,10 @@ object LiveMovie {
         }
         val resolver = ctx.contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-        resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return null
+        resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: run {
+            if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
+            return null
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)

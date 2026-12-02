@@ -781,7 +781,14 @@ class CamEngine(private val ctx: Context) {
                 fallbackFactor = 1f
             }
         } else {
-            fallbackFactor = 1f
+            // 没绑子相机 = 画面来自逻辑相机。这颗镜头**本该绑定却绑不上**（configure
+            // 被拒退回、或首帧看门狗降级②）时，必须用数字变焦补上它的倍率：否则界面
+            // 写着 3×、画面是广角，连 isDegraded 那行"裁切放大"也不会亮。
+            // 本来就不需要绑定的镜头（独摄机型，physicalId 为空）倍率就是 1。
+            //
+            // 这一段以前无条件写 1f，把上面 openLens 与"绑定失败"分支刚算好的倍率
+            // 又抹掉了 —— 降级②和 configure 退回这两条路上，长焦都会静默变广角。
+            fallbackFactor = if (lens?.bindable == true) (lens?.intrinsicZoom ?: 1f) else 1f
         }
         configs += pv
         configs += cap
@@ -952,7 +959,8 @@ class CamEngine(private val ctx: Context) {
                 allowRaw = false
                 if (boundPhysical != null) {
                     boundPhysical = null
-                    fallbackFactor = lens?.intrinsicZoom ?: 1f
+                    // 倍率不在这里设：createSession 的"没绑子相机"分支会按
+                    // lens.bindable 取 intrinsicZoom，在这里设会被它紧接着覆盖。
                     Diagnostics.log("cam", "降级 ②：不绑物理子相机，改用逻辑相机 + 变焦比补倍率")
                 } else {
                     Diagnostics.log("cam", "降级 ②：本来没绑子相机，保持逻辑相机")
@@ -1170,6 +1178,18 @@ class CamEngine(private val ctx: Context) {
             sawResult = true
             disarmWatchdog()
             Diagnostics.log("cam", "取景首帧 ${System.currentTimeMillis() - firstFrameAt} ms")
+            // 降级成功了，但用户不可能去看日志：画面为什么"变了"必须当面说一句。
+            // 这里只描述**实际发生的事**（而不是档位编号）：没挂 RAW 就说没挂 RAW，
+            // 退回逻辑相机就说裁切放大，别让用户对着 3× 的广角画面猜。
+            if (degradeLevel > 0) {
+                val notes = mutableListOf<String>()
+                if (rawEnabled && !allowRaw) notes += "本次未启用 RAW"
+                if (lens?.bindable == true && boundPhysical == null) notes += "裁切放大"
+                if (degradeLevel >= MAX_DEGRADE) notes += "常规像素档"
+                onError?.invoke(
+                    "取景已恢复" + if (notes.isEmpty()) "" else "（${notes.joinToString("、")}）"
+                )
+            }
         }
         if (awaitingFirstFrame) {
             val state = result.get(CaptureResult.CONTROL_AWB_STATE)
