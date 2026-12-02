@@ -2573,7 +2573,14 @@ fun SpektraScreen(
                     // 换了照片，上一张的取景位置没有意义：回到居中、不放大
                     osCropCx = 0.5f; osCropCy = 0.5f; osZoom = 1f
                     setStep(0, true, false)
-                    status = "已导入 ${sourceW}×${sourceH}，正在冲洗…"
+                    // r171.9.10：RAW 按本机预算缩过的时候，把这句写明「原图多少」。
+                    // 只报一个比相机小的数字，用户会当成缺陷报上来（"提示分辨率低"），
+                    // 而实际上这是堆与单块缓冲的硬上限，不是解码出错。
+                    status = if (rawInfo != null &&
+                        nativeW.toLong() * nativeH > sourceW.toLong() * sourceH * 101 / 100)
+                        "已导入 ${sourceW}×${sourceH}，正在冲洗…（原图 ${nativeW}×${nativeH}，按本机内存缩放）"
+                    else
+                        "已导入 ${sourceW}×${sourceH}，正在冲洗…"
                     val b = renderWithHeal(eng, s, "import")
                     // 失败时保留上一帧，不要把画面清空成转圈（转圈会让人以为整个 App 挂了）
                     if (b != null) {
@@ -4927,7 +4934,14 @@ fun SpektraScreen(
                                             // 而主图已经过 DI 视图，两者的"纸白/趾部"参照完全不同，
                                             // 查表算出来的增益是错的（会把高光推成一片白）。DI 本来
                                             // 就是给调色用的平扫，不叠高光恢复才是对的。
-                                            if (photoIsRaw && !diActive) {
+                                            // [r171.11] 双帧导出要同时在堆上放两份全幅 rgba16
+                                            // （每份 8 B/px）。源图放到原生分辨率以后，36.7 MP 的两帧
+                                            // 是 588 MB，超过 512 MB 的堆上限 —— 那不是在"省内存"，
+                                            // 是必然 OOM。装不下就只出单帧：HDR 仍然可用（引擎单帧
+                                            // 合成增益图），少的是那三档高光，而不是整张导出失败。
+                                            val hdrFrameFits = out16.px.size.toLong() * 2L * 2L <=
+                                                Runtime.getRuntime().maxMemory() * 0.85
+                                            if (photoIsRaw && !diActive && hdrFrameFits) {
                                                 val pe0 = printExposure
                                                 val pe1 = (pe0 * 8f).coerceIn(0.05f, 20f)
                                                 evStep = Math.log((pe1 / pe0).toDouble()) / Math.log(2.0)
@@ -4957,8 +4971,12 @@ fun SpektraScreen(
                                                 }
                                             } else {
                                                 Diagnostics.log("export",
-                                                    if (diActive) "HDR 单帧：数字中间片是平扫母版，不叠高光恢复"
-                                                    else "HDR 单帧：输入不是 RAW，没有超出纸白的余量可读")
+                                                    when {
+                                                        diActive -> "HDR 单帧：数字中间片是平扫母版，不叠高光恢复"
+                                                        !hdrFrameFits -> "HDR 单帧：全幅 ${out16.w}×${out16.h} 放不下两份 16 bit 帧" +
+                                                            "（堆 ${Runtime.getRuntime().maxMemory() / 1048576} MiB），只出单帧增益图"
+                                                        else -> "HDR 单帧：输入不是 RAW，没有超出纸白的余量可读"
+                                                    })
                                             }
                                             // [r33] 高光帧也要过同一套调色。它是同一张负片、同一台
                                             // 放大机印的，只是曝光多三档 —— 扫描之后的调色当然要一致。
@@ -5980,11 +5998,13 @@ private fun importRaw(ctx: Context, uri: Uri, eng: SpektraEngine): RawImport? {
         // 先只读头：机型/解码器写日志，同时也让「这一档 ARW 到底走哪个解码器」
         // 在真机日志里可查（A7 V 的 Compressed 需要 sony_arw6_load_raw 补丁）。
         val probe = eng.rawProbe(f.absolutePath)
-        val workPixels = GpuBudget.workPixels(eng, Runtime.getRuntime().maxMemory())
+        val heapBytes = Runtime.getRuntime().maxMemory()
+        val workPixels = GpuBudget.workPixels(eng, heapBytes)
         Diagnostics.log(
             "import",
             "RAW 头：${probe ?: "探测失败"}；设备预算 ${workPixels / 1_000_000} MP" +
                 "（约 ${GpuBudget.estimateEdge(workPixels)} 长边 @3:2），" +
+                "堆 ${heapBytes / 1048576} MiB（渲染可占 ${GpuBudget.heapBudgetPx(heapBytes) / 1_000_000} MP），" +
                 "SSBO ${eng.maxStorageBufferRange / 1048576} MiB"
         )
 

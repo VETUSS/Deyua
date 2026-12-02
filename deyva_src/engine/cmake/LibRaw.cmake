@@ -29,6 +29,19 @@ endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(spk_libraw PRIVATE -w)
 endif()
+
+# [r171.10] AHD 去马赛克是解码里最贵的一段。LibRaw 只有在 _OPENMP 定义时才会
+# 把分块（ahd_demosaic.cpp 的 `#pragma omp parallel for`）和色变换
+# （postprocessing_aux.cpp）并行化；此前没有 -fopenmp，33MP 的 ARW 光去马赛克
+# 就吃掉 3 秒级的时间，而 8 核手机一直只用了一个核。
+#
+# 结果与单线程逐位一致：AHD 的分块互不重叠，色变换按行拆分，都与线程数无关。
+# libomp 用 -static-openmp 静态链进去，APK 里不会多一个 .so。
+# 只在 Clang（Android NDK）上开：桌面用 MSVC/MinGW，-static-openmp 在 GCC 上不存在。
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(spk_libraw PRIVATE -fopenmp)
+    target_link_options(spk_libraw INTERFACE -fopenmp -static-openmp)
+endif()
 # Select the LGPL-2.1 option offered by the LibRaw dual license.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/third-party/LibRaw")
 foreach(notice LICENSE.LGPL COPYRIGHT)

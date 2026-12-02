@@ -13,10 +13,11 @@ import kotlin.math.sqrt
 // SSBO；超过上限的 dispatch 在 Adreno 上不只是报错，而是直接把 VkDevice 弄丢
 // （之后连小图都渲不出来，必须重建引擎）。
 //
-// [r40] 三条约束取小：
+// [r40] 四条约束取小：
 //  1. GPU 单块缓冲 —— 硬上限，超了不是慢，是崩；
-//  2. Java 堆 —— 渲染结果要落成 Frame16（8 B/px）再转 Bitmap（4 B/px）；
-//  3. 用户选的导出台阶 —— 比源图小就直接按那个尺寸渲染，不做「先渲全幅再缩」。
+//  2. Java 堆 —— 渲染结果要落成 Frame16（rgba16，8 B/px，见 HEAP_BYTES_PER_PX）；
+//  3. 单帧写入上限 —— 2^24 像素，越过的行驱动永不写入（r171.11 实测）；
+//  4. 用户选的导出台阶 —— 比源图小就直接按那个尺寸渲染，不做「先渲全幅再缩」。
 //
 // [r40.2] 第 1 条以前直接读 `capabilities.backend.max_storage_buffer_range`，
 // 这是一个**假数**：Adreno 830 报 2147483647（2 GiB），那是 32 位类型的钳位，
@@ -39,8 +40,48 @@ object GpuBudget {
     /** 平面：3 通道 × float32。 */
     const val BYTES_PER_PX = 12.0
 
-    /** Frame16（rgba16，8 B/px）+ ARGB_8888 Bitmap（4 B/px）。 */
-    private const val HEAP_BYTES_PER_PX = 12.0
+    /**
+     * 渲染结果在 **Java 堆**上每像素占多少。
+     *
+     * r171.11 从 12 B 改成 8 B，并给 heapBudgetPx 提高到 65%：
+     *  · 只有 `Frame16.px`（rgba16 交错 → 8 B/px）真的在 Java 堆上；
+     *  · `Bitmap` 的像素自 Android 8 起就在 **native** 分配（NativeAllocationRegistry），
+     *    不再吃 `Runtime.maxMemory()`。旧模型把它按 4 B/px 算进来，等于每张图
+     *    白白让掉三分之一的可用分辨率；
+     *  · `Frame16.convert` 里那条整幅 IntArray（又一个 4 B/px）已经改成按行带写，
+     *    也不再计入。
+     *
+     * 36.7 MP 的 ARW 因此需要 294 MB 堆：512 MB 上限（largeHeap）的 57%。
+     */
+    private const val HEAP_BYTES_PER_PX = 8.0
+
+    /** 堆里只给渲染结果留这么多比例，其余留给 Compose、缩略图与 JPEG 编码。 */
+    private const val HEAP_SHARE = 0.65
+
+    /**
+     * **一帧最多能完整写入多少像素。**
+     *
+     * 实测边界是 2^24 = 16,777,216 像素，精确到行：四组互不相干的导出都在同一个
+     * 线性下标处断掉，断点以上的行恒 0（dispatch 返回成功，显存从未被写）：
+     *
+     *  | 帧尺寸        | 像素数    | 空行/总行 | 有内容的行数 | 断点像素   |
+     *  |---------------|-----------|-----------|--------------|------------|
+     *  | 6073×4051     | 24.6 MP   | 1288/4051 | 2763         | ≈16.78 M   |
+     *  | 6060×4042     | 24.5 MP   | 1273/4042 | 2769         | 16,780,140 |
+     *  | 6478×4321     | 28.0 MP   | 1731/4321 | 2590         | 16,778,020 |
+     *  | 7028×4688     | 33.0 MP   | 2300/4688 | 2388         | 16,782,864 |
+     *
+     * 它不是分块大小的问题：把 `kMaxChunkPx` 从 256 K 改成 128 K（94 块 → 187 块）
+     * 之后空行数**一个都没变**（1273/4042），也不是 `max_storage_buffer_range`
+     * （这颗 Adreno 报 2047 MiB，那是 32 位钳位）。原因是驱动只有 24 位的全局
+     * 下标：第 2^24 个线程之后写的东西落不下来。
+     *
+     * 这条在已发布的 r171.9.11 上同样存在（1288/4051），所以它不是这一版引入的；
+     * 区别只是现在**在渲染之前**就按它算账，不再先花两次 30 秒渲出一张半幅图。
+     *
+     * 留 0.4% 余量：边界是 16,777,216，取 16,700,000 让长边折算不会刚好压在线上。
+     */
+    private const val RENDER_PX_CEILING = 16_700_000L
 
     /**
      * 片边画布相对帧面积的倍率，拿不到布局时用它兜底。
@@ -151,17 +192,24 @@ object GpuBudget {
     /**
      * 导入时最多解多少像素。
      *
-     * 取「GPU 装得下」与「堆放得下渲染结果」的较小者。这个值超过相机原生
-     * 像素时，调用方不做缩放 —— 那时 `full` 档就是原生分辨率。
+     * 取「GPU 装得下」与「堆放得下」的较小者。**这里不再套 RENDER_PX_CEILING**：
+     * 那条上限是「一帧渲染能写全多少」，与「源图能不能解到原生」是两件事。
+     * 源图越大，导出的降采样质量越好（引擎从原生源重采样到 16.7 MP 的画布），
+     * 而且 headroom 解码（保留 >1.0 高光）要求不缩放，套上渲染上限反而会把
+     * 33 MP 的 ARW 挡在 headroom 之外。
      *
      * 单位是**像素**而不是长边：同样 3800 长边，3:2 是 9.6 MP、4:3 是 10.8 MP，
      * 差 12%。比例要等 RAW 头读出来才知道，所以换算成长边这一步放在 native 侧做。
      */
     fun workPixels(engine: SpektraEngine, heapBytes: Long): Long {
         val pxGpu = maxRenderPixels(engine, 1.0)
-        val pxHeap = (heapBytes * 0.55 / HEAP_BYTES_PER_PX).toLong()
-        return min(pxGpu, pxHeap).coerceAtLeast(1L)
+        val pxHeap = heapBudgetPx(heapBytes)
+        return minOf(pxGpu, pxHeap).coerceAtLeast(1L)
     }
+
+    /** Java 堆最多能容纳多少像素的渲染结果（rgba16，8 B/px）。 */
+    fun heapBudgetPx(heapBytes: Long): Long =
+        (heapBytes * HEAP_SHARE / HEAP_BYTES_PER_PX).toLong().coerceAtLeast(1L)
 
     /** 给日志看的一个长边估计（按 3:2 折算，只用于人读）。 */
     fun estimateEdge(pixels: Long): Int =
@@ -185,6 +233,7 @@ object GpuBudget {
         kept: Double,
         overscanArea: Double,
         targetEdge: Int,
+        heapBytes: Long = Runtime.getRuntime().maxMemory(),
     ): ExportPlan? {
         if (srcW <= 0 || srcH <= 0) return null
         val area = if (overscanArea > 1.0) overscanArea else 1.0
@@ -196,12 +245,20 @@ object GpuBudget {
         val framePx = srcPx * (if (kept in 0.0..1.0) kept else 1.0)
         val canvasPx = framePx * area
 
-        // 两条上限取小，单位都是**画布**像素：
+        // 四条上限取小，单位都是**画布**像素：
         //  · 机体上限（驱动值 ∩ 实测死线）；
+        //  · Java 堆上限（rgba16 渲染结果是 8 B/px，全在堆上）—— 少了这一条，
+        //    源图超过堆预算时 full 会直接 OOM，而不是降一档出图；
+        //  · 单帧写入上限（2^24 像素，见 RENDER_PX_CEILING）—— 越过它的行
+        //    从来不会被写，以前靠渲染后的自愈去发现，等于先交 60 秒学费；
         //  · 画布不许比原片更大 —— 片边不该让成品比相机原片还大。
         val capDevicePx = usableRangeBytes(engine) / BYTES_PER_PX
-        val capByDevice = capDevicePx < srcPx
-        val capPx = if (capByDevice) capDevicePx else srcPx
+        val capHeapPx = heapBudgetPx(heapBytes).toDouble()
+        val capFramePx = RENDER_PX_CEILING.toDouble()
+        val capByFrame = capFramePx < capHeapPx && capFramePx < capDevicePx && capFramePx < srcPx
+        val capByHeap = !capByFrame && capHeapPx < capDevicePx && capHeapPx < srcPx
+        val capByDevice = !capByFrame && !capByHeap && capDevicePx < srcPx
+        val capPx = minOf(capDevicePx, capHeapPx, srcPx, capFramePx)
         val budget = capPx * BYTES_PER_PX
 
         val frameBytes = canvasPx * BYTES_PER_PX
@@ -217,7 +274,18 @@ object GpuBudget {
 
         val note = if (overBudget) {
             val loss = (1.0 - edge / longEdge) * 100.0
-            if (capByDevice) {
+            if (capByFrame) {
+                "这颗 GPU 单帧最多能完整写入 ${"%.1f".format(capFramePx / 1e6)} MP" +
+                    "（实测边界 2^24 像素，越过的行永不写入）；" +
+                    "全尺寸画布 ${"%.1f".format(canvasPx / 1e6)} MP，本次按 $edge 长边出图" +
+                    "（少 ${"%.1f".format(loss)}% 线性分辨率）"
+            } else if (capByHeap) {
+                val needMiB = canvasPx * HEAP_BYTES_PER_PX / 1048576.0
+                val capMiB = capHeapPx * HEAP_BYTES_PER_PX / 1048576.0
+                "全分辨率需要 ${"%.0f".format(needMiB)} MiB 渲染缓冲，本机堆上限 " +
+                    "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
+                    "（少 ${"%.1f".format(loss)}% 线性分辨率）"
+            } else if (capByDevice) {
                 val needMiB = frameBytes / 1048576.0
                 val capMiB = budget / 1048576.0
                 "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机安全上限 " +

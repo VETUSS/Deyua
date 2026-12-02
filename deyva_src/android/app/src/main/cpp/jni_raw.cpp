@@ -20,16 +20,43 @@
 //   4) 降采样**之前**裁掉右/下的光学黑遮罩边（LibRaw 未收录机型会把整帧
 //      传感器连同遮罩一起 demosaic，就是导出图右边/底部那条黑边）。
 #include <jni.h>
+#include <android/log.h>
 #include <libraw/libraw.h>
 #include "lens_correct.hpp"
 #include "raw_black.hpp"
 
-// 镜头校正日志：JNI 层不引入 Diagnostics，直接写 stderr（logcat 可见）。
-static inline void lens_log(const char* m) { std::fprintf(stderr, "lens: %s\n", m); }
+// 镜头校正日志：JNI 层不引入 Diagnostics，直接写 logcat。
+// 注意 stderr 在安卓应用进程里**不会**进 logcat（被丢到 /dev/null），
+// r171.9 的 lens_log 用 fprintf 写了很久，一条都没看见过。
+static inline void lens_log(const char* m) {
+    __android_log_print(ANDROID_LOG_INFO, "SpektraRaw", "%s", m);
+}
+
+/**
+ * 解码耗时账本。导入慢的时候只有这一行能说明时间到底花在哪一段：
+ * LibRaw 内部的 unpack / process 是黑箱，jni 这一侧的裁边、缩图、黑电平、
+ * 镜头校正每一步都是整幅 float 的遍历，加起来往往和去马赛克同一量级。
+ * 只在导入时打印一次，不进热路径。
+ */
+using PerfClock = std::chrono::steady_clock;
+static inline double perf_ms(PerfClock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(PerfClock::now() - t0).count();
+}
+static inline void perf_log(const char* fmt, ...) {
+    char buf[768];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "SpektraRaw", "%s", buf);
+}
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -100,6 +127,13 @@ static std::uint64_t available_ram_bytes() {
  *
  * 目标像素 (x,y) 覆盖源图的一个矩形区间，对区间内所有源像素取均值。整数边界
  * 保证不重不漏，也不会像 2 的幂 box 那样把 7168 直接砍成 3584。
+ *
+ * [r171.10] 两处提速，滤波核一个字没动：
+ *  1) 边界只跟 x/y 有关，先算成表。原来每个输出像素要做两次 int64 除法
+ *     （`x*ow/nw`），24 MP 输出就是 4800 万次除法，ARM 上一次 20~40 周期，
+ *     单这一项就够几百毫秒；
+ *  2) 每个输出像素只读自己的那几行，天然可以按行切开并行 —— 分块互不重叠，
+ *     结果与线程数无关。
  */
 static void box_downsample_into(const std::vector<float>& src, std::uint32_t sw, std::uint32_t sh,
                                 std::vector<float>& dst, std::uint32_t& dw, std::uint32_t& dh,
@@ -112,34 +146,42 @@ static void box_downsample_into(const std::vector<float>& src, std::uint32_t sw,
     const int nh = std::max(1, static_cast<int>(std::lround(sh * s)));
     if (nw == static_cast<int>(sw) && nh == static_cast<int>(sh)) return;
 
-    dst.resize(static_cast<std::size_t>(nw) * nh * 3);
     const int ow = static_cast<int>(sw);
     const int oh = static_cast<int>(sh);
+    std::vector<int> xb(static_cast<std::size_t>(nw) + 1);
+    std::vector<int> yb(static_cast<std::size_t>(nh) + 1);
+    for (int x = 0; x <= nw; ++x)
+        xb[x] = std::min(static_cast<int>(static_cast<std::int64_t>(x) * ow / nw), ow);
+    for (int y = 0; y <= nh; ++y)
+        yb[y] = std::min(static_cast<int>(static_cast<std::int64_t>(y) * oh / nh), oh);
+    // 空区间（缩小比例极不均匀时可能出现）按 1 像素兜底，和原实现的 sy1=sx1=+1 一致。
+    for (int x = 0; x < nw; ++x) if (xb[x + 1] <= xb[x]) xb[x + 1] = std::min(xb[x] + 1, ow);
+    for (int y = 0; y < nh; ++y) if (yb[y + 1] <= yb[y]) yb[y + 1] = std::min(yb[y] + 1, oh);
+
+    dst.resize(static_cast<std::size_t>(nw) * nh * 3);
+    float* out = dst.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int y = 0; y < nh; ++y) {
-        const int sy0 = static_cast<int>(static_cast<std::int64_t>(y) * oh / nh);
-        int sy1 = static_cast<int>(static_cast<std::int64_t>(y + 1) * oh / nh);
-        if (sy1 <= sy0) sy1 = sy0 + 1;
-        if (sy1 > oh) sy1 = oh;
-        float* out_row = dst.data() + static_cast<std::size_t>(y) * nw * 3;
+        const int sy0 = yb[y], sy1 = yb[y + 1];
+        float* out_row = out + static_cast<std::size_t>(y) * nw * 3;
         for (int x = 0; x < nw; ++x) {
-            const int sx0 = static_cast<int>(static_cast<std::int64_t>(x) * ow / nw);
-            int sx1 = static_cast<int>(static_cast<std::int64_t>(x + 1) * ow / nw);
-            if (sx1 <= sx0) sx1 = sx0 + 1;
-            if (sx1 > ow) sx1 = ow;
-            double r = 0.0, g = 0.0, b = 0.0;
-            int cnt = 0;
+            const int sx0 = xb[x], sx1 = xb[x + 1];
+            float r = 0.0f, g = 0.0f, b = 0.0f;
             for (int sy = sy0; sy < sy1; ++sy) {
                 const float* row = src.data() + static_cast<std::size_t>(sy) * ow * 3;
                 for (int sx = sx0; sx < sx1; ++sx) {
                     const float* p = row + static_cast<std::size_t>(sx) * 3;
-                    r += p[0]; g += p[1]; b += p[2]; ++cnt;
+                    r += p[0]; g += p[1]; b += p[2];
                 }
             }
-            const float inv = cnt ? static_cast<float>(1.0 / static_cast<double>(cnt)) : 0.0f;
+            const int cnt = (sx1 - sx0) * (sy1 - sy0);
+            const float inv = cnt > 0 ? 1.0f / static_cast<float>(cnt) : 0.0f;
             float* o = out_row + static_cast<std::size_t>(x) * 3;
-            o[0] = static_cast<float>(r * inv);
-            o[1] = static_cast<float>(g * inv);
-            o[2] = static_cast<float>(b * inv);
+            o[0] = r * inv;
+            o[1] = g * inv;
+            o[2] = b * inv;
         }
     }
     dw = static_cast<std::uint32_t>(nw);
@@ -296,6 +338,13 @@ struct DecodedPhoto {
     std::uint32_t frame_w = 0, frame_h = 0;    // LibRaw 报的帧尺寸
     std::uint32_t cut_x = 0, cut_y = 0;
     bool full_decode = false;
+    /// 这一次走的是 headroom（保留 >1.0 高光）还是 compatible16。
+    bool headroom = false;
+    double headroom_try_ms = 0.0;
+    std::string headroom_error;
+    // 各段耗时，只给 rawperf 日志用（见 perf_log）。
+    spk::io::RawDecodeTimings libraw;
+    double trim_ms = 0.0, thumb_ms = 0.0, down_ms = 0.0;
 };
 
 /**
@@ -330,8 +379,33 @@ static bool decode_photo(const std::filesystem::path& src, std::uint64_t max_pix
     const bool full_decode = !huge && ram_ok;
 
     spk::io::DecodedRaw raw;
-    const unsigned decode_limit = full_decode ? 0u : kLegacyEdge;
-    if (!spk::io::decode_raw_scaled(src, decode_limit, raw, err)) return false;
+    // [r171.11] 先试 headroom 解码：它跳过 LibRaw 的 uint16 截断，把 >1.0 的
+    // 高光留在浮点里，之后引擎的胶片曲线才有东西可以做滚降。与 compatible16
+    // 在 ≤1.0 区间同源（同一 pre_mul、同一 rgb_cam、同一 identity gamma），所以
+    // 亮度不会整体跳，只是灯、天空、反光不再是一片死白。
+    //
+    // 只在「全尺寸解码且不需要缩放」时尝试：headroom 路径没有 half_size 支持，
+    // 而它失败的原因（非标准 Bayer、已烘进数据的 WB、非方像素……）都写在
+    // headroom_error 里，随后回退到 compatible16——绝不让一张本来能开的照片
+    // 因为这条新路径而打不开。
+    const std::uint32_t native_edge = hdr.ok ? std::max(hdr.width, hdr.height) : 0;
+    const bool headroom_eligible =
+        full_decode && (max_edge == 0 || native_edge == 0 || max_edge >= native_edge);
+    if (headroom_eligible) {
+        auto ht = PerfClock::now();
+        if (spk::io::decode_raw_headroom(src, raw, out.headroom_error)) {
+            out.headroom = true;
+        } else {
+            raw = spk::io::DecodedRaw{};
+        }
+        out.headroom_try_ms = perf_ms(ht);
+    }
+    if (!out.headroom) {
+        if (!out.headroom_error.empty())
+            perf_log("headroom 不可用，回退 compatible16：%s", out.headroom_error.c_str());
+        const unsigned decode_limit = full_decode ? 0u : kLegacyEdge;
+        if (!spk::io::decode_raw_scaled(src, decode_limit, raw, err)) return false;
+    }
     if (raw.width == 0 || raw.height == 0 || raw.rgb.empty()) {
         err = "RAW output: decoder returned an empty frame";
         return false;
@@ -340,17 +414,28 @@ static bool decode_photo(const std::filesystem::path& src, std::uint64_t max_pix
     out.full_decode = full_decode;
     out.frame_w = hdr.ok ? hdr.raw_width : raw.width;
     out.frame_h = hdr.ok ? hdr.raw_height : raw.height;
+    out.libraw = raw.timings;
 
     // 必须在面积平均**之前**裁：平均会把黑遮罩混进最后一列/行，事后再裁就
     // 再也分不出边界了。
+    auto t = PerfClock::now();
     const MaskedBorderTrim trim = trim_masked_border(raw.rgb, raw.width, raw.height);
+    out.trim_ms = perf_ms(t);
     out.active_w = raw.width;
     out.active_h = raw.height;
     out.cut_x = trim.cut_x;
     out.cut_y = trim.cut_y;
 
+    t = PerfClock::now();
+    if (max_edge > 0)
+        box_downscale(raw.rgb, raw.width, raw.height, max_edge);
+    out.down_ms = perf_ms(t);
+
     if (thumb) {
-        // 小图不能比工作图还大：小目标下按工作长边走，省一次无用的缩小。
+        t = PerfClock::now();
+        // 小图从**工作图**再缩，不从传感器帧缩（r171.10）：1600 长边的小图，
+        // 源图从 36.7 MP 降到 24.6 MP 省掉一次整幅读取，而 1600 那一端仍有
+        // 3.8 倍面积过采样，看不出差别。小图比工作图还大时按工作长边走。
         const unsigned edge = (max_edge > 0 && max_edge < kPreviewEdge) ? max_edge : kPreviewEdge;
         thumb_w = raw.width;
         thumb_h = raw.height;
@@ -361,10 +446,8 @@ static bool decode_photo(const std::filesystem::path& src, std::uint64_t max_pix
             thumb_w = raw.width;
             thumb_h = raw.height;
         }
+        out.thumb_ms = perf_ms(t);
     }
-
-    if (max_edge > 0)
-        box_downscale(raw.rgb, raw.width, raw.height, max_edge);
 
     out.width = raw.width;
     out.height = raw.height;
@@ -442,6 +525,47 @@ Java_com_spektra_android_SpektraEngine_nativeRawProbe(JNIEnv* env, jobject, jstr
 }
 
 /**
+ * 从参数 JSON 里摘掉一个成员（连同相邻的一个逗号）。值可以是对象、数组或标量。
+ *
+ * 存在的理由：`lens_profile` 是**应用自己**从 RAW 标签里读出来的镜头校正数据，
+ * 引擎的参数 schema 是白名单，遇到不认识的键会让整个 spk_open 直接失败
+ * （r171.9.9 真机：Sony ARW 报 "unknown parameter 'lens_profile'"，
+ * 回退系统解码器又解不了 ARW，于是"无法解码所选图片"——一张 RAW 都打不开）。
+ * 校正在 native 侧已经做完，这个键绝不能跟着参数流进引擎。
+ */
+static std::string strip_json_member(const std::string& js, const std::string& key) {
+    static const auto issp = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    };
+    const size_t at = js.find(key);
+    if (at == std::string::npos) return js;
+    const size_t colon = js.find(':', at + key.size());
+    if (colon == std::string::npos) return js;
+    size_t v = colon + 1;
+    while (v < js.size() && issp(js[v])) ++v;
+    size_t end = v;
+    if (v < js.size() && (js[v] == '{' || js[v] == '[')) {
+        int depth = 0;
+        for (; end < js.size(); ++end) {
+            if (js[end] == '{' || js[end] == '[') ++depth;
+            else if ((js[end] == '}' || js[end] == ']') && --depth == 0) { ++end; break; }
+        }
+    } else {
+        while (end < js.size() && js[end] != ',' && js[end] != '}') ++end;
+    }
+    size_t from = at;
+    while (from > 0 && issp(js[from - 1])) --from;
+    if (from > 0 && js[from - 1] == ',') {
+        --from;                              // 常见情形：这个键排在别的成员后面
+    } else {                                 // 键在首位：改吃它后面的那个逗号
+        size_t t = end;
+        while (t < js.size() && issp(js[t])) ++t;
+        if (t < js.size() && js[t] == ',') end = t + 1;
+    }
+    return js.substr(0, from) + js.substr(end);
+}
+
+/**
  * 解码并**直接开成引擎会话**（r40 主路径）。
  *
  * 存在的理由只有一个：45 MP 的 float RGB 是 440 MB。旧路径要把它变成 Java
@@ -464,7 +588,10 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
         return 0;
     }
     try {
+        const auto t_total = PerfClock::now();
+        const auto t_probe = PerfClock::now();
         const RawHeader hdr = probe_header(src);
+        const double probe_ms = perf_ms(t_probe);
         DecodedPhoto photo;
         std::vector<float> thumb;
         std::uint32_t tw = 0, th = 0;
@@ -480,6 +607,7 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
         }
 
         // r171.9：RAW 黑电平回补。先测量再决定，正确解码的文件零改动。
+        auto t = PerfClock::now();
         {
             std::string berr;
             const auto rb = spkhost::raw_black_repair(photo.rgb.data(),
@@ -487,13 +615,16 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
             if (rb.applied) lens_log("RAW 黑电平已回补");
             else if (!berr.empty()) lens_log(berr.c_str());
         }
+        const double black_ms = perf_ms(t);
 
         const char* pj = params_json ? env->GetStringUTFChars(params_json, nullptr) : nullptr;
         // r171.7：镜头校正。参数由 Kotlin 从 RAW 内嵌标签读出、夹在 params_json 的
         // "lens_profile" 键里。校正在 demosaic 后、spk_open 前一次性做完，
         // 之后所有预览/冲洗/导出都拿到校正后的像素。失败只记日志，不废掉照片。
+        std::string open_params;
+        double lens_ms = 0.0;
         if (pj) {
-            std::string pjs(pj);
+            const std::string pjs(pj);
             std::string lp;
             // 粗提 "lens_profile":{...} —— 用大括号配对，兼容嵌套的 curve 对象。
             const std::string key = "\"lens_profile\"";
@@ -512,6 +643,7 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
             if (!lp.empty()) {
                 spkhost::LensProfile prof;
                 std::string lerr;
+                t = PerfClock::now();
                 if (spkhost::lens_profile_from_json(lp, prof, lerr) &&
                     spkhost::lens_apply(photo.rgb.data(), static_cast<int>(photo.width),
                                         static_cast<int>(photo.height), prof, lerr)) {
@@ -519,7 +651,10 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
                 } else {
                     lens_log(lerr.c_str());
                 }
+                lens_ms = perf_ms(t);
             }
+            // lens_profile 只喂上面这段，**不能**流进 spk_open（引擎 schema 是白名单）。
+            open_params = strip_json_member(pjs, key);
         }
         spk_image image{};
         image.data = photo.rgb.data();
@@ -527,8 +662,11 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
         image.height = photo.height;
         image.channels = 3;
         char* reply = nullptr;
+        t = PerfClock::now();
         spk_session* session = spk_open(
-            reinterpret_cast<spk_engine*>(engine_ptr), &image, pj, &reply);
+            reinterpret_cast<spk_engine*>(engine_ptr), &image,
+            open_params.empty() ? nullptr : open_params.c_str(), &reply);
+        const double open_ms = perf_ms(t);
         if (pj) env->ReleaseStringUTFChars(params_json, pj);
         if (reply) spk_string_free(reply);
         if (!session) {
@@ -547,6 +685,18 @@ Java_com_spektra_android_SpektraEngine_nativeDecodeRawOpen(
         }
         g_raw_last_error.clear();
         fill_out_size(env, out_size, photo, tw, th);
+        perf_log("total=%.0fms probe=%.0f open=%.0f unpack=%.0f process=%.0f convert=%.0f "
+                 "| trim=%.0f cut=%ux%u thumb=%.0f down=%.0f black=%.0f lens=%.0f upload=%.0f "
+                 "| %ux%u -> %ux%u full=%d px=%.1fMP headroom=%d try=%.0f%s",
+                 perf_ms(t_total), probe_ms,
+                 photo.libraw.open_ms, photo.libraw.unpack_ms, photo.libraw.process_ms,
+                 photo.libraw.convert_ms, photo.trim_ms, photo.cut_x, photo.cut_y,
+                 photo.thumb_ms, photo.down_ms, black_ms, lens_ms, open_ms,
+                 photo.active_w, photo.active_h, photo.width, photo.height,
+                 photo.full_decode ? 1 : 0,
+                 static_cast<double>(photo.width) * photo.height / 1e6,
+                 photo.headroom ? 1 : 0, photo.headroom_try_ms,
+                 photo.headroom ? "" : " (fallback)");
         return reinterpret_cast<jlong>(session);
     } catch (const std::exception& e) {
         g_raw_last_error = std::string("RAW decode threw: ") + e.what();

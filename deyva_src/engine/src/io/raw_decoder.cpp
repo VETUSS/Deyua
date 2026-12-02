@@ -43,8 +43,17 @@ bool supported_compression(LibRaw& raw, std::string& error) {
     return true;
 }
 
+/// 去马赛克算法。LibRaw 的 `user_qual`：3 = AHD、11 = DHT、12 = AAHD。
+///
+/// [r171.11] AHD → DHT。AHD 的 3×3 梯度判据在细密纹理（瓦片、枝叶、织物）上会
+/// 留下拉链伪色，DHT 按方向做加权、在高频区明显更干净；代价是单帧多花
+/// 300~600 ms，而导入现在还有 4 倍余量（见 2026-12-02 的 rawperf 记录）。
+/// X-Trans 不走这张表：`dcraw_process` 对 `filters == 9` 直接调
+/// `xtrans_interpolate(quality > 2 ? 3 : 1)`，与这里取几无关。
+constexpr int kDemosaicQuality = 11;
+
 void configure_compatible(libraw_output_params_t& params) {
-    params.user_qual = 3;  // AHD (LibRaw still selects its native X-Trans path).
+    params.user_qual = kDemosaicQuality;
     params.half_size = 0;
     params.four_color_rgb = 0;
     params.output_color = 4;
@@ -437,6 +446,11 @@ bool decode_raw_scaled(const std::filesystem::path& source, unsigned max_long_ed
             const int nh = std::max(1, oh / static_cast<int>(factor));
             decoded.width = nw; decoded.height = nh;
             decoded.rgb.resize(static_cast<std::size_t>(nw) * nh * 3);
+            // [r171.10] 每个输出像素只读自己那一小格，按行切开即可并行；
+            // 累加仍在同一个顺序里做，结果与线程数无关。
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
             for (int y = 0; y < nh; ++y) {
                 for (int x = 0; x < nw; ++x) {
                     double r = 0.0, g = 0.0, b = 0.0;
@@ -465,10 +479,19 @@ bool decode_raw_scaled(const std::filesystem::path& source, unsigned max_long_ed
         } else {
             decoded.width = ow; decoded.height = oh;
             decoded.rgb.resize(static_cast<std::size_t>(samples));
-            for (std::size_t i = 0; i < decoded.rgb.size(); ++i) {
-                std::uint16_t value;
-                std::memcpy(&value, image->data + i * sizeof(value), sizeof(value));
-                decoded.rgb[i] = static_cast<float>(static_cast<double>(value) / 65535.0);
+            // [r171.10] 原来是「每采样一次 memcpy + 一次 double 除法」，
+            // 36.7 MP 就是 1.1 亿次，手机上要几百毫秒。uint16 直读、乘倒数，
+            // clang 能向量化；行与行互不相干，按行并行。
+            constexpr float kInv = 1.0f / 65535.0f;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int y = 0; y < oh; ++y) {
+                const std::uint16_t* in = src + static_cast<std::size_t>(y) * ow * 3;
+                float* out_row = decoded.rgb.data() + static_cast<std::size_t>(y) * ow * 3;
+                const std::size_t n = static_cast<std::size_t>(ow) * 3;
+                for (std::size_t i = 0; i < n; ++i)
+                    out_row[i] = static_cast<float>(in[i]) * kInv;
             }
             decoded.timings.convert_ms = elapsed_ms(start);
         }

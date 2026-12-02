@@ -41,7 +41,15 @@ add_library(jni_raw SHARED
     raw_black.cpp)
 target_include_directories(jni_raw PRIVATE "${UPSTREAM}/engine/src" ${UPSTREAM_INCLUDE})
 target_compile_features(jni_raw PUBLIC cxx_std_20)
-target_link_libraries(jni_raw PRIVATE spk_libraw spektrafilm_engine)
+target_link_libraries(jni_raw PRIVATE spk_libraw spektrafilm_engine log)
+
+# [r171.10] 解码后的整幅 float 遍历（缩图、小图、遮罩裁边）按行切开，交给同一套
+# OpenMP 运行时。这些循环每个输出像素互不相干，结果与线程数无关；
+# LibRaw 那边的 -fopenmp 由 cmake/LibRaw.cmake 负责。
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(jni_raw PRIVATE -fopenmp)
+    target_link_options(jni_raw PRIVATE -fopenmp -static-openmp)
+endif()
 
 # [r40] Sony ARW 6.0（A7 V 的 Compressed / Compressed HQ）解码器 backport。
 # 上游 LibRaw 0.23 尚未发布，补丁见 libraw-arw6.patch，全部改动都在

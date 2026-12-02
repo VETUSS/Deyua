@@ -356,32 +356,47 @@ class Frame16(val px: ShortArray, val w: Int, val h: Int) {
             63, 31, 55, 23, 61, 29, 53, 21,
         )
 
+        /** 一次写进 Bitmap 的行数：4 行 × 宽 7168 的 IntArray 只有 112 KB。 */
+        private const val BAND_ROWS = 32
+
         fun convert(rgba16: ShortArray, w: Int, h: Int): Bitmap? {
             if (w <= 0 || h <= 0) return null
             if (rgba16.size < w * h * 4) return null
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val px = IntArray(w * h)
-            var i = 0
-            for (y in 0 until h) {
-                val rowD = (y and 7) shl 3
-                for (x in 0 until w) {
-                    // 抖动幅度 ±128（16 bit 尺度）= ±0.5 个 8 bit 码值。
-                    //
-                    // 映射用 /65535 而不是 >>8：65535 / 255 = 257，右移会把 65534 也变成
-                    // 255，白点提前 1/255 就焊死；而这里 65534 落在 254.996，抖动后仍能
-                    // 一半像素落在 255 —— 亮部才有可分辨的层次，而不是死白一片。
-                    val d = (BAYER8[rowD or (x and 7)] - 32) * 4
-                    val r = (rgba16[i * 4].toInt() and 0xFFFF) * 255 + 32767 + d
-                    val g = (rgba16[i * 4 + 1].toInt() and 0xFFFF) * 255 + 32767 + d
-                    val b = (rgba16[i * 4 + 2].toInt() and 0xFFFF) * 255 + 32767 + d
-                    px[i] = (0xFF shl 24) or
-                        ((r / 65535).coerceIn(0, 255) shl 16) or
-                        ((g / 65535).coerceIn(0, 255) shl 8) or
-                        (b / 65535).coerceIn(0, 255)
-                    i++
+            // [r171.11] 按行带写，不再分配整幅 IntArray。
+            //
+            // 36.7 MP 上整幅 IntArray 是 147 MB，而 rgba16 本身已经有 294 MB：
+            // 两者叠在一起就顶破了 512 MB 的 Java 堆上限，全分辨率导出会直接
+            // OOM。setPixels 支持「带偏移 + 行距」，所以一条 32 行的带就够，
+            // 这部分堆占用从 4 B/px 变成一个常数。
+            val buf = IntArray(minOf(BAND_ROWS, h) * w)
+            var y = 0
+            while (y < h) {
+                val rows = minOf(BAND_ROWS, h - y)
+                var i = y * w
+                for (r in 0 until rows) {
+                    val rowD = ((y + r) and 7) shl 3
+                    val base = r * w
+                    for (x in 0 until w) {
+                        // 抖动幅度 ±128（16 bit 尺度）= ±0.5 个 8 bit 码值。
+                        //
+                        // 映射用 /65535 而不是 >>8：65535 / 255 = 257，右移会把 65534 也变成
+                        // 255，白点提前 1/255 就焊死；而这里 65534 落在 254.996，抖动后仍能
+                        // 一半像素落在 255 —— 亮部才有可分辨的层次，而不是死白一片。
+                        val d = (BAYER8[rowD or (x and 7)] - 32) * 4
+                        val rr = (rgba16[i * 4].toInt() and 0xFFFF) * 255 + 32767 + d
+                        val gg = (rgba16[i * 4 + 1].toInt() and 0xFFFF) * 255 + 32767 + d
+                        val bb = (rgba16[i * 4 + 2].toInt() and 0xFFFF) * 255 + 32767 + d
+                        buf[base + x] = (0xFF shl 24) or
+                            ((rr / 65535).coerceIn(0, 255) shl 16) or
+                            ((gg / 65535).coerceIn(0, 255) shl 8) or
+                            (bb / 65535).coerceIn(0, 255)
+                        i++
+                    }
                 }
+                bmp.setPixels(buf, 0, w, 0, y, w, rows)
+                y += rows
             }
-            bmp.setPixels(px, 0, w, 0, 0, w, h)
             return bmp
         }
     }

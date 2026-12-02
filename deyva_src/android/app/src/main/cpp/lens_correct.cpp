@@ -113,6 +113,62 @@ inline float sample(const float* rgb, int w, int h, int c, float x, float y) {
     return (a * (1 - fx) + b * fx) * (1 - fy) + (cc * (1 - fx) + d * fx) * fy;
 }
 
+/** 三通道同点双线性采样（无横向色差时三个通道用同一组坐标）。 */
+inline void sample3(const float* rgb, int w, int h, float x, float y, float* out) {
+    x = std::clamp(x, 0.0f, static_cast<float>(w - 1));
+    y = std::clamp(y, 0.0f, static_cast<float>(h - 1));
+    const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+    const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+    const float fx = x - static_cast<float>(x0), fy = y - static_cast<float>(y0);
+    const float* p00 = rgb + (static_cast<std::size_t>(y0) * w + x0) * 3;
+    const float* p01 = rgb + (static_cast<std::size_t>(y0) * w + x1) * 3;
+    const float* p10 = rgb + (static_cast<std::size_t>(y1) * w + x0) * 3;
+    const float* p11 = rgb + (static_cast<std::size_t>(y1) * w + x1) * 3;
+    for (int c = 0; c < 3; ++c) {
+        const float a = p00[c] * (1 - fx) + p01[c] * fx;
+        const float b = p10[c] * (1 - fx) + p11[c] * fx;
+        out[c] = a * (1 - fy) + b * fy;
+    }
+}
+
+/**
+ * 径向曲线的采样表。
+ *
+ * [r171.10] 这里是导入慢的真正原因，不是去马赛克：`LensRadial::at()` 每次调用
+ * 都要重算 Fritsch-Carlson 单调三次的斜率，并且为此分配三个 std::vector。
+ * 每个像素要查四条曲线（畸变、暗角、红/蓝横向色差），24.6 MP 就是近一亿次
+ * 调用 —— 每次几微秒，加起来 4.2 秒，占整次导入的七成。
+ *
+ * 曲线在一次导入里是常量，所以先按归一化半径采成表。半径的有效范围是
+ * [0, 2]：像素半径最大约 1.12（远处角点），暗角按 r·d 查、另有 1.5 的钳位，
+ * 采到 2 足够覆盖；采样点用原 `at()` 算，包含两端的线性外插，语义不变。
+ * 2048 段的线性插值误差上界是 (h²/8)·|f''| ≈ 1e-6，比像素坐标本身的
+ * 1/7000 小两个数量级，也比 16 bit 量化（1/65535）小一个数量级。
+ */
+constexpr double kRadialMax = 2.0;
+constexpr int kRadialSegments = 2048;
+
+struct RadialTable {
+    std::vector<float> v;
+    void build(const LensRadial& curve) {
+        v.resize(kRadialSegments + 1);
+        for (int i = 0; i <= kRadialSegments; ++i) {
+            const double r = kRadialMax * i / kRadialSegments;
+            v[i] = static_cast<float>(curve.valid() ? curve.at(r) : 1.0);
+        }
+    }
+    /// 曲线缺失时返回 1（等价于“不校正”），与原来的 `valid() ? at() : 1.0` 一致。
+    inline float at(float r, bool present) const {
+        if (!present) return 1.0f;
+        float u = r * static_cast<float>(kRadialSegments / kRadialMax);
+        if (u <= 0.0f) return v[0];
+        if (u >= static_cast<float>(kRadialSegments)) return v[kRadialSegments];
+        const int i = static_cast<int>(u);
+        const float f = u - static_cast<float>(i);
+        return v[i] + (v[i + 1] - v[i]) * f;
+    }
+};
+
 }  // namespace
 
 bool lens_profile_from_json(const std::string& json, LensProfile& out, std::string& error) {
@@ -155,29 +211,52 @@ bool lens_apply(float* rgb, int w, int h, const LensProfile& p, std::string& err
         scale = std::max(scale, r * p.distortion.at(r));
     }
 
+    // 曲线只在这里查一次表；后面的像素循环里不再碰 LensRadial。
+    RadialTable dist, vign, rscale, bscale;
+    dist.build(p.distortion);
+    vign.build(p.vignetting);
+    rscale.build(p.redScale);
+    bscale.build(p.blueScale);
+    const bool has_ca = p.redScale.valid() || p.blueScale.valid();
+
     std::vector<float> out(static_cast<size_t>(w) * h * 3);
+    float* dst = out.data();
+    // 每个输出像素只读自己的那几个源像素，按行切开即可并行，插值核不变。
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int y = 0; y < h; ++y) {
+        const float ty = static_cast<float>(y - oy);
+        const double dy = (y - oy) / far;
         for (int x = 0; x < w; ++x) {
-            const double dx = (x - ox) / far, dy = (y - oy) / far;
+            const float tx = static_cast<float>(x - ox);
+            const double dx = (x - ox) / far;
             // 目标图半径（归一化），除以 scale 收进源图范围。
-            const double r = std::hypot(dx, dy) / scale;
-            const double d = p.distortion.at(r);       // 源半径 / 目标半径
-            const double rho = std::min(r * d, 1.5);    // 暗角在源半径上查
-            double gain = p.vignetting.valid() ? p.vignetting.at(rho) : 1.0;
-            if (!(gain > 0.0) || gain > 8.0) gain = 1.0;
-            const double sr = d * (p.redScale.valid() ? p.redScale.at(r) : 1.0) / scale;
-            const double sb = d * (p.blueScale.valid() ? p.blueScale.at(r) : 1.0) / scale;
-            const double sg = d / scale;
-            const float sx = static_cast<float>(ox + dx * far * sr);
-            const float sy = static_cast<float>(oy + dy * far * sr);
-            const float gx = static_cast<float>(ox + dx * far * sg);
-            const float gy = static_cast<float>(oy + dy * far * sg);
-            const float bx = static_cast<float>(ox + dx * far * sb);
-            const float by = static_cast<float>(oy + dy * far * sb);
+            const float r = static_cast<float>(std::sqrt(dx * dx + dy * dy) / scale);
+            const float d = dist.at(r, true);            // 源半径 / 目标半径
+            const float rho = std::min(r * d, 1.5f);      // 暗角在源半径上查
+            float gain = vign.at(rho, p.vignetting.valid());
+            if (!(gain > 0.0f) || gain > 8.0f) gain = 1.0f;
+            const float sg = d / static_cast<float>(scale);
             const size_t k = (static_cast<size_t>(y) * w + x) * 3;
-            out[k]     = sample(rgb, w, h, 0, sx, sy) * static_cast<float>(gain);
-            out[k + 1] = sample(rgb, w, h, 1, gx, gy) * static_cast<float>(gain);
-            out[k + 2] = sample(rgb, w, h, 2, bx, by) * static_cast<float>(gain);
+            if (!has_ca) {
+                // 三条曲线同值：三个通道落在同一个源点上，一次插值就够。
+                float px[3];
+                sample3(rgb, w, h, static_cast<float>(ox) + tx * sg,
+                        static_cast<float>(oy) + ty * sg, px);
+                dst[k]     = px[0] * gain;
+                dst[k + 1] = px[1] * gain;
+                dst[k + 2] = px[2] * gain;
+            } else {
+                const float sr = d * rscale.at(r, p.redScale.valid()) / static_cast<float>(scale);
+                const float sb = d * bscale.at(r, p.blueScale.valid()) / static_cast<float>(scale);
+                dst[k]     = sample(rgb, w, h, 0, static_cast<float>(ox) + tx * sr,
+                                    static_cast<float>(oy) + ty * sr) * gain;
+                dst[k + 1] = sample(rgb, w, h, 1, static_cast<float>(ox) + tx * sg,
+                                    static_cast<float>(oy) + ty * sg) * gain;
+                dst[k + 2] = sample(rgb, w, h, 2, static_cast<float>(ox) + tx * sb,
+                                    static_cast<float>(oy) + ty * sb) * gain;
+            }
         }
     }
     std::memcpy(rgb, out.data(), out.size() * sizeof(float));
