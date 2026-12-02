@@ -1,0 +1,82 @@
+# 发版：推 tag 自动建 Release。
+#   1. 把 APK 与 release-notes.md 推到孤儿分支 rel-asset-<tag>（素材分支）
+#   2. git tag <tag> && git push origin <tag>
+#   3. 本工作流上传 APK、写说明、删素材分支
+# 素材分支缺失或含多个 .apk 时直接失败，不会产生空 Release。
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check assets branch
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/$REPO/branches/rel-asset-$TAG" >/dev/null 2>&1; then
+            echo "::error::缺少素材分支 rel-asset-$TAG，先把 APK 与 release-notes.md 推上去再打 tag"
+            exit 1
+          fi
+
+      - name: Fetch assets
+        uses: actions/checkout@v4
+        with:
+          ref: rel-asset-${{ github.ref_name }}
+          path: assets
+
+      - name: Inspect package
+        id: pkg
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(assets/*.apk)
+          if [ ${#apks[@]} -ne 1 ]; then
+            echo "::error::素材分支里应只有一个 .apk，实际 ${#apks[@]} 个"
+            exit 1
+          fi
+          apk="${apks[0]}"
+          size=$(stat -c%s "$apk")
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+          {
+            echo "### $TAG"
+            echo ""
+            echo "- 文件：$(basename "$apk")"
+            echo "- 大小：$size 字节"
+            echo "- SHA-256：\`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          if [ -f assets/release-notes.md ]; then
+            notes=(--notes-file assets/release-notes.md)
+          else
+            notes=(--notes "Deyva $TAG")
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$REPO" --title "Deyva $TAG" "${notes[@]}" --latest
+            gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" \
+              --title "Deyva $TAG" "${notes[@]}" --verify-tag --latest
+          fi
+
+      - name: Drop assets branch
+        if: success()
+        run: gh api -X DELETE "repos/$REPO/git/refs/heads/rel-asset-$TAG" || true
