@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -700,6 +701,88 @@ private fun FilmThumb(cache: Map<String, Bitmap>, id: String, byFilm: Boolean,
 }
 
 // ---------------------------------------------------------------------------
+/**
+ * 磨损：过片与扫描留在片基上的尘、纤维、划痕。
+ *
+ * r171.9.23 这五项原来是平铺的五个滑杆，看起来像五种互不相干的效果 ——
+ * 实际上「尘粒大小 / 痕迹浓度 / 纤维比例 / 划痕」都是**同一件事的四个轴**：
+ * 数量是 0 时另外四个一个像素都画不出来。平铺会让人以为"先调大小再说"，
+ * 调完发现没变化，再回头找数量。
+ *
+ * 所以收成一组：标题行常驻（带状态），「数量」常驻（它就是这个效果的开关），
+ * 四个形态参数收在下面，展开才出现。
+ */
+@Composable
+private fun DebrisBlock(
+    debris: Float, onDebris: (Float) -> Unit, onDebrisCommit: () -> Unit,
+    size: Float, onSize: (Float) -> Unit, onSizeCommit: () -> Unit,
+    strength: Float, onStrength: (Float) -> Unit, onStrengthCommit: () -> Unit,
+    fiber: Float, onFiber: (Float) -> Unit, onFiberCommit: () -> Unit,
+    scratch: Float, onScratch: (Float) -> Unit, onScratchCommit: () -> Unit,
+    open: Boolean, onOpen: (Boolean) -> Unit,
+    reduceMotion: Boolean,
+) {
+    val on = debris > 0.001f || scratch > 0.001f
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(Dv.rTile))
+                .iosTap(pressDim = 0.8f) { onOpen(!open) }
+                .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 5.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("尘粒", color = Dv.label2, fontSize = 13.sp, letterSpacing = 0.4.sp)
+            Spacer(Modifier.width(7.dp))
+            Label(
+                when {
+                    !on -> "干净"
+                    scratch > 0.001f -> "尘 %.2f · 痕 %.2f".format(debris, scratch)
+                    else -> "尘 %.2f".format(debris)
+                },
+                color = if (on) Dv.label2 else Dv.label3, size = 10.5f,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(if (open) "收起" else "展开", color = Dv.label3, fontSize = 11.sp,
+                modifier = Modifier.padding(start = 8.dp, end = 2.dp))
+        }
+        // 数量常驻：它是这一组的总开关，藏起来等于让人先猜。
+        ParamBlock("数量", "%.2f".format(debris), note = "dust") {
+            TickerSlider(value = debris, onValueChange = onDebris,
+                onValueChangeFinished = onDebrisCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
+        }
+        AnimatedVisibility(
+            visible = open,
+            enter = fadeIn(tween(if (reduceMotion) 0 else 160)) +
+                    expandVertically(tween(if (reduceMotion) 0 else 220)),
+            exit = fadeOut(tween(if (reduceMotion) 0 else 110)) +
+                   shrinkVertically(tween(if (reduceMotion) 0 else 160)),
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                ParamBlock("尘粒大小", "%.2f×".format(size), note = "grain size") {
+                    TickerSlider(value = size, onValueChange = onSize,
+                        onValueChangeFinished = onSizeCommit, valueRange = 0.2f..3f, snapStep = 0.05f,
+                        majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
+                }
+                ParamBlock("痕迹浓度", "%.2f×".format(strength), note = "density") {
+                    TickerSlider(value = strength, onValueChange = onStrength,
+                        onValueChangeFinished = onStrengthCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                        majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
+                }
+                ParamBlock("纤维比例", "%.2f".format(fiber), note = "fibres") {
+                    TickerSlider(value = fiber, onValueChange = onFiber,
+                        onValueChangeFinished = onFiberCommit, valueRange = 0f..1f, snapStep = 0.02f,
+                        majorStep = 0.25f, reduceMotion = reduceMotion, default = 0.5f)
+                }
+                ParamBlock("划痕", "%.2f".format(scratch), note = "scratches") {
+                    TickerSlider(value = scratch, onValueChange = onScratch,
+                        onValueChangeFinished = onScratchCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                        majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
+                }
+            }
+        }
+    }
+}
+
 // 调校页（格式 / 影调 / 片边 / 日期 / 暗房 / 细节 / 相机）
 // ---------------------------------------------------------------------------
 
@@ -715,12 +798,16 @@ private fun FilmThumb(cache: Map<String, Bitmap>, id: String, byFilm: Boolean,
  * 每个分组标题右侧直接放**该组的开关/状态**（片边开没开、日期开没开、当前片幅），
  * 不用点进去才知道。控件本身只换了外观，所有回调与取值路径一字未改。
  */
+
 @Composable
 fun FormatTab(
     formatIdx: Int, onFormat: (Int) -> Unit,
     antihalationRemoved: Boolean, onAntihalation: (Boolean) -> Unit,
     halation: Float, onHalationChange: (Float) -> Unit, onHalationCommit: () -> Unit,
     grain: Float, onGrainChange: (Float) -> Unit, onGrainCommit: () -> Unit,
+    // [r171.9.21] 颗粒的另外两个轴：大小与柔和度（都是倍率，1 = 该片本来的样子）
+    grainSize: Float, onGrainSizeChange: (Float) -> Unit, onGrainSizeCommit: () -> Unit,
+    grainSoft: Float, onGrainSoftChange: (Float) -> Unit, onGrainSoftCommit: () -> Unit,
     /**
      * 这支胶片自己的颗粒度（[StockGrain.own]）。界面要显示的是**乘完之后**的
      * 有效值，否则用户拿 Tri-X 调 1× 会以为"颗粒没变" —— 其实是滑杆值没变、
@@ -752,6 +839,15 @@ fun FormatTab(
     onOpenFrame: () -> Unit,
     overscanFog: Float, onOverscanFog: (Float) -> Unit, onOverscanFogCommit: () -> Unit,
     overscanLeaks: Float, onOverscanLeaks: (Float) -> Unit, onOverscanLeaksCommit: () -> Unit,
+    // [r171.9.21] 漏光的两组：贴孔亮边（强度 + 扩散）与全片柔晕
+    osPerfGlow: Float, onOsPerfGlow: (Float) -> Unit, onOsPerfGlowCommit: () -> Unit,
+    osPerfSpread: Float, onOsPerfSpread: (Float) -> Unit, onOsPerfSpreadCommit: () -> Unit,
+    osHalo: Float, onOsHalo: (Float) -> Unit, onOsHaloCommit: () -> Unit,
+    osDebris: Float, onOsDebris: (Float) -> Unit, onOsDebrisCommit: () -> Unit,
+    osDebrisSize: Float, onOsDebrisSize: (Float) -> Unit, onOsDebrisSizeCommit: () -> Unit,
+    osDebrisStrength: Float, onOsDebrisStrength: (Float) -> Unit, onOsDebrisStrengthCommit: () -> Unit,
+    osDebrisFiber: Float, onOsDebrisFiber: (Float) -> Unit, onOsDebrisFiberCommit: () -> Unit,
+    osDebrisScratch: Float, onOsDebrisScratch: (Float) -> Unit, onOsDebrisScratchCommit: () -> Unit,
     overscanLeakKind: String, onOverscanLeakKind: (String) -> Unit,
     overscanGate: String, onOverscanGate: (String) -> Unit,
     overscanHoles: String, onOverscanHoles: (String) -> Unit,
@@ -779,6 +875,16 @@ fun FormatTab(
     canvasGamut: String = "sRGB", onCanvasGamut: (String) -> Unit = {},
     /** r169：3FR 机内裁切生效中（此时裁剪比例由相机决定，不是居中比例）。 */
     cameraCropActive: Boolean = false,
+    // [r171.9.23] 折叠状态由调用方持有。原来它在这个 composable 里 remember ——
+    // 一放大照片，整棵面板树被移出组合，状态跟着没了，回来时「片边」已经合上，
+    // 而用户刚才正是在片边里调参数。状态跟着页面走，不跟着树走。
+    openSections: Set<Int>, onToggleSection: (Int) -> Unit,
+    debrisOpen: Boolean, onDebrisOpen: (Boolean) -> Unit,
+    // [r171.9.24] 滚动位置由调用方持有。放大照片时整个页签内容会被移出组合
+    // （收起态只留片名/工具/导出），rememberScrollState 跟着树一起没了 ——
+    // 面板拉回来时总是停在最顶上，用户刚在「片边」里调的那一段不见了。
+    // 滚动位置和折叠状态一样，属于「用户当前在干什么」，必须比组合树活得长。
+    scrollState: ScrollState,
     reduceMotion: Boolean,
 ) {
     // 折叠状态只是"看哪一组"，与参数无关，不参与配方。
@@ -786,14 +892,14 @@ fun FormatTab(
     // 但那样一进「调校」页就要先滚过整组画幅才看到下面，反而更费事。
     // 可发现性靠的是**改名**（原「影调」与顶部页签「影调」撞名）和折叠头上那个
     // 1.70× 的有效值读数，不靠把页拉长。
-    var open by remember { mutableStateOf(setOf(0)) }
-    fun toggle(i: Int) { open = if (i in open) open - i else open + i }
+    val open = openSections
+    fun toggle(i: Int) = onToggleSection(i)
 
     val applyDate: (DateBackCfg) -> Unit = { c -> onDateBack(c); onDateBackCommit() }
 
     Column(
         Modifier.fillMaxWidth().fillMaxHeight()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(vertical = 2.dp)
     ) {
         // [r171.9.8] 画布色域做成可展开：默认只有一行「画布色域 / 当前值 / 展开箭头」，
@@ -909,6 +1015,19 @@ fun FormatTab(
                 TickerSlider(value = grain, onValueChange = onGrainChange, onValueChangeFinished = onGrainCommit,
                     valueRange = 0f..2f, snapStep = 0.1f, majorStep = 0.5f, reduceMotion = reduceMotion,
                     default = 1f)
+            }
+            // [r171.9.21] 颗粒的另外两个轴（FrameMatter）。强度是"画多少"，
+            // 大小是"每一颗多大"，柔和度是"每一颗的边缘糊到什么程度"。
+            // 两个都是倍率：1× = 这支胶片原本的颗粒结构，所以默认值下出片不变。
+            ParamBlock("颗粒大小", "%.2f×".format(grainSize), note = "particle area") {
+                TickerSlider(value = grainSize, onValueChange = onGrainSizeChange,
+                    onValueChangeFinished = onGrainSizeCommit, valueRange = 0.4f..3f, snapStep = 0.05f,
+                    majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
+            }
+            ParamBlock("颗粒柔和度", "%.2f×".format(grainSoft), note = "grain blur") {
+                TickerSlider(value = grainSoft, onValueChange = onGrainSoftChange,
+                    onValueChangeFinished = onGrainSoftCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                    majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
             }
             ParamBlock("光晕", "%.2f×".format(halation), note = "0–4") {
                 TickerSlider(value = halation, onValueChange = onHalationChange, onValueChangeFinished = onHalationCommit,
@@ -1064,6 +1183,38 @@ fun FormatTab(
                         onValueChangeFinished = onOverscanLeaksCommit, valueRange = 0f..4f, snapStep = 0.1f,
                         majorStep = 1f, reduceMotion = reduceMotion, default = 0f)
                 }
+                // [r171.9.21] 漏光分两组：贴着齿孔那道细亮边（扫描仪看到的孔壁），
+                // 与整条片的薄雾。前者 1× 就是实测的样子，后者默认关。
+                ParamBlock("齿孔亮边", "%.2f×".format(osPerfGlow), note = "hole rim") {
+                    TickerSlider(value = osPerfGlow, onValueChange = onOsPerfGlow,
+                        onValueChangeFinished = onOsPerfGlowCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                        majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
+                }
+                ParamBlock("亮边扩散", "%.2f×".format(osPerfSpread), note = "rim falloff") {
+                    TickerSlider(value = osPerfSpread, onValueChange = onOsPerfSpread,
+                        onValueChangeFinished = onOsPerfSpreadCommit, valueRange = 0.2f..3f, snapStep = 0.05f,
+                        majorStep = 0.5f, reduceMotion = reduceMotion, default = 1f)
+                }
+                ParamBlock("全片柔晕", "%.2f".format(osHalo), note = "strip halo") {
+                    TickerSlider(value = osHalo, onValueChange = onOsHalo,
+                        onValueChangeFinished = onOsHaloCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                        majorStep = 0.5f, reduceMotion = reduceMotion, default = 0f)
+                }
+                // [r171.9.22] 磨损：一片在相机里走过、在灯箱上放过、在扫描仪上
+                // 滚过的片基。尘、纤维、划痕都是**片基上**的东西，不在底片影像里，
+                // 所以它们画在成品上（与边码同一层），不是"胶片颗粒"的一部分。
+                // 数量为 0 时引擎一行都不画，老配方因此不变。
+                DebrisBlock(
+                    debris = osDebris, onDebris = onOsDebris, onDebrisCommit = onOsDebrisCommit,
+                    size = osDebrisSize, onSize = onOsDebrisSize, onSizeCommit = onOsDebrisSizeCommit,
+                    strength = osDebrisStrength, onStrength = onOsDebrisStrength,
+                    onStrengthCommit = onOsDebrisStrengthCommit,
+                    fiber = osDebrisFiber, onFiber = onOsDebrisFiber, onFiberCommit = onOsDebrisFiberCommit,
+                    scratch = osDebrisScratch, onScratch = onOsDebrisScratch,
+                    onScratchCommit = onOsDebrisScratchCommit,
+                    open = debrisOpen, onOpen = onDebrisOpen,
+                    reduceMotion = reduceMotion,
+                )
                 // [r98] 漏光的形态。三种都是"从片边漏进来的光"，只是它进来的
                 // 方式不同：片盒开口是贴边的一条长光带（band），后盖没关严是整条边
                 // 大范围泛白（wash），快门帘的针孔是一串小圆斑（spot）。
@@ -1144,9 +1295,24 @@ fun FormatTab(
                 // [r19] 「DATA」面印的是**这张照片自己的**快门/光圈/模式/焦距（来自 EXIF）。
                 // 截图、导出的 PNG、没有 EXIF 的图 —— 这一档以前看着可选、点了却印出一片空白。
                 // 现在没有数据就把它标暗并说明，而不是留个空档。
-                EnumRow("字面", listOf("lcd", "dots", "data"), dateBack.style,
+                // [r171.9.21] 多了一档 `dseg`：直角、粗段的数码管（石英后背那种）。
+                // 原来的 lcd 是斜体细段，两种并排放着才看得出区别。
+                EnumRow("字面", listOf("lcd", "dseg", "dots", "data"), dateBack.style,
                     { applyDate(dateBack.copy(style = it)) },
-                    disabled = if (hasShootingData) emptySet() else setOf("data")) { it.uppercase() }
+                    disabled = if (hasShootingData) emptySet() else setOf("data")) {
+                    when (it) {
+                        "lcd" -> "LCD"
+                        "dseg" -> "数码管"
+                        "dots" -> "点阵"
+                        else -> "DATA"
+                    }
+                }
+                // 日期/时间格式。引擎只画字形，排版全在宿主，所以这一排换的是
+                // `date_imprint_text` 的内容，不是引擎参数。
+                if (dateBack.style != "data") {
+                    EnumRow("格式", DATE_BACK_FORMATS, dateBack.fmt,
+                        { applyDate(dateBack.copy(fmt = it)) }) { dateBackFormatLabel(it) }
+                }
                 if (!hasShootingData) {
                     Text("这张照片没有拍摄数据（EXIF），所以「DATA」面印不出内容 —— 已置灰",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
@@ -1181,6 +1347,15 @@ fun FormatTab(
                     TickerSlider(value = dateBack.ev, onValueChange = { onDateBack(dateBack.copy(ev = it)) },
                         onValueChangeFinished = onDateBackCommit, valueRange = -2f..8f, snapStep = 0.5f,
                         majorStep = 2f, reduceMotion = reduceMotion, default = 3.5f)
+                }
+                // [r171.9.21] 字间距。只对七段/数码管有效（点阵的格子间距是字形自带的），
+                // 点阵面下拖它不会改变出片 —— 引擎在 dots 分支里不读 tracking。
+                // 1× = 该字面原本的间距，老配方套回来一字不差。
+                ParamBlock("字间距", "%.2f×".format(dateBack.tracking)) {
+                    TickerSlider(value = dateBack.tracking,
+                        onValueChange = { onDateBack(dateBack.copy(tracking = it)) },
+                        onValueChangeFinished = onDateBackCommit, valueRange = 0f..3f, snapStep = 0.05f,
+                        majorStep = 1f, reduceMotion = reduceMotion, default = 1f)
                 }
                 if (dateBack.placement == "frame") {
                     ParamBlock("距边·横", "%.1f mm".format(edgeExtra.insetX)) {

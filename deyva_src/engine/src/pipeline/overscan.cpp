@@ -2022,7 +2022,10 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
     const std::string data_text = data_style ? d.text : d.data_text;
     if (date_text.empty() && data_text.empty()) return;
     const std::string fmt = L.valid ? L.format : (o.format == "135_half" ? std::string("135_half") : std::string("135"));
-    const bool is135 = fmt == "135" || fmt == "135_half";
+    // 135_full is the same strip as 135 -- same 35 mm film, same perforation
+    // grid -- with the gate opened to the whole width, so the date back has a
+    // picture to print in exactly as it does on a full frame.
+    const bool is135 = fmt == "135" || fmt == "135_half" || fmt == "135_full";
     const bool is120 = fmt == "120_645" || fmt == "120_6x6" || fmt == "120_6x7" || fmt == "120_6x8" || fmt == "120_6x9";
     if (!is135 && !is120) return;
     Group g;
@@ -2189,8 +2192,8 @@ std::string Pipeline::overscan_geometry_json() const {
 bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
     const DateImprintParams& di = params_.film_render.date_imprint;
     if (di.active) {
-        if (di.style != "lcd" && di.style != "dots" && di.style != "data") {
-            error = "date_imprint: unknown style '" + di.style + "' (lcd, dots, data)";
+        if (di.style != "lcd" && di.style != "dseg" && di.style != "dots" && di.style != "data") {
+            error = "date_imprint: unknown style '" + di.style + "' (lcd, dseg, dots, data)";
             return false;
         }
         if (di.corner != "br" && di.corner != "bl" && di.corner != "tr" && di.corner != "tl") {

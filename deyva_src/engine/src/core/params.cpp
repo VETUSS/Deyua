@@ -151,6 +151,13 @@ const SchemaField kFields[] = {
     // only way to turn off -- and it is a mix weight, so above 1 it sharpens.
     {"halation_scatter_amount",  "film_render.halation.scatter_amount",   F, SHOOT, true, 0.0, 1.0, false},
     {"grain_amount",             "film_render.grain.amount",              F, SHOOT, true, 0.0, 2.0, false},
+    // FrameMatter's grain controls: the slider for strength already exists
+    // (`grain_amount`); these two are the other two axes the model always had
+    // but no host could reach. `particle_area_um2` is the mean silver-halide
+    // grain's area -- larger grains, coarser structure -- and `blur` is the
+    // sigma the density field is smoothed by, i.e. how soft each grain reads.
+    {"grain_particle_area",      "film_render.grain.particle_area_um2",   F, SHOOT, true, 0.05, 1.5, false},
+    {"grain_blur",               "film_render.grain.blur",                F, SHOOT, true, 0.0, 2.0, false},
     // RFC-034: the range is the *veil's* range, not halation's. The paper's own
     // glare is 0.03 percent of the illuminant before the field's own /100 --
     // the reference's calibration sweep never asks for more than 0.4 percent --
@@ -173,6 +180,20 @@ const SchemaField kFields[] = {
     {"overscan_frame_seed",      "film_render.overscan.frame_seed",       I, SHOOT, true, 0.0, 2147483647.0, false},
     {"overscan_fog",             "film_render.overscan.fog",              F, SHOOT, true, 0.0, 4.0, false},
     {"overscan_leaks",           "film_render.overscan.leaks",            F, SHOOT, true, 0.0, 4.0, false},
+    // The perforation's own light and the strip-wide veil (FrameMatter's two
+    // leak groups). Multiples of the measured draw, so 1/1/0 is exactly the
+    // look every frame had before these existed.
+    {"overscan_perf_glow",       "film_render.overscan.perf_glow",        F, SHOOT, true, 0.0, 3.0, false},
+    {"overscan_perf_spread",     "film_render.overscan.perf_spread",      F, SHOOT, true, 0.2, 3.0, false},
+    {"overscan_halo",            "film_render.overscan.halo",             F, SHOOT, true, 0.0, 3.0, false},
+    // Wear: dust, fibres and the scratches the strip picks up being handled.
+    // Defaults are "nothing happened" -- a frame that never asks for them
+    // renders exactly as it did before.
+    {"overscan_debris",          "film_render.overscan.debris",           F, SHOOT, true, 0.0, 3.0, false},
+    {"overscan_debris_size",     "film_render.overscan.debris_size",      F, SHOOT, true, 0.2, 3.0, false},
+    {"overscan_debris_strength", "film_render.overscan.debris_strength",  F, SHOOT, true, 0.0, 3.0, false},
+    {"overscan_debris_fiber",    "film_render.overscan.debris_fiber",     F, SHOOT, true, 0.0, 1.0, false},
+    {"overscan_debris_scratches","film_render.overscan.debris_scratches", F, SHOOT, true, 0.0, 3.0, false},
     {"overscan_leak_kind",       "film_render.overscan.leak_kind",        S, SHOOT, false, 0, 0, false},
     {"overscan_edge_text",       "film_render.overscan.edge_text",        S, SHOOT, false, 0, 0, false},
     {"overscan_f_number",        "film_render.overscan.f_number",         F, SHOOT, true, 0.0, 64.0, false},
@@ -184,6 +205,7 @@ const SchemaField kFields[] = {
     {"date_imprint_ev",          "film_render.date_imprint.exposure_ev",  F, SHOOT, true, -2.0, 8.0, false},
     {"date_imprint_style",       "film_render.date_imprint.style",        S, SHOOT, false, 0, 0, false},
     {"date_imprint_size",        "film_render.date_imprint.size",         F, SHOOT, true, 0.4, 3.0, false},
+    {"date_imprint_tracking",    "film_render.date_imprint.tracking",     F, SHOOT, true, 0.0, 3.0, false},
     {"date_imprint_corner",      "film_render.date_imprint.corner",       S, SHOOT, false, 0, 0, false},
     {"date_imprint_inset_x",     "film_render.date_imprint.inset_x",      F, SHOOT, true, 0.0, 30.0, false},
     {"date_imprint_inset_y",     "film_render.date_imprint.inset_y",      F, SHOOT, true, 0.0, 30.0, false},
@@ -300,11 +322,22 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "camera.scene_latitude.b_shadow_room") return &p.camera.scene_latitude.b_shadow_room;
     if (path == "film_render.halation.scatter_amount") return &p.film_render.halation.scatter_amount;
     if (path == "film_render.grain.amount") return &p.film_render.grain.amount;
+    if (path == "film_render.grain.particle_area_um2") return &p.film_render.grain.particle_area_um2;
+    if (path == "film_render.grain.blur") return &p.film_render.grain.blur;
     if (path == "film_render.overscan.fog") return &p.film_render.overscan.fog;
     if (path == "film_render.overscan.leaks") return &p.film_render.overscan.leaks;
+    if (path == "film_render.overscan.perf_glow") return &p.film_render.overscan.perf_glow;
+    if (path == "film_render.overscan.perf_spread") return &p.film_render.overscan.perf_spread;
+    if (path == "film_render.overscan.halo") return &p.film_render.overscan.halo;
+    if (path == "film_render.overscan.debris") return &p.film_render.overscan.debris;
+    if (path == "film_render.overscan.debris_size") return &p.film_render.overscan.debris_size;
+    if (path == "film_render.overscan.debris_strength") return &p.film_render.overscan.debris_strength;
+    if (path == "film_render.overscan.debris_fiber") return &p.film_render.overscan.debris_fiber;
+    if (path == "film_render.overscan.debris_scratches") return &p.film_render.overscan.debris_scratches;
     if (path == "film_render.overscan.f_number") return &p.film_render.overscan.f_number;
     if (path == "film_render.date_imprint.exposure_ev") return &p.film_render.date_imprint.exposure_ev;
     if (path == "film_render.date_imprint.size") return &p.film_render.date_imprint.size;
+    if (path == "film_render.date_imprint.tracking") return &p.film_render.date_imprint.tracking;
     if (path == "film_render.date_imprint.inset_x") return &p.film_render.date_imprint.inset_x;
     if (path == "film_render.date_imprint.inset_y") return &p.film_render.date_imprint.inset_y;
     if (path == "print_render.glare.amount") return &p.print_render.glare.amount;

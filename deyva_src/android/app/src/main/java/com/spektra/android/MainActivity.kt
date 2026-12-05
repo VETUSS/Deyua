@@ -38,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,6 +46,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -763,6 +766,12 @@ fun SpektraScreen(
     var exposureEv by remember { mutableFloatStateOf(0f) }
     var halationAmount by remember { mutableFloatStateOf(1f) }
     var grainAmount by remember { mutableFloatStateOf(1f) }
+    // [r171.9.21] 颗粒的另外两个轴（FrameMatter）：大小与柔和度。
+    // 都是**倍率**，1 = 这支胶片本来的样子，所以默认值下出片与以前逐像素相同。
+    // 引擎侧：大小 → particle_area_um2（0.2 µm² 基准，按线性尺寸平方折算），
+    // 柔和度 → blur（0.65 px 基准，颗粒密度场的模糊 sigma）。
+    var grainSize by remember { mutableFloatStateOf(1f) }
+    var grainSoft by remember { mutableFloatStateOf(1f) }
     var antihalationRemoved by remember { mutableStateOf(false) }
     // 片边（overscan，RFC-032）：引擎真实片边，参数 schema 已原生支持
     var overscanActive by remember { mutableStateOf(false) }
@@ -770,6 +779,32 @@ fun SpektraScreen(
     var overscanMode by remember { mutableStateOf("strip") }
     var overscanFog by remember { mutableFloatStateOf(1f) }
     var overscanLeaks by remember { mutableFloatStateOf(0f) }
+    // [r171.9.21] 漏光拆成两组（FrameMatter 的做法）：贴孔亮边（强度 + 扩散）
+    // 与全片柔晕。前两个是孔壁那道亮边的倍数，1 = 扫描仪实测的样子；
+    // 全片柔晕是整条片的薄雾，0 = 关（默认关，否则每张老片都像漏了光）。
+    var osPerfGlow by remember { mutableFloatStateOf(1f) }
+    var osPerfSpread by remember { mutableFloatStateOf(1f) }
+    var osHalo by remember { mutableFloatStateOf(0f) }
+    // [r171.9.22] 磨损：过片与扫描留下的尘、纤维、划痕。默认全 0 / 1 —— 没碰过
+    // 这几个滑杆的配方必须与上一版逐字节相同。
+    var osDebris by remember { mutableFloatStateOf(0f) }
+    var osDebrisSize by remember { mutableFloatStateOf(1f) }
+    var osDebrisStrength by remember { mutableFloatStateOf(1f) }
+    var osDebrisFiber by remember { mutableFloatStateOf(0.5f) }
+    var osDebrisScratch by remember { mutableFloatStateOf(0f) }
+    // [r171.9.23] 「调校」页里哪几个分组是展开的，以及「尘粒」那一组展开没有。
+    // 这两份状态原来 remember 在 FormatTab 里 —— 一放大照片，面板整棵树被移出
+    // 组合，状态随之丢失，回来时片边已经合上，而用户刚在片边里调参数。折叠状态
+    // 是**用户当前在干什么**，必须活得比一棵临时的组合树长，所以提到这里，
+    // 并且用 rememberSaveable 扛住观片台横竖切换带来的 Activity 重建。
+    var formatOpen by rememberSaveable(stateSaver = listSaver(
+        save = { it.toList() }, restore = { it.toSet() }
+    )) { mutableStateOf(setOf(0)) }
+    var debrisOpen by rememberSaveable { mutableStateOf(false) }
+    // [r171.9.24] 「调校」页的滚动位置。和 formatOpen 同一个理由：放大照片时
+    // 页签内容整棵被移出组合（收起态不画内容），rememberScrollState 会跟着丢，
+    // 面板拉回来就停在最顶上。放在这里，它就比那棵临时的组合树活得久。
+    val formatScroll = remember { ScrollState(0) }
     // [r98] 漏光的形态：auto（原来的随机小光斑）/ band（贴边一条长光带）/
     // wash（整条边泛白）/ spot（快门帘针孔的斑点）。引擎侧只换 σs/σt 的取法。
     var overscanLeakKind by remember { mutableStateOf("auto") }
@@ -783,6 +818,11 @@ fun SpektraScreen(
     // 叠片前的原片：撤销时重新导入它
     var compositeFrom by remember { mutableStateOf<Uri?>(null) }
     var compositeBusy by remember { mutableStateOf(false) }
+    // [r171.9.24] 导入新照片时是否保留当前调整。默认**不保留** —— 上一张的片边/
+    // 日期/暗房对下一张没有意义（用户原话：调完一张再导一张，所有内容都恢复默认）。
+    // 只有"叠片"和"撤销叠片"这两个内部导入例外：它们是从当前这张派生出来的，
+    // 用户正在那条路上，把设置清掉等于把他的叠片结果一起清了。
+    var keepSettingsOnImport by remember { mutableStateOf(false) }
     // 片边上是否印字（胶片厂商的边码）。留个开关：
     // ① 有人就喜欢只有边、没有字；② 排查时可一键回到"完全不印字"的行为对照。
     var overscanEdgeText by remember { mutableStateOf(true) }
@@ -1137,6 +1177,12 @@ fun SpektraScreen(
         val grainEff = StockGrain.amount(filmVariant, grainAmount)
         val grainOn = grainEff > 0f
         append("\"grain_active\":$grainOn,\"grain_amount\":$grainEff,")
+        // [r171.9.21] 颗粒的大小与柔和度。引擎默认是 0.2 µm² / 0.65 px，
+        // 两个倍率都乘在默认值上，所以 1× 时下发的是引擎原本的数字。
+        // 面积按线性尺寸的平方折算：把颗粒"放大一倍"就是面积乘四。
+        // 每帧显式下发（apply_delta 只写出现过的键，漏掉会残留上一张的值）。
+        append("\"grain_particle_area\":${0.2f * grainSize * grainSize},")
+        append("\"grain_blur\":${0.65f * grainSoft},")
         append("\"grain_sublayers_active\":${grainOn && !StockGrain.isMono(filmVariant)}")
         // —— 胶片细节强度（r11 第 1 批）——
         // 这三个在引擎里默认都开着且 amount=1.0（params.hpp：DirCouplers.active=true、
@@ -1198,6 +1244,13 @@ fun SpektraScreen(
             if (pairActive) append("\"overscan_pair\":true,")
             append("\"overscan_camera_seed\":$overscanCameraSeed,\"overscan_frame_seed\":$overscanFrameSeed,")
             append("\"overscan_fog\":$overscanFog,\"overscan_leaks\":$overscanLeaks,")
+            // [r171.9.21] 漏光的两组。贴孔亮边是孔壁那道光的倍数（1 = 实测），
+            // 全片柔晕是整条片的薄雾（0 = 关）。都必须在片边开着时显式下发。
+            append("\"overscan_perf_glow\":$osPerfGlow,\"overscan_perf_spread\":$osPerfSpread,")
+            append("\"overscan_halo\":$osHalo,")
+            append("\"overscan_debris\":$osDebris,\"overscan_debris_size\":$osDebrisSize,")
+            append("\"overscan_debris_strength\":$osDebrisStrength,\"overscan_debris_fiber\":$osDebrisFiber,")
+            append("\"overscan_debris_scratches\":$osDebrisScratch,")
             append("\"overscan_leak_kind\":\"$overscanLeakKind\",")
             append("\"overscan_gate\":\"$overscanGate\",\"overscan_holes\":\"$overscanHoles\",\"overscan_carrier\":\"$overscanCarrier\",")
             // [r11 第 3 批] 光圈与帧号。
@@ -1301,10 +1354,16 @@ fun SpektraScreen(
             // 开源默认日式：`'26 11 4` —— 两位年份带撇号、月日无前导零。
             val cal = java.util.Calendar.getInstance()
             val d0 = photoDate
-            val yy = (d0?.get(0) ?: cal.get(java.util.Calendar.YEAR)) % 100
+            val yFull = d0?.get(0) ?: cal.get(java.util.Calendar.YEAR)
             val mm = d0?.get(1) ?: (cal.get(java.util.Calendar.MONTH) + 1)
             val dd = d0?.get(2) ?: cal.get(java.util.Calendar.DAY_OF_MONTH)
-            val dateTxt = "'%02d %d %d".format(yy, mm, dd)
+            // [r171.9.21] 格式由用户选（年-月-日 / 月-日-年 / 四位年 / 带时分 / 时分秒…）。
+            // 时间取此刻（EXIF 只给到日期）；不选时间的格式里这几个值不参与排版。
+            val dateTxt = dateBackText(
+                dateBack.fmt, yFull, mm, dd,
+                cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE),
+                cal.get(java.util.Calendar.SECOND)
+            )
             // data 面印拍摄数据，lcd/dots 面印日期（RFC-031/033）
             // [r19] 没有 EXIF 的照片选 DATA 面，引擎会收到一个空串 —— 画面上什么都不出来，
             // 看起来就是"这个选项坏了"。这种时候退回日期字：印得出东西，也不会误导。
@@ -1318,6 +1377,8 @@ fun SpektraScreen(
             append("\"date_imprint_placement\":\"${dateBack.placement}\",")
             append("\"date_imprint_corner\":\"${dateBack.corner}\",")
             append("\"date_imprint_size\":${dateBack.size},\"date_imprint_ev\":${dateBack.ev},")
+            // [r171.9.21] 字间距（倍数）。1 = 该字面原本的间距，所以老配方不变。
+            append("\"date_imprint_tracking\":${dateBack.tracking},")
             // [r11 第 3 批] 日期距画框边缘的距离（mm，仅 placement=frame 有效）。
             // 默认 3.0 / 2.4 与引擎默认一致；只有用户拖过滑杆才不同。
             append("\"date_imprint_inset_x\":${dateInsetX},\"date_imprint_inset_y\":${dateInsetY},")
@@ -1423,6 +1484,8 @@ fun SpektraScreen(
                 // ---- 胶片细节 ----
                 rFlt("halation", { halationAmount }, { halationAmount = it }),
                 rFlt("grain", { grainAmount }, { grainAmount = it }),
+                rFlt("grainSize", { grainSize }, { grainSize = it }),
+                rFlt("grainSoft", { grainSoft }, { grainSoft = it }),
                 rBool("antihalation", { antihalationRemoved }, { antihalationRemoved = it }),
                 rFlt("glareAmount", { glareAmount }, { glareAmount = it }),
                 rFlt("dirCouplersAmount", { dirCouplersAmount }, { dirCouplersAmount = it }),
@@ -1478,6 +1541,14 @@ fun SpektraScreen(
                 rStr("osMode", { overscanMode }, { overscanMode = it }),
                 rFlt("osFog", { overscanFog }, { overscanFog = it }),
                 rFlt("osLeaks", { overscanLeaks }, { overscanLeaks = it }),
+                rFlt("osPerfGlow", { osPerfGlow }, { osPerfGlow = it }),
+                rFlt("osPerfSpread", { osPerfSpread }, { osPerfSpread = it }),
+                rFlt("osHalo", { osHalo }, { osHalo = it }),
+                rFlt("osDebris", { osDebris }, { osDebris = it }),
+                rFlt("osDebrisSize", { osDebrisSize }, { osDebrisSize = it }),
+                rFlt("osDebrisStrength", { osDebrisStrength }, { osDebrisStrength = it }),
+                rFlt("osDebrisFiber", { osDebrisFiber }, { osDebrisFiber = it }),
+                rFlt("osDebrisScratch", { osDebrisScratch }, { osDebrisScratch = it }),
                 rStr("osLeakKind", { overscanLeakKind }, { overscanLeakKind = it }),
                 rStr("osGate", { overscanGate }, { overscanGate = it }),
                 rStr("osHoles", { overscanHoles }, { overscanHoles = it }),
@@ -1501,6 +1572,8 @@ fun SpektraScreen(
                 rStr("dateCorner", { dateBack.corner }, { dateBack = dateBack.copy(corner = it) }),
                 rFlt("dateSize", { dateBack.size }, { dateBack = dateBack.copy(size = it) }),
                 rFlt("dateEv", { dateBack.ev }, { dateBack = dateBack.copy(ev = it) }),
+                rStr("dateFmt", { dateBack.fmt }, { dateBack = dateBack.copy(fmt = it) }),
+                rFlt("dateTracking", { dateBack.tracking }, { dateBack = dateBack.copy(tracking = it) }),
                 rFlt("dateInsetX", { dateInsetX }, { dateInsetX = it }),
                 rFlt("dateInsetY", { dateInsetY }, { dateInsetY = it }),
 
@@ -1632,8 +1705,11 @@ fun SpektraScreen(
     //
     // 现在复位所有可调项，只保留「选的是哪支胶片、哪张相纸」：那是"看哪一卷"，
     // 不是"怎么调"。因为一下清掉的东西比原来多得多，改成先确认再执行（见右下角动作表）。
-    fun resetAllAdjustments() {
+    fun resetAllAdjustments(commit: Boolean = true) {
         exposureEv = 0f; halationAmount = 1f; grainAmount = 1f; antihalationRemoved = false
+        // [r171.9.24] 颗粒的两个新轴（大小/柔和度）以前漏了复位 —— 「重置」之后
+        // 颗粒粗细还留着上一张的设定，看起来像没重置干净。
+        grainSize = 1f; grainSoft = 1f
         formatIdx = 2
         rotationDeg = 0f; quarterTurns = 0; flipH = false; flipV = false; cropRatioIdx = 0
         cameraCrop = null
@@ -1652,21 +1728,31 @@ fun SpektraScreen(
         overscanActive = false; overscanFog = 1f; overscanLeaks = 0f; overscanLeakKind = "auto"
         overscanGate = "auto"; overscanHoles = "white"; overscanCarrier = "none"
         overscanEdgeText = true; overscanFNumber = 0f; overscanFrameNumber = 0
+        // [r171.9.21 / .22] 漏光的两组与磨损五轴。漏了它们，「重置」之后片边里的
+        // 亮边/柔晕/尘粒还是上一张的样子 —— 那是最像"没重置"的一处。
+        osPerfGlow = 1f; osPerfSpread = 1f; osHalo = 0f
+        osDebris = 0f; osDebrisSize = 1f; osDebrisStrength = 1f
+        osDebrisFiber = 0.5f; osDebrisScratch = 0f
+        // 半格组/叠片的取景窗也回中：它们是"这张片怎么裁"，不是"看哪一卷"
+        pairActive = false; osCropCx = 0.5f; osCropCy = 0.5f; osZoom = 1f
+        bwGrade = BW_GRADE_DEFAULT
+        latitudeOn = false
         dateBack = DateBackCfg(); dateInsetX = 3f; dateInsetY = 2.4f
         scanFilm = false; autoScanPositive = false; filmTrueColor = false
         diActive = false
         // [r49.3] 解码曲线也要复位：它是"场景侧"的塑形，留在原地就不是出厂状态了
         val sceneWas = !sceneCurve.isIdentity
         sceneCurve = SceneCurve.Cfg()
-        if (sceneWas) sceneTick++
+        if (sceneWas && commit) sceneTick++
         // [r33] 调色也一起复位 —— 「重置」是"回到出厂"，留着一套曲线和暗角在画面里，
         // 用户会以为重置坏了（r30 那次已经踩过一次同类问题）。
         tone = Layer2.Cfg()
         colorHintMute[0] = true
         forceNoOverscan = false; forceNoEdgeText = false
         animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
-        renderTick++
-        thumbReq++
+        // [r171.9.24] commit=false 用于"导入新照片"：紧接着那次导入自己会出图，
+        // 这里再推一格只会让引擎拿旧会话白跑一帧。
+        if (commit) { renderTick++; thumbReq++ }
     }
 
     // 冷启动读一次配方列表（文件不存在就是空表）
@@ -2430,6 +2516,7 @@ fun SpektraScreen(
                     compositeFrom = srcUri
                     compositeBusy = false
                     status = if (compMode == 1) "半格组已拼好，正在冲洗…" else "双重曝光已叠好，正在冲洗…"
+                    keepSettingsOnImport = true
                     pendingImport.value = Uri.fromFile(f)
                 }
             } catch (t: Throwable) {
@@ -2459,6 +2546,16 @@ fun SpektraScreen(
         if (pending != null) {
             status = "正在解码照片…"
             Diagnostics.log("import", "收到 Uri=$pending")
+            // [r171.9.24] 换片即出厂。上一张的曝光/片边/日期/暗房是**针对那张照片**
+            // 的调整，带到下一张上只会让新片一开始就是错的（而且用户很难判断
+            // 哪些是"上一张留下的"）。这里不 commit：紧接着的导入自己会出图，
+            // 再推一次 renderTick 只会让引擎拿旧会话白跑一帧。
+            // 叠片/撤销叠片走 keepSettingsOnImport，不清 —— 见上面的声明。
+            if (!keepSettingsOnImport) {
+                resetAllAdjustments(commit = false)
+                Diagnostics.log("import", "换片：调整已复位到出厂")
+            }
+            keepSettingsOnImport = false
             importBusy = true
             withContext(Dispatchers.Default) {
                 // RAW 解码时引擎已经把会话建好（几十到几百 MB 的 native 内存），
@@ -2884,6 +2981,10 @@ fun SpektraScreen(
     val layFrac = remember { Animatable(0.58f) }
     // 第一次进来把手是琥珀色的（"这里可以拖"），动过一次就变回普通白
     var sheetHint by remember { mutableStateOf(true) }
+    // [r171.9.24] 放大照片时面板会自动收到底（给照片让位）。这里记着**收之前停在
+    // 哪一档** —— 用户把面板重新拉上来时回到那一档，而不是永远落在默认半开档。
+    // 他刚才正是在那个高度里调片边/暗房，位置本身就是上下文。
+    var sheetRestore by remember { mutableStateOf<Float?>(null) }
     val sheetScope = rememberCoroutineScope()
 
     // 已导出胶片条数：给"更多"里的入口显示数量；每次导出后由导出线程 +1
@@ -3161,6 +3262,8 @@ fun SpektraScreen(
                 if (kotlin.math.abs(sheetFrac.value - peekFrac) < 0.02f) return@LaunchedEffect
                 // 已经比照片档高 = 照片没被压到，不需要让位。这是 r136 的核心一行。
                 if (sheetFrac.value >= halfFrac - 0.005f) return@LaunchedEffect
+                // 换照片/改画幅后的自动落位是新的意图，旧的"收起前高度"作废
+                sheetRestore = null
                 sheetFrac.animateTo(halfFrac, sheetSpring)
                 layFrac.animateTo(halfFrac, sheetSpring)
             }
@@ -3187,7 +3290,17 @@ fun SpektraScreen(
             val settleSheet: (Float) -> Unit = { vy ->   // px/s，向下为正
                 sheetPinned = true
                 val raw = sheetFrac.value - vy * 0.10f / maxHPx
-                val target = if (raw < collapseFrac) peekFrac else raw.coerceAtMost(fullFrac)
+                // [r171.9.24] 从"被放大照片收到底"的状态拉上来时，回到收起前那一档。
+                // 只认**往上拉**（raw 已越过 collapseFrac）：继续往下甩仍然是收到底。
+                // 落点就用记下来的那一档，不吃这一甩的投影 —— 用户要的是"回到原处"，
+                // 甩多快都该落回同一个高度；想再高一点，再拉一次就是。
+                val saved = sheetRestore
+                val target = when {
+                    raw < collapseFrac -> peekFrac
+                    saved != null -> saved.coerceIn(collapseFrac, fullFrac)
+                    else -> raw.coerceAtMost(fullFrac)
+                }
+                if (target > collapseFrac) sheetRestore = null
                 // 速度不再二次交给弹簧：投影已经算过一遍，再叠 initialVelocity
                 // 会冲过目标一大段再弹回来 —— 那又变成"面板自己动"了。
                 sheetScope.launch { sheetFrac.animateTo(target, sheetSpring) }
@@ -3201,11 +3314,14 @@ fun SpektraScreen(
             // iOS 地图/音乐那些可拖动面板的通行做法，也更符合"我在翻页"的预期。
             val toggleSheet: () -> Unit = {
                 val cur = sheetFrac.value
-                val next = when {
+                val saved = sheetRestore
+                val next = if (cur < collapseFrac && saved != null) saved.coerceAtMost(fullFrac)
+                else when {
                     cur < (peekFrac + halfFrac) / 2f -> halfFrac
                     cur < (halfFrac + fullFrac) / 2f -> fullFrac
                     else -> peekFrac
                 }
+                if (next > collapseFrac) sheetRestore = null
                 animTo(next)
             }
             val dragSheet: (Float) -> Unit = { dy ->
@@ -3347,6 +3463,9 @@ fun SpektraScreen(
                                 sheetFrac.value > peekFrac + 0.02f
                             ) {
                                 sheetPinned = false
+                                // [r171.9.24] 记住让位前的高度，拉回来时回到这里
+                                if (sheetRestore == null && sheetFrac.value > collapseFrac)
+                                    sheetRestore = sheetFrac.value
                                 animTo(peekFrac)
                             }
                             // [r171.9.8] 和 r118 的 dragSheet 同型的不跟手：
@@ -3388,6 +3507,14 @@ fun SpektraScreen(
                                         panAnim.animateTo(Offset.Zero, fluidSpec<Offset>(reduceMotion))
                                     }
                                 } else {
+                                    // [r171.9.24] 双击放大也是"我要看图"，同样让位。
+                                    // 和捏合走同一条路：记下当前高度，拉回来时回到这里。
+                                    if (sheetFrac.value > peekFrac + 0.02f) {
+                                        sheetPinned = false
+                                        if (sheetRestore == null && sheetFrac.value > collapseFrac)
+                                            sheetRestore = sheetFrac.value
+                                        animTo(peekFrac)
+                                    }
                                     animScope.launch { scaleAnim.animateTo(2f, fluidSpec<Float>(reduceMotion)) }
                                 }
                             }
@@ -3915,8 +4042,14 @@ fun SpektraScreen(
                     DvPrimaryButton("导出", enabled = session != 0L) { if (session != 0L) showExport = true }
                 }
 
-                // 收起状态只留片名/工具/导出：内容不参与布局，也不会在窄高度里溢出
-                if (!collapsed) {
+                // [r171.9.24] 收起态不再把内容整棵移出组合。
+                //
+                // 原来是 `if (!collapsed) { 页签 + 内容 }` —— 放大照片时面板收到 90dp，
+                // 内容树被摘掉，`rememberScrollState` 跟着没了：面板拉回来永远停在最顶上，
+                // 用户刚在「片边」里滚到的那一段不见了（折叠状态已经提到外面，滚动没有）。
+                // 现在内容一直在，收起时靠面板自己的 clipToBounds 裁掉 —— 90dp 装不下
+                // 把手 32 + 片名 70，页签行与内容自然落在裁剪框外，屏幕上仍然只剩片名。
+                // 好处是 ScrollState 全程挂在同一棵树上，位置不会被重置。
                 // 一级切换：胶片 / 影调 / 调校
                 //
                 // [r33] 「影调」插在中间，而不是并进「调校」：调校页改的是**冲洗本身**
@@ -4116,10 +4249,18 @@ fun SpektraScreen(
                             )
                         }
                         3 -> FormatTab(
+                            openSections = formatOpen,
+                            onToggleSection = { i ->
+                                formatOpen = if (i in formatOpen) formatOpen - i else formatOpen + i
+                            },
+                            debrisOpen = debrisOpen, onDebrisOpen = { debrisOpen = it },
+                            scrollState = formatScroll,
                             formatIdx = formatIdx, onFormat = { formatIdx = it; renderTick++ },
                             antihalationRemoved = antihalationRemoved, onAntihalation = { antihalationRemoved = it; renderTick++ },
                             halation = halationAmount, onHalationChange = { halationAmount = it }, onHalationCommit = { renderTick++ },
                             grain = grainAmount, onGrainChange = { grainAmount = it }, onGrainCommit = { renderTick++ },
+                            grainSize = grainSize, onGrainSizeChange = { grainSize = it }, onGrainSizeCommit = { renderTick++ },
+                            grainSoft = grainSoft, onGrainSoftChange = { grainSoft = it }, onGrainSoftCommit = { renderTick++ },
                             grainOwn = StockGrain.own(filmVariant),
                             // [r38] 负片反差：SHOOT 层，松手才重冲负片
                             densityGamma = densityGamma, onDensityGamma = { densityGamma = it },
@@ -4147,7 +4288,10 @@ fun SpektraScreen(
                             onUndoComposite = {
                                 compositeFrom?.let { u ->
                                     pairActive = false; compositeFrom = null
-                                    if (srcUri == u) status = "当前已是叠片前的原片" else pendingImport.value = u
+                                    if (srcUri == u) status = "当前已是叠片前的原片" else {
+                                        keepSettingsOnImport = true
+                                        pendingImport.value = u
+                                    }
                                 }
                             },
                             overscanActive = overscanActive, onOverscanActive = { on ->
@@ -4173,6 +4317,14 @@ fun SpektraScreen(
                             onOpenFrame = { showOsFrame = true },
                             overscanFog = overscanFog, onOverscanFog = { overscanFog = it }, onOverscanFogCommit = { renderTick++ },
                             overscanLeaks = overscanLeaks, onOverscanLeaks = { overscanLeaks = it }, onOverscanLeaksCommit = { renderTick++ },
+                            osPerfGlow = osPerfGlow, onOsPerfGlow = { osPerfGlow = it }, onOsPerfGlowCommit = { renderTick++ },
+                            osPerfSpread = osPerfSpread, onOsPerfSpread = { osPerfSpread = it }, onOsPerfSpreadCommit = { renderTick++ },
+                            osHalo = osHalo, onOsHalo = { osHalo = it }, onOsHaloCommit = { renderTick++ },
+                            osDebris = osDebris, onOsDebris = { osDebris = it }, onOsDebrisCommit = { renderTick++ },
+                            osDebrisSize = osDebrisSize, onOsDebrisSize = { osDebrisSize = it }, onOsDebrisSizeCommit = { renderTick++ },
+                            osDebrisStrength = osDebrisStrength, onOsDebrisStrength = { osDebrisStrength = it }, onOsDebrisStrengthCommit = { renderTick++ },
+                            osDebrisFiber = osDebrisFiber, onOsDebrisFiber = { osDebrisFiber = it }, onOsDebrisFiberCommit = { renderTick++ },
+                            osDebrisScratch = osDebrisScratch, onOsDebrisScratch = { osDebrisScratch = it }, onOsDebrisScratchCommit = { renderTick++ },
                             overscanLeakKind = overscanLeakKind,
                             onOverscanLeakKind = { overscanLeakKind = it; renderTick++ },
                             overscanGate = overscanGate, onOverscanGate = { overscanGate = it; renderTick++ },
@@ -4263,7 +4415,6 @@ fun SpektraScreen(
                             reduceMotion = reduceMotion,
                         )
                     }
-                }
                 }
             }
             }   // ← 关闭 [r122] 的主界面容器 Box（浮层必须在它外面，否则会录进自己）
@@ -5564,6 +5715,7 @@ internal fun shortLabelOf(variantId: String): String {
 internal fun osFormatKey(label: String): String = when (label) {
     "135 Half" -> "135_half"
     "135 宽幅" -> "135_xpan"
+    "135 全宽" -> "135_full"
     "110 13×17" -> "110"
     "APS 16.7×30" -> "aps"
     "120 6×4.5" -> "120_645"
@@ -5586,6 +5738,7 @@ internal fun osFormatKey(label: String): String = when (label) {
 // 片边门幅的长/短比（与 overscan_port.cpp 的 kFormats 实测 gate 尺寸一致，非臆想）
 internal fun osGateRatio(format: String): Double = when (format) {
     "135_half" -> 24.0 / 18.0          // gate 24×18（portrait 半幅）
+    "135_full" -> 69.5 / 35.0          // 全宽曝光：门就是整条片宽
     "110" -> 17.0 / 13.0               // gate 17×13
     "aps" -> 30.2 / 16.7               // gate 30.2×16.7
     "135_half_pair" -> 37.0 / 24.0     // 半格组：两格 18 + 1 mm 间隔
@@ -5611,7 +5764,8 @@ private fun osBestFormat(w: Int, h: Int): String {
     if (w <= 0 || h <= 0) return "135"
     val r = maxOf(w, h).toDouble() / minOf(w, h).toDouble()
     return listOf(
-        "135" to 36.25 / 24.3, "135_half" to 24.0 / 18.0, "120_645" to 56.0 / 41.5,
+        "135" to 36.25 / 24.3, "135_half" to 24.0 / 18.0, "135_full" to 69.5 / 35.0,
+        "120_645" to 56.0 / 41.5,
         "120_6x6" to 1.0, "120_6x7" to 69.5 / 56.0, "120_6x8" to 76.0 / 56.0,
         "120_6x9" to 84.0 / 56.0, "135_xpan" to 65.0 / 24.0, "120_6x12" to 112.0 / 56.0,
         "120_6x17" to 168.0 / 56.0, "110" to 17.0 / 13.0, "aps" to 30.2 / 16.7
@@ -5624,12 +5778,55 @@ private fun osBestFormat(w: Int, h: Int): String {
 // ---------------------------------------------------------------------------
 data class DateBackCfg(
     val active: Boolean = false,
-    val style: String = "lcd",        // lcd 七段液晶 | dots 点阵 | data 拍摄数据
+    // lcd 七段液晶（斜体）| dseg 数码管（直角、粗段，MF-28 那种）| dots 点阵 | data 拍摄数据
+    val style: String = "lcd",
     val placement: String = "frame",  // frame 画面内四角 | rebate 齿孔间(135)/片边(120)
     val corner: String = "br",        // br 右下 | bl 左下 | tr 右上 | tl 左上
     val size: Float = 1f,             // 0.4…3，相对基准字号
     val ev: Float = 3.5f,             // −2…8，印字的曝光量（浓淡）
+    val fmt: String = "yy_mm_dd",     // 日期/时间格式，见 dateBackText
+    val tracking: Float = 1f,         // 字间距倍率，1 = 该字面原本的间距
 )
+
+/** 日期后背可选的格式。顺序就是界面上从左到右的顺序。 */
+internal val DATE_BACK_FORMATS = listOf(
+    "yy_mm_dd", "mm_dd_yy", "dd_mm_yy", "yyyy_mm_dd", "yy_mm_dd_hm", "dd_hhmm", "hh_mm_ss",
+)
+
+internal fun dateBackFormatLabel(fmt: String): String = when (fmt) {
+    "yy_mm_dd" -> "年 月 日"
+    "mm_dd_yy" -> "月 日 年"
+    "dd_mm_yy" -> "日 月 年"
+    "yyyy_mm_dd" -> "四位年"
+    "yy_mm_dd_hm" -> "年月日 时分"
+    "dd_hhmm" -> "日 时分"
+    "hh_mm_ss" -> "时分秒"
+    else -> fmt
+}
+
+/**
+ * 按 [fmt] 排好一行日期/时间，交给引擎。
+ *
+ * 引擎只画字形，不认日历（`DateImprintParams::text` 就是"已经排好的一串"），
+ * 所以格式全在宿主这一侧。沿用开源默认的日式写法：两位年份带撇号、月日不补零。
+ * 时间用照片的拍摄时刻（没有 EXIF 时是现在）。
+ *
+ * 分隔符只用空格和冒号 —— 七段/点阵字面只认得数字、空格、撇号、冒号，
+ * 别的字符会被当成一格空白跳过。
+ */
+internal fun dateBackText(fmt: String, year: Int, month: Int, day: Int, hh: Int, mi: Int, ss: Int): String {
+    fun p2(v: Int) = "%02d".format(v)
+    val yy = p2(year % 100)
+    return when (fmt) {
+        "mm_dd_yy" -> "$month $day '$yy"
+        "dd_mm_yy" -> "$day $month '$yy"
+        "yyyy_mm_dd" -> "$year $month $day"
+        "yy_mm_dd_hm" -> "'$yy $month $day ${p2(hh)}:${p2(mi)}"
+        "dd_hhmm" -> "$day ${p2(hh)}:${p2(mi)}"
+        "hh_mm_ss" -> "${p2(hh)}:${p2(mi)}:${p2(ss)}"
+        else -> "'$yy $month $day"
+    }
+}
 
 /**
  * 暗房（放大机 + 胶片细节强度）。r11 第 1 批。

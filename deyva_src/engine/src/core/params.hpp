@@ -232,6 +232,38 @@ struct OverscanParams {
     // pictures, the second starting one advance (19.00 mm) along the film,
     // and the gate is exposed twice on one strip.
     bool pair = false;
+    // --- the perforation's own light (FrameMatter's two leak groups) --------
+    // The hole wall already glows on a scan (RFC-032 §30.5) with a per-hole,
+    // per-stretch random strength. These two are the owner's controls on top of
+    // that draw, as multiples, so 1 is the measured look and nothing a frame
+    // does not set changes:
+    //   perf_glow   -- how bright the thin rim hugging the hole is;
+    //   perf_spread -- how far that rim's falloff reaches into the film.
+    double perf_glow = 1.0;
+    double perf_spread = 1.0;
+    // A soft veil over the whole strip, the way a light leak from the cassette
+    // or a sleeved strip's edge fogs the frame. 0 = none (the default: this is
+    // a new look, and a frame that never asks for it must render as before).
+    // Drawn as two very wide, very shallow spool leaks, so the existing fog
+    // path draws it with no new kernel.
+    double halo = 0.0;
+    // --- wear: what a strip picks up being handled -------------------------
+    // The gate it slides over, the pressure plate dragging on its base side,
+    // the dust that settles while it hangs, the scanner's rollers. None of it
+    // is in the negative's image, so none of it can come out of the
+    // photograph: it is drawn as exposure on the finished strip, over the
+    // picture and the rebate alike, the way the edge print already is.
+    //   debris           -- how many marks (0 = a clean strip);
+    //   debris_size      -- their size, a multiple of the measured fleck;
+    //   debris_strength  -- their density, a multiple;
+    //   debris_fiber     -- the share that are fibres rather than dust (0..1);
+    //   debris_scratches -- how many run the length of the strip.
+    // 0/1/1/0.5/0 is a strip that was never in a camera, i.e. nothing new.
+    double debris = 0.0;
+    double debris_size = 1.0;
+    double debris_strength = 1.0;
+    double debris_fiber = 0.5;
+    double debris_scratches = 0.0;
 };
 
 // RFC-031: the date back, exposed onto the negative from behind. 135 only by
@@ -250,8 +282,15 @@ struct DateImprintParams {
     // RFC-031 §8 (2026-10-01): three faces of one mechanism. lcd = seven
     // segments, slanted; dots = a dot-matrix date, upright; data = shooting
     // data in a 5x7 face between frames (135) or in the margin (645).
-    std::string style = "lcd";       // lcd | dots | data
+    // FrameMatter adds a fourth face: `dseg`, a DSEG7-style LED module -- the
+    // segments are plain rectangles with no slant and a wider stroke, which is
+    // what a quartz-controlled back (MF-28, Data Back N) actually looks like.
+    std::string style = "lcd";       // lcd | dseg | dots | data
     double size = 1.0;               // scale on the style's own character height
+    // Space between glyphs, as a multiple of the face's own default advance
+    // gap (seven-segment: 0.28 h). 1 = as the face was drawn before this
+    // control existed, so a frame that does not set it is unchanged.
+    double tracking = 1.0;
     std::string corner = "br";       // frame placement: br | bl | tr | tl, in the film's frame (the camera held level)
     double inset_x = 3.0;            // mm from the gate's side to the text (frame placement)
     double inset_y = 2.4;            // mm from the gate's top/bottom to the text (frame placement)

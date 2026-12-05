@@ -318,6 +318,9 @@ internal fun padOf(avail: Size): Float = min(avail.width, avail.height) * 0.045f
 /** 片门物理尺寸（mm）：长 × 短 */
 internal fun osGateMm(format: String): Pair<Float, Float> = when (format) {
     "135_half" -> 24f to 18f
+    // 135 全宽曝光（FrameMatter）：一整条 35 mm 片宽都是画面，69.5 × 35 mm。
+    // 齿孔仍然镂空，边码叠在曝光画面上。
+    "135_full" -> 69.5f to 35f
     "110" -> 17f to 13f
     "aps" -> 30.2f to 16.7f
     "135_xpan" -> 65f to 24f
@@ -341,6 +344,8 @@ internal fun osGateMm(format: String): Pair<Float, Float> = when (format) {
 
 /** 片门"横跨片基"的那一边（mm）。135 = 24.3，半格 / 宽幅 = 24，120 全系 = 56 */
 internal fun osGateAcrossMm(format: String): Float = when (format) {
+    // 全宽：门跨满整条片宽，画面一直延伸到片边、齿孔之间
+    "135_full" -> 35f
     "135_half", "135_xpan" -> 24f
     "110" -> 13f
     "aps" -> 16.7f
@@ -411,13 +416,14 @@ internal fun osVertical(format: String, picLandscape: Boolean): Boolean {
  * 落到 else 当成 135。现在只有这一份清单，另一个调用点直接读它。
  */
 internal fun osFormatList(): List<String> = listOf(
-    "135", "135_half", "135_xpan", "110", "aps",
+    "135", "135_half", "135_full", "135_xpan", "110", "aps",
     "120_645", "120_6x6", "120_6x7", "120_6x8", "120_6x9", "120_6x12", "120_6x17",
     "8_super", "16_super", "35_4perf", "65_5perf", "65_15perf",
 )
 
 internal fun osFormatShort(format: String): String = when (format) {
     "135_half" -> "半格"
+    "135_full" -> "全宽"
     "135_xpan" -> "宽幅"
     "110" -> "110"
     "aps" -> "APS"
@@ -446,6 +452,7 @@ internal fun osFormatShort(format: String): String = when (format) {
 internal fun osFormatOfShort(short: String): String? = when (short) {
     "135" -> "135"
     "半格" -> "135_half"
+    "全宽" -> "135_full"
     "宽幅" -> "135_xpan"
     "110" -> "110"
     "APS" -> "aps"

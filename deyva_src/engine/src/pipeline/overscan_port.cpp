@@ -121,6 +121,14 @@ struct Format {
     // the format is perforated (the 135 / 120 rules below).
     double margin_along;
 };
+// 135's sprocket geometry (ISO 1007: pitch 4.75, hole 1.98 x 2.80, 2.00 mm in
+// from the film edge). Only 135_full needs it here -- it is the one gate as
+// wide as its own film, so the perforations land inside the picture and the
+// date has to be kept off them -- and the port's Format table carries the
+// numbers as columns while the host's does not, so they are named once here.
+constexpr double kPerfEdge135 = 2.00;
+constexpr double kPerfH135 = 2.80;
+
 constexpr Format kFormats[] = {
     // 135: 8 perforations a frame. The gate is a camera's, not ISO's 36 x 24:
     // measured on seven strips in reference_film/135 it is 36.0-36.6 by
@@ -144,6 +152,13 @@ constexpr Format kFormats[] = {
     // XPan, a GX617 and a Linhof 617 strip are measured. The XPan advances 14
     // perforations (66.5 mm) for its 65 mm gate, counted off the perforations
     // (C8), so the 135 phase and advance error hold.
+    // FrameMatter's 135 full-width exposure: one 69.5 mm gate across the whole
+    // 35 mm strip, so the picture runs out past the perforations instead of
+    // stopping at 24 mm. `across` is the film's own width -- the gate is the
+    // strip -- and the perforations stay punched out of it (film_alpha), with
+    // the edge print lying over the exposure. The host must send a frame at
+    // 69.5:35 for the gate to land at this size (the gate is the frame).
+    {"135_full", 35.0, 35.0, 69.5, true, "square", 4.75, 1.98, 2.80, 2.00, 0.50, 0.0},
     {"135_xpan", 35.0, 24.0, 65.0, true, "square", 4.75, 1.20, 2.80, 2.00, 0.30, 0.0},
     {"120_6x12", 61.0, 56.0, 112.0, false, "square", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
     {"120_6x17", 61.0, 56.0, 168.0, false, "square", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
@@ -158,7 +173,7 @@ constexpr Format kFormats[] = {
     {"65_5perf", 64.97,  52.63, 23.01, true, "square",  4.75,  1.981, 2.794, 2.97, 0.51, 0.0},
     {"65_15perf",64.97,  52.63, 70.41, true, "square",  4.75,  1.981, 2.794, 2.97, 0.51, 0.0},
 };
-constexpr const char* kFormatNames = "135, 135_half, 110, aps, 120_645, 120_6x6, 120_6x7, 120_6x8, 120_6x9, 135_xpan, 120_6x12, 120_6x17, "
+constexpr const char* kFormatNames = "135, 135_half, 110, aps, 120_645, 120_6x6, 120_6x7, 120_6x8, 120_6x9, 135_full, 135_xpan, 120_6x12, 120_6x17, "
                                      "8_super, 16_super, 35_4perf, 65_5perf, 65_15perf";
 constexpr const char* kGateFamilies[] = {"square", "rounded", "eared", "shouldered", "kicked"};
 const Format* find_format(const std::string& name) {
@@ -318,10 +333,18 @@ struct Group {
 // Seven segments, a b c d e f g, as the data back's LCD: glyph units, digit
 // height 1, baseline at 0 (y up), no slant (the op carries the shear).
 void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op proto,
-                     std::vector<Op>& out) {
+                     double track, bool dseg, std::vector<Op>& out) {
     static const char* kSeg[10] = {"abcdef", "bc", "abged", "abgcd", "fgbc",
                                    "afgcd", "afgedc", "abc", "abcdefg", "abcdfg"};
-    const double w = 0.52 * h, th = 0.14 * h;
+    // Two faces of the same mechanism. `lcd` is the camera's own liquid-crystal
+    // back: slanted, thin strokes, wide gaps. `dseg` is a quartz-controlled LED
+    // module (MF-28, Data Back N) as the DSEG7 face draws it -- upright, a
+    // heavier stroke, a wider glyph and a tighter gap between segments. The
+    // caller supplies the slant through `proto.skew`, so nothing here bends a
+    // dseg glyph. `track` scales the gap between glyphs (1 = the face's own).
+    const double w = (dseg ? 0.56 : 0.52) * h, th = (dseg ? 0.16 : 0.14) * h;
+    const double seg_gap = (dseg ? 0.22 : 0.6) * th;
+    const double adv_gap = (dseg ? 0.30 : 0.28) * h * std::max(0.0, track);
     double x = 0.0;
     auto rect = [&](double x0, double y0, double ww, double hh) {
         Op op = proto;
@@ -337,11 +360,14 @@ void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op
         out.push_back(op);
     };
     for (char ch : text) {
-        if (ch == ' ') { x += 0.45 * h; continue; }
+        if (ch == ' ') { x += (dseg ? 0.50 : 0.45) * h; continue; }
         if (ch == '\'') { rect(x, 0.72 * h, th, 0.28 * h); x += 0.35 * h; continue; }
-        if (ch < '0' || ch > '9') { x += 0.45 * h; continue; }
+        // A colon, for the time faces ("13:05"). Two square dots on the same
+        // grid as the segments -- a seven-segment module's own punctuation.
+        if (ch == ':') { rect(x, 0.24 * h, th, th); rect(x, 0.60 * h, th, th); x += 0.40 * h; continue; }
+        if (ch < '0' || ch > '9') { x += (dseg ? 0.50 : 0.45) * h; continue; }
         const char* segs = kSeg[ch - '0'];
-        const double gap = 0.6 * th;
+        const double gap = seg_gap;
         for (const char* p = segs; *p; ++p) {
             switch (*p) {
                 case 'a': rect(x + gap, h - th, w - 2 * gap, th); break;
@@ -353,18 +379,21 @@ void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op
                 case 'c': rect(x + w - th, 0.6 * th, th, 0.5 * h - 0.9 * th); break;
             }
         }
-        x += w + 0.28 * h;
+        x += w + adv_gap;
     }
 }
 
-double seven_seg_width(const std::string& text, double h) {
+double seven_seg_width(const std::string& text, double h, double track, bool dseg) {
+    const double w = (dseg ? 0.56 : 0.52) * h;
+    const double adv_gap = (dseg ? 0.30 : 0.28) * h * std::max(0.0, track);
     double x = 0.0;
     for (char ch : text) {
-        if (ch == ' ') x += 0.45 * h;
+        if (ch == ' ') x += (dseg ? 0.50 : 0.45) * h;
         else if (ch == '\'') x += 0.35 * h;
-        else x += 0.52 * h + 0.28 * h;
+        else if (ch == ':') x += 0.40 * h;
+        else x += w + adv_gap;
     }
-    return std::max(0.0, x - 0.28 * h);
+    return std::max(0.0, x - adv_gap);
 }
 
 // A light's per-layer exposure weights through this film: sum(L * T * S_c) /
@@ -502,10 +531,22 @@ void gate_shape(OverscanLayout& L, const std::string& family, bool perforated, R
         }
     } else {
         // square: 135 bodies, 6x7 and 6x9 rangefinders -- radii from a hair to ~0.3 mm.
-        if (perforated) radii(0.10, 0.38); else radii(0.06, 0.32);
+        //
+        // [r171.9.23] Except on a perforated stock. A 135 camera locates the film
+        // by its sprocket holes and its gate is machined square, so the frame's
+        // own corners are sharp; the 0.10-0.38 mm radius this used to draw was
+        // read as "the top of the picture is cut on a curve", and on 135_full --
+        // where the gate is the whole strip -- it rounded the canvas corner
+        // itself, which is the one place a radius is unmistakably wrong. Keep a
+        // few hundredths so the corner is not idealised, and nothing more.
+        if (perforated) radii(0.0, 0.02); else radii(0.06, 0.32);
     }
     // Burrs and nicks: most gates have one or two, a tenth of a millimetre.
-    const int nicks = int(rc.uni(0.0, 2.6));
+    //
+    // [r171.9.23] Not on a perforated stock: a nick on a 135 gate is a defect in
+    // the camera, and on screen it is a lump standing proud of the frame's top
+    // edge -- exactly what the owner reported on 135 half / full / XPan.
+    const int nicks = perforated ? 0 : int(rc.uni(0.0, 2.6));
     for (int k = 0; k < nicks; ++k) {
         const int side = int(rc.uni(0.0, 4.0)) % 4;
         const double sz = rc.uni(0.04, 0.12), pos = rc.uni(0.08, 0.92), sign = rc.uni() < 0.5 ? 1.0 : -1.0;
@@ -836,6 +877,24 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
             }
         }
     }
+    // --- the strip-wide veil (FrameMatter's "全片漏光") ---------------------
+    // A cassette's light does not only creep in at one spot: a strip left at
+    // the mouth, or a sleeved strip's open end, fogs a long stretch of the
+    // frame. That is the same leak kernel with a very wide `sig_s` and a very
+    // deep `sig_t`, so it is drawn here as two of them instead of as a new
+    // pass: one from each long edge, both very shallow, their centres offset
+    // along the film so the two do not read as one symmetric band.
+    if (o.halo > 0.0) {
+        for (int k = 0; k < 2 && int(L.leaks.size()) < kMaxLeaks; ++k) {
+            OverscanLayout::Leak lk;
+            lk.s = s_lo + (s_hi - s_lo) * (0.30 + 0.40 * double(k));
+            lk.side = k;
+            lk.amp = o.halo * kMidGrey * 0.55;
+            lk.sig_s = (s_hi - s_lo) * (0.55 + 0.20 * double(k)) + 1.0;
+            lk.sig_t = 4.0 + 2.0 * double(k);
+            L.leaks.push_back(lk);
+        }
+    }
 
     // --- light colours, through this film's own sensitivity ----------------
     const std::string& ref = params_.film.info.reference_illuminant;
@@ -896,8 +955,9 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
         L.wall_tilt[0] = std::cos(ang);
         L.wall_tilt[1] = std::sin(ang);
         L.wall_parallax = 0.0;
-        L.wall_glow = L.holes_light ? rl.uni(0.02, 0.06) : rl.uni(0.01, 0.03);
-        L.wall_scatter = rl.uni(0.02, 0.035);
+        L.wall_glow = (L.holes_light ? rl.uni(0.02, 0.06) : rl.uni(0.01, 0.03)) *
+                      std::clamp(o.perf_glow, 0.0, 3.0);
+        L.wall_scatter = rl.uni(0.02, 0.035) * std::clamp(o.perf_spread, 0.2, 3.0);
         // the base's own colour: its spectral density through the scan's light,
         // in the picture's white balance (the same adaptation as the print)
         const Profile& scanned = params_.io.scan_film ? params_.film : params_.print;
@@ -2337,13 +2397,92 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
     // picture, not upright in it. A half-frame camera held level makes a
     // portrait frame with the film running across it, so there the date is
     // upright in the portrait.
+    if (o.debris > 0.0 || o.debris_scratches > 0.0) {
+        const double hs = 0.5 * (L.vertical ? L.canvas_h : L.canvas_w) * L.px;
+        const double ht = 0.5 * (L.vertical ? L.canvas_w : L.canvas_h) * L.px;
+        const double s_lo = L.cs - hs, s_hi = L.cs + hs;
+        const double t_lo = L.ct - ht, t_hi = L.ct + ht;
+        const double size = std::clamp(o.debris_size, 0.2, 3.0);
+        // Its own stream: "换卷" already reseeds the frame, and a strip that
+        // was re-wound is not the strip that was handled, so the wear follows
+        // the roll rather than the camera.
+        Rng rw(stream(frm ^ (cam << 32), kFrame, 11));
+        Group dw;
+        dw.blur_mm = 0.022 * size;
+        const double e = kMidGrey * 1.15 * std::clamp(o.debris_strength, 0.0, 3.0);
+        const double ink[3] = {1.00, 0.74, 0.48};       // the edge print's warm dust
+        for (int c = 0; c < 3; ++c) dw.exposure[c] = ink[c] * e;
+        auto quad = [&](double s0, double t0, double s1, double t1, double r) {
+            const double ds = s1 - s0, dt = t1 - t0;
+            const double len = std::sqrt(ds * ds + dt * dt);
+            if (len <= 0.0) return;
+            const double ns = -dt / len * r, nt = ds / len * r;
+            Op op;
+            op.kind = Op::Poly;
+            op.pts = {s0 + ns, t0 + nt, s1 + ns, t1 + nt, s1 - ns, t1 - nt, s0 - ns, t0 - nt};
+            dw.ops.push_back(std::move(op));
+        };
+        // Dust: round grains, from a pinprick to a fleck you would brush off.
+        // The squared draw is the reference's own -- a strip has many small
+        // specks and a few large ones.
+        const int n_dust = int(std::lround(std::clamp(o.debris, 0.0, 3.0) * 90.0));
+        for (int k = 0; k < n_dust; ++k) {
+            const double s = s_lo + (s_hi - s_lo) * rw.uni(0.0, 1.0);
+            const double t = t_lo + (t_hi - t_lo) * rw.uni(0.0, 1.0);
+            const double u = rw.uni(0.0, 1.0);
+            Op op;
+            op.kind = Op::Circle;
+            op.pts = {s, t};
+            op.size_mm = std::max(0.010, (0.022 + 0.100 * u * u) * size);
+            dw.ops.push_back(std::move(op));
+        }
+        // Fibres: a wandering line, not a straight one -- a hair lies across
+        // the film and curls.
+        const int n_fib = int(std::lround(std::clamp(o.debris, 0.0, 3.0) * 45.0 *
+                                          std::clamp(o.debris_fiber, 0.0, 1.0)));
+        for (int k = 0; k < n_fib; ++k) {
+            double s = s_lo + (s_hi - s_lo) * rw.uni(0.0, 1.0);
+            double t = t_lo + (t_hi - t_lo) * rw.uni(0.0, 1.0);
+            double a = rw.uni(0.0, 2.0 * M_PI);
+            const double r = std::max(0.007, (0.007 + 0.011 * rw.uni(0.0, 1.0)) * size);
+            const int steps = 5 + int(rw.uni(0.0, 5.0));
+            const double step = (0.09 + 0.22 * rw.uni(0.0, 1.0)) * size;
+            for (int i = 0; i < steps; ++i) {
+                a += rw.uni(-0.55, 0.55);
+                const double s2 = s + std::cos(a) * step, t2 = t + std::sin(a) * step;
+                quad(s, t, s2, t2, r);
+                s = s2; t = t2;
+            }
+        }
+        // Scratches: the length of the strip, wandering a little, the way the
+        // pressure plate or a grain of grit under it leaves them.
+        const int n_scr = int(std::lround(std::clamp(o.debris_scratches, 0.0, 3.0) * 5.0));
+        for (int k = 0; k < n_scr; ++k) {
+            double t = t_lo + (t_hi - t_lo) * rw.uni(0.06, 0.94);
+            const double r = std::max(0.008, (0.008 + 0.014 * rw.uni(0.0, 1.0)) * size);
+            const int steps = 24;
+            const double step = (s_hi - s_lo) / double(steps);
+            double s = s_lo;
+            for (int i = 0; i < steps; ++i) {
+                const double s2 = s + step;
+                const double t2 = t + rw.uni(-0.018, 0.018) * size;
+                quad(s, t, s2, t2, r);
+                s = s2; t = t2;
+            }
+        }
+        if (!dw.ops.empty()) out.push_back(std::move(dw));
+    }
+
     if (!d.active) return;
     const bool data_style = d.style == "data";
     const std::string date_text = data_style ? std::string() : d.text;
     const std::string data_text = data_style ? d.text : d.data_text;
     if (date_text.empty() && data_text.empty()) return;
     const std::string fmt = L.valid ? L.format : (o.format == "135_half" ? std::string("135_half") : std::string("135"));
-    const bool is135 = fmt == "135" || fmt == "135_half";
+    // 135_full is the same strip as 135 -- same 35 mm film, same perforation
+    // grid -- with the gate opened to the whole width, so the date back has a
+    // picture to print in exactly as it does on a full frame.
+    const bool is135 = fmt == "135" || fmt == "135_half" || fmt == "135_full";
     const bool is120 = fmt == "120_645" || fmt == "120_6x6" || fmt == "120_6x7" || fmt == "120_6x8" || fmt == "120_6x9";
     if (!is135 && !is120) return;
     Group g;
@@ -2354,11 +2493,12 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
     // A face's glyphs, laid out in glyph space (x right, y up from the
     // baseline) and mapped to film mm by `place(x, y) -> (s, t)`.
     auto draw = [&](const std::string& text, const std::string& style, double h, auto place) {
-        if (style == "lcd") {
+        if (style == "lcd" || style == "dseg") {
+            const bool dseg = style == "dseg";
             Op proto;
-            proto.skew = std::tan(8.0 * M_PI / 180.0);
+            proto.skew = dseg ? 0.0 : std::tan(8.0 * M_PI / 180.0);
             std::vector<Op> segs;
-            seven_seg_polys(text, h, 0.0, 0.0, proto, segs);
+            seven_seg_polys(text, h, 0.0, 0.0, proto, d.tracking, dseg, segs);
             for (Op& op : segs) {
                 // seven_seg_polys writes (s0 + gx, t0 - gy); undo to glyph space, then place
                 for (size_t i = 0; i + 1 < op.pts.size(); i += 2) {
@@ -2395,7 +2535,8 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
         });
     };
     auto text_width = [&](const std::string& text, const std::string& style, double h) {
-        if (style == "lcd") return seven_seg_width(text, h);
+        if (style == "lcd" || style == "dseg")
+            return seven_seg_width(text, h, d.tracking, style == "dseg");
         return dot_matrix(text, h, [](double, double, double) {});
     };
 
@@ -2433,7 +2574,19 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
     };
     const bool data_drawn = !data_text.empty() && L.valid;
     if (data_drawn) between(data_text, "data", 0.50 * k, false);
-    if (!date_text.empty() && d.placement == "rebate" && L.valid) {
+    // A gate as wide as the film eats the rebate. On 135_full the picture runs
+    // out to both film edges and the perforations are punched through it, so
+    // the inter-frame gap is a millimetre of nothing and the frame's own bottom
+    // edge is a row of holes. Two consequences: "rebate" only prints between
+    // frames if the gap can actually hold the text (otherwise it would land off
+    // the canvas and vanish), and the date, wherever it goes, has to keep clear
+    // of the sprocket band or the holes punch it out.
+    const Format* ff = find_format(fmt);
+    const bool perf_inside_gate = ff && ff->perforated && ff->across >= ff->film_w - 0.01;
+    const double perf_band = perf_inside_gate ? kPerfEdge135 + kPerfH135 + 0.35 : 0.0;
+    const bool rebate_fits = !date_text.empty() && d.placement == "rebate" && L.valid &&
+                             gap >= text_width(date_text, d.style, 0.55 * k) + 0.4;
+    if (rebate_fits) {
         between(date_text, d.style, 0.55 * k, data_drawn);
     } else if (!date_text.empty()) {
         // In the frame, at the chosen corner of the *film's* frame (the corner
@@ -2456,18 +2609,35 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
         }
         // Kept inside the frame: a large face or an inset past the frame's
         // middle would otherwise carry the text off its edge. Text wider than
-        // the frame starts at its left and is clipped by the gate.
+        // the frame starts at its left and is clipped by the gate. The inset
+        // along the film's width never goes inside the sprocket band -- with a
+        // full-width gate that band is inside the picture, and a date drawn in
+        // it is punched through by the holes.
+        const double inset_t = std::max(d.inset_y, perf_band);
         const double over = (d.style == "lcd" ? h * std::tan(8.0 * M_PI / 180.0) : 0.0) + 0.1;   // the slant, and the blur
         const double s0 = std::clamp(right ? fs + fw - d.inset_x - w : fs + d.inset_x, fs + 0.1, std::max(fs + 0.1, fs + fw - w - over));
-        const double base = std::clamp(bottom ? ft + fh - d.inset_y : ft + d.inset_y + h, std::min(ft + h + 0.1, ft + fh - 0.1), ft + fh - 0.1);
+        const double base = std::clamp(bottom ? ft + fh - inset_t : ft + inset_t + h, std::min(ft + h + 0.1, ft + fh - 0.1), ft + fh - 0.1);
         draw(date_text, d.style, h, [&](double x, double y, double& ss, double& tt) {
             const double sf = s0 + x, tf = base - y;
             if (!turned) { ss = sf; tt = tf; }
             else { ss = fh - tf; tt = sf; }       // picture x = across - t, y = s
         });
     }
-    if (g.ops.empty()) return;
-    out.push_back(g);
+    if (!g.ops.empty()) out.push_back(g);
+
+    // --- wear: dust, fibres and the scratches a strip picks up --------------
+    // A strip is handled. It slides over the gate, the pressure plate drags
+    // along its base side, dust settles while it hangs, and the scanner's
+    // rollers leave a fibre behind. None of that is in the negative's image, so
+    // none of it can come out of the photograph: it is drawn as exposure on the
+    // finished strip -- over the picture and over the rebate -- exactly as the
+    // edge print is, and with the same warm ink, so a speck reads as the dirt
+    // it is rather than as a hole in the scan.
+    //
+    // Every mark is a quad a few hundredths of a millimetre wide. Coverage is a
+    // boolean OR per sample, so a zero-width line covers nothing at all; the
+    // group's blur is what gives each mark its soft edge, and the quad's width
+    // is what decides how many samples it takes.
 }
 
 }  // namespace
@@ -2585,8 +2755,8 @@ std::string Pipeline::overscan_geometry_json() const {
 bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
     const DateImprintParams& di = params_.film_render.date_imprint;
     if (di.active) {
-        if (di.style != "lcd" && di.style != "dots" && di.style != "data") {
-            error = "date_imprint: unknown style '" + di.style + "' (lcd, dots, data)";
+        if (di.style != "lcd" && di.style != "dseg" && di.style != "dots" && di.style != "data") {
+            error = "date_imprint: unknown style '" + di.style + "' (lcd, dseg, dots, data)";
             return false;
         }
         if (di.corner != "br" && di.corner != "bl" && di.corner != "tr" && di.corner != "tl") {
