@@ -783,7 +783,13 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
     // does not sit like a wedge.
     const double half_along = 0.5 * along_px * L.px;
     const double tilt_lim = std::min(0.35, std::asin(std::min(1.0, 0.27 / half_along)) * 180.0 / M_PI);
-    L.scan_rot = std::clamp(rf.normal() * 0.14, -tilt_lim, tilt_lim) * M_PI / 180.0;
+    // [r171.9.26] A sprocket-held film is registered by its perforations: the
+    // scan's random tilt made the canvas top edge run out of the film base on
+    // one side, leaving a dark hairline above the holes on the left while the
+    // right side ran to the edge. Keep the random draw (the frame's other
+    // offsets must not move) but do not rotate a 135 canvas.
+    const double scan_deg = std::clamp(rf.normal() * 0.14, -tilt_lim, tilt_lim);
+    L.scan_rot = (fmt->perforated ? 0.0 : scan_deg) * M_PI / 180.0;
     const double ds = rf.normal() * 0.08, dt = rf.normal() * 0.06;
     const double cu = 0.5 * L.canvas_w * L.px, cv = 0.5 * L.canvas_h * L.px;
     const double c = std::cos(L.scan_rot), sn = std::sin(L.scan_rot);

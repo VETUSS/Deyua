@@ -659,7 +659,10 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
     // does not sit like a wedge.
     const double half_along = 0.5 * along_px * L.px;
     const double tilt_lim = std::min(0.35, std::asin(std::min(1.0, 0.27 / half_along)) * 180.0 / M_PI);
-    L.scan_rot = std::clamp(rf.normal() * 0.14, -tilt_lim, tilt_lim) * M_PI / 180.0;
+    // [r171.9.26] Perforated stock is registered by its holes; no random scan
+    // tilt on a 135 canvas (it left a dark hairline above the holes on one side).
+    const double scan_deg = std::clamp(rf.normal() * 0.14, -tilt_lim, tilt_lim);
+    L.scan_rot = (fmt->perforated ? 0.0 : scan_deg) * M_PI / 180.0;
     const double ds = rf.normal() * 0.08, dt = rf.normal() * 0.06;
     const double cu = 0.5 * L.canvas_w * L.px, cv = 0.5 * L.canvas_h * L.px;
     const double c = std::cos(L.scan_rot), sn = std::sin(L.scan_rot);
