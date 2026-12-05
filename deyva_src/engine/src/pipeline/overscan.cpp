@@ -469,7 +469,8 @@ void gate_shape(OverscanLayout& L, const std::string& family, bool perforated, R
         }
         quad({a0, b0, a1, b1, ax, bx}, 0.005, sign);
     }
-    L.rough_amp = rc.uni(0.003, 0.009);
+    // [r171.9.25] A die-punched 135 gate keeps only a few microns of edge tooth.
+    L.rough_amp = perforated ? 0.0012 : rc.uni(0.003, 0.009);
     L.rough_period = rc.uni(0.08, 0.20);
     L.rough_seed = uint32_t(rc.next() & 0xFFFFFFu);
 }
@@ -574,9 +575,11 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
     const double t_off = (fmt->perforated ? rc.uni(-0.10, 0.10) : rc.uni(-0.45, 0.45)) + rf.normal() * 0.025;
     L.gate_t0 = 0.5 * (L.film_w - L.gate_across) + t_off;
     L.gate_s0 = 0.0;
+    // [r171.9.25] No camera weave on a sprocket-held 135 gate: it is the last
+    // source of a non-straight top cut. 120 keeps its measured weave.
     for (int side = 0; side < 4; ++side)
         for (int k = 0; k < 3; ++k) {
-            L.wob_a[side][k] = rc.normal() * 0.012 / double(k + 1);
+            L.wob_a[side][k] = fmt->perforated ? 0.0 : rc.normal() * 0.012 / double(k + 1);
             L.wob_ph[side][k] = rc.uni(0.0, 2.0 * M_PI);
         }
     // The gate sits a fraction of a millimetre in front of the emulsion; its
