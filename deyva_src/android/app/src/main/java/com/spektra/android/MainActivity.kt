@@ -4599,6 +4599,11 @@ fun SpektraScreen(
                                 exporting = true; exportOk = null
                                 exportInfo = "$stem.${fmt.ext}"
                                 Thread {
+                                    // 重建引擎会换掉 eng/session，导出后续每一步都必须跟着换。
+                                    // 以前这里捕获的是外层的 val，设备丢失重建后继续用旧句柄。
+                                    // 声明在 try 之外：finally 里的长边还原也要用新句柄。
+                                    var curEng: SpektraEngine = eng
+                                    var curSess: Long = sess
                                     try {
                                         // [r20] HEIF 容器里没有 ICC 的位置，像素只能按 sRGB 解释：
                                         // 这一项固定用 sRGB 渲染（面板里也把"色彩"藏了），
@@ -4643,15 +4648,45 @@ fun SpektraScreen(
                                         // 已经被下一次调用冲掉。
                                         var lastRenderErr: String? = null
 
+                                        // 导出要下发的完整配方：预览那套（含片边、颗粒、印相）
+                                        // + 导出自己的色彩空间。
+                                        //
+                                        // 用**替换**而不是追加：JSON 里出现两个 output_color_space
+                                        // 键时，行为取决于引擎的解析器（取第一个还是最后一个），
+                                        // 这种"靠解析器实现细节"的写法不该出现在导出链上。
+                                        fun exportDelta(): String {
+                                            val base = buildDelta()
+                                            val swapped = base.replace(
+                                                "\"output_color_space\":\"$canvasGamut\"",
+                                                "\"output_color_space\":\"$renderColor\"")
+                                            return swapped.trimEnd().removeSuffix("}") +
+                                                ",\"output_cctf_encoding\":true}"
+                                        }
+
                                         fun renderExportFrame(tier: String, edge: Int): Frame16? =
                                             withEngineGate(60000L, "export $tier") {
-                                                eng.setParams(sess, "{\"output_color_space\":\"$renderColor\",\"output_cctf_encoding\":true}")
                                                 setStep(1, true, false); setStep(2, false, true)
+                                                // [r171.13] 顺序很要紧，片边就是丢在这一步。
+                                                //
+                                                // 1) 先定尺寸。改 `preview_long_edge` 会让引擎丢掉
+                                                //    整个 live 档缓存，片边布局也随之作废。
+                                                // 2) 再下发**完整配方**。以前这里只发色彩，靠预览
+                                                //    留下的参数出图；尺寸一变，片边要按新帧重排，
+                                                //    而重排只在收到 overscan_* 字段时才发生 ——
+                                                //    少这一步，成品就是"没有片边的照片"，
+                                                //    日志里正是 `EXPLAYOUT {"valid":false}`。
+                                                // 3) 色彩在最后覆盖：buildDelta 按预览写 sRGB，
+                                                //    导出可能是 P3 / ProPhoto，同键后者覆盖前者。
                                                 if (edge > 0) runCatching {
-                                                    eng.setParams(sess, "{\"preview_long_edge\":$edge}")
+                                                    curEng.setParams(curSess, "{\"preview_long_edge\":$edge}")
+                                                }
+                                                runCatching {
+                                                    curEng.setParams(curSess, exportDelta())
+                                                }.onFailure {
+                                                    Diagnostics.log("export", "配方下发失败（继续用上一帧参数）：${it.message}")
                                                 }
                                                 try {
-                                                    eng.renderFrame(sess, tier)
+                                                    curEng.renderFrame(curSess, tier)
                                                 } catch (t: Throwable) {
                                                     // [r40.2] 设备丢失时 renderFrame 是**抛异常**而不是
                                                     // 返回 null（日志里那句 "Vulkan compute dispatch
@@ -4690,7 +4725,7 @@ fun SpektraScreen(
                                         // 缩略图、几次胶片预览留下的块，会和 full 要的块叠在
                                         // 一起。同一张 ARW 有时能导、有时 2.9 秒 VkResult -4，
                                         // 差的就是这里。
-                                        val freedBytes = runCatching { eng.trimPool() }.getOrDefault(0L)
+                                        val freedBytes = runCatching { curEng.trimPool() }.getOrDefault(0L)
                                         Diagnostics.log("export", "显存整理：释放 " +
                                             "${freedBytes / 1048576}MiB 空闲块；${poolSummary(eng)}")
 
@@ -4708,26 +4743,53 @@ fun SpektraScreen(
                                         var usedEdge = plan?.liveEdge ?: 0
                                         var fullFrame = renderExportFrame(usedTier, usedEdge)
                                         if (fullFrame == null) {
-                                            val firstErr = lastRenderErr ?: eng.lastError()
+                                            val firstErr = lastRenderErr ?: curEng.lastError()
                                             if (GpuBudget.isDeviceLost(firstErr)) {
-                                                // 设备丢了：同一 VkDevice 上再降档也没用，只能重建引擎。
-                                                // [r40.2] 顺手把这次的画布尺寸记成"死线"（持久化），
-                                                // 下次导出直接从它下面 20% 起算 —— 这台机器不会再拿
-                                                // 同一个尺寸去撞第二次。
+                                                // [r171.13] 设备丢了 ≠ 这个尺寸装不下。
+                                                //
+                                                // VkResult -4 是**这颗 VkDevice 坏了**：同一设备上
+                                                // 任何 dispatch 都会失败，包括小尺寸。所以正确的处置是
+                                                // 重建引擎后**按同一尺寸再试一次**，而不是把尺寸记成
+                                                // 死线再报错放弃。
+                                                //
+                                                // 以前这里 `noteCanvas(attemptCanvasPx, false)` 之后
+                                                // 直接 return：用户那张 12.6 MP 的 sRGB PNG 导出失败，
+                                                // 死线被永久压到 10 MP，此后每一次导出（包括"全尺寸"）
+                                                // 都被算成"本机安全上限 115 MiB"，只能出 2961 长边。
+                                                // 重启无效 —— 死线持久化在 SharedPreferences。
+                                                Diagnostics.log("export", "设备丢失（$firstErr），" +
+                                                    "画布 ${"%.1f".format(attemptCanvasPx / 1e6)}MP 不作为尺寸上限；" +
+                                                    "重建引擎后按原尺寸重试")
+                                                lastRenderErr = null
+                                                recoverRender("导出时设备丢失")
+                                                val e2 = engine
+                                                val s2 = session
+                                                if (e2 != null && s2 != 0L) {
+                                                    curEng = e2
+                                                    curSess = s2
+                                                    fullFrame = renderExportFrame(usedTier, usedEdge)
+                                                    if (fullFrame != null) {
+                                                        Diagnostics.log("export", "重建引擎后重试成功 " +
+                                                            "${fullFrame.w}x${fullFrame.h}")
+                                                    } else {
+                                                        Diagnostics.log("export", "重建引擎后重试仍失败：" +
+                                                            "${lastRenderErr ?: e2.lastError()}")
+                                                    }
+                                                } else {
+                                                    Diagnostics.log("export", "重建引擎失败，会话未换新")
+                                                }
+                                            } else {
+                                                // 尺寸/资源类失败：这才是"这个画布装不下"的证据。
                                                 GpuBudget.noteCanvas(attemptCanvasPx, false)
-                                                Diagnostics.log("export", "设备丢失（$firstErr），画布 " +
-                                                    "${"%.1f".format(attemptCanvasPx / 1e6)}MP 记为死线；" +
-                                                    "重建引擎后重试，下次上限约 " +
-                                                    "${"%.1f".format(attemptCanvasPx * 0.8 / 1e6)}MP")
-                                                mainHandler.post { runCatching { recoverRender("导出时设备丢失") } }
-                                                exportOk = false
-                                                status = "导出失败：画布尺寸超出设备上限，已自动降档重试"
-                                                onDone(); return@Thread
+                                                Diagnostics.log("export", "首次渲染失败（$firstErr），" +
+                                                    "画布 ${"%.1f".format(attemptCanvasPx / 1e6)}MP 记为死线")
                                             }
+                                        }
+                                        if (fullFrame == null) {
                                             // 预算算漏了（例如布局还没生成）：降一档重试一次，不逐级探
                                             val retryEdge = (((plan?.liveEdge ?: maxOf(sourceW, sourceH)) * 3) / 4)
                                                 .coerceIn(640, 16384)
-                                            Diagnostics.log("export", "首次渲染失败（$firstErr），降到 $retryEdge 长边重试")
+                                            Diagnostics.log("export", "降到 $retryEdge 长边重试")
                                             usedTier = "live"
                                             usedEdge = retryEdge
                                             fullFrame = renderExportFrame(usedTier, usedEdge)
@@ -4741,12 +4803,48 @@ fun SpektraScreen(
                                         // 真正的失败原因（lastRenderErr）反而丢了。先在这里
                                         // 收口，把引擎给的错误原样交给用户。
                                         if (fullFrame == null) {
-                                            val why = lastRenderErr ?: eng.lastError() ?: "未知原因"
+                                            val why = lastRenderErr ?: curEng.lastError() ?: "未知原因"
                                             Diagnostics.log("export", "全尺寸渲染失败：$why")
                                             exportOk = false
                                             status = "导出失败：全尺寸渲染失败（$why）"
                                             onDone()
                                             return@Thread
+                                        }
+                                        // [r171.13] 片边校验：布局无效 = 这一帧没排上片边。
+                                        //
+                                        // 片边不是"画上去的一圈纹理"，它是引擎按**当前帧尺寸**
+                                        // 排出来的版（片门、齿孔、边码位置都随尺寸重算）。尺寸一变
+                                        // 布局就作废，而重排只在收到 overscan_* 字段时发生 ——
+                                        // 以前导出只发色彩，于是渲染完 `EXPLAYOUT {"valid":false}`，
+                                        // 成品是一张**没有片边**的照片，用户看到的就是这个。
+                                        //
+                                        // renderExportFrame 已经改成先发尺寸再发完整配方，
+                                        // 这里再兜一次底：无效就重下发一次配方并重渲一帧。
+                                        if (overscanActive && !forceNoOverscan) {
+                                            val lay = runCatching {
+                                                curEng.overscanLayout(curSess)
+                                            }.getOrNull() ?: ""
+                                            if (lay.contains("\"valid\":false")) {
+                                                Diagnostics.log("export", "片边布局无效，重下发配方后重渲一帧")
+                                                runCatching { curEng.setParams(curSess, buildDelta()) }
+                                                val again = renderExportFrame(usedTier, usedEdge)
+                                                val cur0 = fullFrame
+                                                if (again != null && cur0 != null &&
+                                                    again.w == cur0.w && again.h == cur0.h) {
+                                                    fullFrame = again
+                                                    val lay2 = runCatching {
+                                                        curEng.overscanLayout(curSess)
+                                                    }.getOrNull() ?: ""
+                                                    Diagnostics.log("export", "片边重排后 valid=" +
+                                                        if (lay2.contains("\"valid\":true")) "true" else "仍为 false")
+                                                    if (!lay2.contains("\"valid\":true")) {
+                                                        exportNote = listOfNotNull(exportNote,
+                                                            "本次片边未能生成，成品为无片边画面").joinToString("；")
+                                                    }
+                                                } else {
+                                                    Diagnostics.log("export", "片边重渲尺寸不符，保留首帧")
+                                                }
+                                            }
                                         }
                                         // [r40.6] 渲染自愈 —— 这是这一串问题的正解，不是又一次试探。
                                         //
@@ -4778,9 +4876,9 @@ fun SpektraScreen(
                                                 var pass = 0
                                                 while (blankCount > 0 && pass < 2) {
                                                     pass++
-                                                    runCatching { eng.trimPool() }
-                                                    val alt = renderExportFrame(
-                                                        plan?.tier ?: "full", plan?.liveEdge ?: 0)
+                                                    runCatching { curEng.trimPool() }
+                                                    // 补帧必须与首帧**同档同边**，否则尺寸对不上、缺口位置也换了一套
+                                                    val alt = renderExportFrame(usedTier, usedEdge)
                                                     if (alt == null || alt.w != keepW || alt.h != keepH) {
                                                         Diagnostics.log("export",
                                                             "渲染自愈：第 ${pass + 1} 帧尺寸不符或失败，停止重渲")
@@ -4816,7 +4914,7 @@ fun SpektraScreen(
                                                 while (fixed == null && tries < 2) {
                                                     Diagnostics.log("export", "渲染自愈：$blankCount 行仍缺，" +
                                                         "降到长边 $edge 重渲")
-                                                    runCatching { eng.trimPool() }
+                                                    runCatching { curEng.trimPool() }
                                                     val f = renderExportFrame("live", edge) ?: break
                                                     val bad = blankRowMask(f).count { it }
                                                     if (bad * 50 <= f.h) {
@@ -4849,13 +4947,19 @@ fun SpektraScreen(
                                         // 被看见的地方（放大看天空、看灰阶过渡），降到 8 bit 再调色
                                         // 等于把引擎算出的精度扔掉。
                                         val fullRaw = fullFrame?.toBitmap()
-                                        if (fullRaw == null || fullFrame == null) { Diagnostics.log("export", "full 渲染失败 ${eng.lastError()}"); exportOk = false; status = "导出失败：全尺寸渲染失败"; onDone(); return@Thread }
+                                        if (fullRaw == null || fullFrame == null) { Diagnostics.log("export", "full 渲染失败 ${curEng.lastError()}"); exportOk = false; status = "导出失败：全尺寸渲染失败"; onDone(); return@Thread }
                                         val out16 = fullFrame!!
                                         setStep(2, true, false); setStep(3, false, true)
                                         Diagnostics.log("export", "full 渲染 ${fullRaw.width}x${fullRaw.height}")
                                         // [r40.2] 记住"这个尺寸跑通了"。它是死线的反证：以后只要
                                         // 有比死线更大的画布真跑通，死线就作废（可能只是当时过热）。
-                                        GpuBudget.noteCanvas(out16.w.toLong() * out16.h, true)
+                                        //
+                                        // [r171.13] 记的是**画布**像素，不是帧像素：死线按画布
+                                        // 建立（`attemptCanvasPx`），两边单位不一致就永远清不掉
+                                        // —— 片边 1.53 时帧 6.6 MP 的画布是 10 MP，用帧数去比
+                                        // 10 MP 的死线，差着三分之一。
+                                        GpuBudget.noteCanvas(
+                                            (out16.w.toLong() * out16.h * exportArea).toLong(), true)
                                         // [r40.1] 全尺寸导出在 5780×4868 这一档出现"画面只在上半"的
                                         // 故障：画布 28 MP 时引擎的片边布局与成品尺寸对不上，需要
                                         // 引擎自己说它按什么帧、什么门幅、什么 mm/px 排的版。正常
@@ -4868,12 +4972,14 @@ fun SpektraScreen(
                                         // 永远查不到。这一句既拿到布局，也顺手把全尺寸这一帧的
                                         // 阶段探针取出来（tag^8 行剖面，能跨过任意横带）。
                                         runCatching {
-                                            Diagnostics.log("export", "EXPLAYOUT " + eng.overscanLayout(sess).take(1200))
+                                            Diagnostics.log("export", "EXPLAYOUT " + curEng.overscanLayout(curSess).take(1200))
                                         }
-                                        Diagnostics.log("export", "EXPORTDIMS tier=${plan?.tier ?: "full"} " +
-                                            "edge=${plan?.liveEdge ?: 0} src=${sourceW}x$sourceH " +
+                                        Diagnostics.log("export", "EXPORTDIMS tier=${usedTier} " +
+                                            "edge=${usedEdge} src=${sourceW}x$sourceH " +
                                             "area=${"%.3f".format(exportArea)} " +
-                                            "ssbo=${GpuBudget.usableRangeBytes(eng) / 1048576}MiB " +
+                                            "ssbo=${GpuBudget.usableRangeBytes(curEng) / 1048576}MiB" +
+                                            "（硬 ${GpuBudget.hardRangeBytes(curEng) / 1048576}MiB，" +
+                                            "${GpuBudget.learnedNote()}） " +
                                             "px=${"%.1f".format(fullRaw.width.toDouble() * fullRaw.height / 1e6)}MP")
                                         // [r40.1] 渲染后自检：把 16 bit 帧按横向切成 8 段，
                                         // 统计每段亮度均值 + "整条扫描线全为 0"的行数。全零行
@@ -5023,7 +5129,15 @@ fun SpektraScreen(
                                                 if (evStep >= 1.0) {
                                                     hdrFrame16 = withEngineGate(120000L, "export hdr frame") {
                                                         try {
-                                                            eng.setParams(sess, "{\"print_exposure\":$pe1}")
+                                                            // [r171.13] 高光帧同样要按当前尺寸重排片边：
+                                                            // 它和主图共用同一套布局，若这里只改尺寸不发
+                                                            // 配方，增益图与主图的边码位置就对不上。
+                                                            if (usedEdge > 0) runCatching {
+                                                                curEng.setParams(curSess,
+                                                                    "{\"preview_long_edge\":$usedEdge}")
+                                                            }
+                                                            runCatching { curEng.setParams(curSess, exportDelta()) }
+                                                            curEng.setParams(curSess, "{\"print_exposure\":$pe1}")
                                                             // [r171.12] 必须与主图**同档同边**。
                                                             // 走 full 会绕过预算：片边画布按源图尺寸
                                                             // 重算（12.0 MP / 144 MB），在 128 MiB 的
@@ -5031,15 +5145,11 @@ fun SpektraScreen(
                                                             // `spk_overscan_canvas: buffer exceeds ...`，
                                                             // 整张 HDR 就废了。尺寸一旦不一致，增益图
                                                             // 也会对不上，所以这一步不能省。
-                                                            if (usedEdge > 0) runCatching {
-                                                                eng.setParams(sess,
-                                                                    "{\"preview_long_edge\":$usedEdge}")
-                                                            }
-                                                            eng.reprintFrame(sess, usedTier)
+                                                            curEng.reprintFrame(curSess, usedTier)
                                                                 ?: run {
                                                                     // 没有负片缓存（比如刚导入就导出）就退回完整渲染
                                                                     Diagnostics.log("export", "高光帧 reprint 不可用，回退完整渲染")
-                                                                    eng.renderFrame(sess, usedTier)
+                                                                    curEng.renderFrame(curSess, usedTier)
                                                                 }
                                                         } catch (t: Throwable) {
                                                             Diagnostics.log("export",
@@ -5048,9 +5158,9 @@ fun SpektraScreen(
                                                         } finally {
                                                             // 无论成败都要把印相曝光还回去，否则接下来的
                                                             // 预览/再导出会全部偏暗
-                                                            runCatching { eng.setParams(sess, "{\"print_exposure\":$pe0}") }
+                                                            runCatching { curEng.setParams(curSess, "{\"print_exposure\":$pe0}") }
                                                             if (usedEdge > 0) runCatching {
-                                                                eng.setParams(sess, "{\"preview_long_edge\":1280}")
+                                                                curEng.setParams(curSess, "{\"preview_long_edge\":1280}")
                                                             }
                                                         }
                                                     }
@@ -5156,7 +5266,7 @@ fun SpektraScreen(
                                             val f = File(ctx.cacheDir, "$name.${fmt.ext}")
                                             val hb = preEncoded
                                             val ok = runCatching {
-                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, renderColor, q, meta, srcExif)
+                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, renderColor, q, meta, srcExif, out16)
                                                     ?: error("编码失败"))
                                                 FileOutputStream(f).use { it.write(bytes) }
                                             }.isSuccess
@@ -5194,7 +5304,7 @@ fun SpektraScreen(
                                                 exportOk = ok
                                                 status = if (ok) "已导出 ${fmt.label}（${out.width}×${out.height}）" else "导出失败"
                                             } else {
-                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, renderColor, q, saveDest == 0, name, meta, srcExif)
+                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, renderColor, q, saveDest == 0, name, meta, srcExif, out16)
                                                 setStep(4, true, false)
                                                 Diagnostics.log("export", "保存 ok=$ok 实际格式=$actualExt ${out.width}x${out.height}")
                                                 val dest = if (saveDest == 0) "照片" else "文件"
@@ -5244,7 +5354,7 @@ fun SpektraScreen(
                                             val cur = status ?: ""
                                             if (cur.startsWith("已导出")) status = "$cur；$note"
                                         }
-                                        runCatching { eng.setParams(sess, "{\"output_color_space\":\"sRGB\",\"output_cctf_encoding\":true}") }
+                                        runCatching { curEng.setParams(curSess, "{\"output_color_space\":\"sRGB\",\"output_cctf_encoding\":true}") }
                                     } catch (e: Exception) {
                                         Diagnostics.log("export", "异常 ${e.message}")
                                         exportOk = false; status = "导出失败：${e.message}"
@@ -5252,7 +5362,7 @@ fun SpektraScreen(
                                         // [r171.12] 导出临时抬高的预览长边统一在这里还原：
                                         // 成功、失败、以及各处 return@Thread 都会走到这一步。
                                         // 值本来就在 1280 时引擎视为无变化，不会丢缓存。
-                                        runCatching { eng.setParams(sess, "{\"preview_long_edge\":1280}") }
+                                        runCatching { curEng.setParams(curSess, "{\"preview_long_edge\":1280}") }
                                         onDone()
                                     }
                                 }.start()

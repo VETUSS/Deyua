@@ -815,6 +815,7 @@ object Exporter {
         ctx: Context, bmp: Bitmap, format: ExportFormat, colorSpace: String, quality: Int,
         saveToPhotos: Boolean, imgName: String, metadata: String,
         sourceExif: Map<String, String> = emptyMap(),
+        frame16: Frame16? = null,
     ): Pair<Boolean, String> {
         var ext = format.ext
         try {
@@ -834,7 +835,18 @@ object Exporter {
                     iccFor(colorSpace)?.let { p = embedIccPng(p, it) }
                     bytes = applyPngText(p, "Deyva", metadata)
                 }
-                ExportFormat.TIFF -> bytes = tiffEncode(bmp, 16, iccFor(colorSpace))
+                // [r171.13] 16 位 TIFF 以前是**假的**：从 8 bit Bitmap 提升
+                // （`r * 257`），只是把 256 个码值拉开成 65536 个空格，
+                // 信息量一点没多。渲染结果本来就是 rgba16（Frame16），
+                // 只有全尺寸且没被缩放时才用它，才是真正的 16 位无损。
+                ExportFormat.TIFF -> {
+                    val f16 = frame16
+                    bytes = if (f16 != null && f16.w == bmp.width && f16.h == bmp.height) {
+                        tiffEncode16(f16, iccFor(colorSpace))
+                    } else {
+                        tiffEncode(bmp, 16, iccFor(colorSpace))
+                    }
+                }
                 ExportFormat.UHDR_JPEG -> bytes = ByteArray(0) // 不应走到：HDR JPEG 走独立渲染+封装分支
                 ExportFormat.HEIF -> bytes = ByteArray(0)      // 不应走到：HEIF 由 HeifExport 编码
             }
@@ -904,6 +916,7 @@ object Exporter {
     fun encodeBytes(
         bmp: Bitmap, format: ExportFormat, colorSpace: String, quality: Int,
         metadata: String, sourceExif: Map<String, String>,
+        frame16: Frame16? = null,
     ): ByteArray? = runCatching {
         when (format) {
             ExportFormat.JPEG -> {
@@ -920,7 +933,12 @@ object Exporter {
                 iccFor(colorSpace)?.let { p = embedIccPng(p, it) }
                 applyPngText(p, "Deyva", metadata)
             }
-            ExportFormat.TIFF -> tiffEncode(bmp, 16, iccFor(colorSpace))
+            ExportFormat.TIFF -> {
+                val f16 = frame16
+                if (f16 != null && f16.w == bmp.width && f16.h == bmp.height)
+                    tiffEncode16(f16, iccFor(colorSpace))
+                else tiffEncode(bmp, 16, iccFor(colorSpace))
+            }
             ExportFormat.UHDR_JPEG -> null      // HDR 的字节不是这里产生的
             ExportFormat.HEIF -> null           // HEIF 的字节由 HeifExport 产生
         }
@@ -1076,6 +1094,63 @@ object Exporter {
             }
         }
         return -1
+    }
+
+    // [r171.13] 真 16 位 TIFF：像素直接取渲染结果的 rgba16，不经 8 bit Bitmap。
+    //
+    // 引擎吐的 Frame16 就是 rgba16 交错（每像素 4 个 Short，A 在最前），
+    // 这里取 RGB 三通道原样写进 TIFF，码值不做任何拉伸 —— 这才是"无损"。
+    private fun tiffEncode16(frame: Frame16, icc: ByteArray? = null): ByteArray {
+        val w = frame.w; val h = frame.h
+        val spp = 3; val bps = 16; val bytesPerSample = 2
+        val stripBytes = w * h * spp * bytesPerSample
+        val src = frame.px
+        val data = ByteBuffer.allocate(stripBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val need = w * h * 4
+        if (src.size < need) return tiffEncode(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), bps, icc)
+        var i = 0
+        for (p in 0 until w * h) {
+            // 布局与 Frame16.convert 一致：每像素 4 个 Short，RGB 在前、A 在最后。
+            data.putShort(src[i]); data.putShort(src[i + 1]); data.putShort(src[i + 2])
+            i += 4
+        }
+        val nEntries = 13 + (if (icc != null) 1 else 0)
+        val ifdOffset = 8
+        val bitsOffset = ifdOffset + 2 + 12 * nEntries + 4
+        val resOffset = bitsOffset + 6
+        val dataOffset = resOffset + 16
+        val iccOffset = if (icc != null) dataOffset + stripBytes else 0
+        val total = if (icc != null) iccOffset + icc!!.size else dataOffset + stripBytes
+        val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("II".toByteArray()); buf.putShort(42); buf.putInt(ifdOffset)
+        buf.putShort(nEntries.toShort())
+        fun entry(tag: Int, type: Int, count: Int, value: Int) {
+            buf.putShort(tag.toShort()); buf.putShort(type.toShort()); buf.putInt(count)
+            val bytes = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            if (type == 3 && count == 1) { bytes.putShort(value.toShort()); }
+            else bytes.putInt(value)
+            buf.put(bytes.array())
+        }
+        entry(256, 4, 1, w)
+        entry(257, 4, 1, h)
+        entry(258, 3, 3, bitsOffset)
+        entry(259, 3, 1, 1)
+        entry(262, 3, 1, 2)
+        entry(273, 4, 1, dataOffset)
+        entry(277, 3, 1, spp)
+        entry(278, 4, 1, h)
+        entry(279, 4, 1, stripBytes)
+        entry(282, 5, 1, resOffset)
+        entry(283, 5, 1, resOffset + 8)
+        entry(296, 3, 1, 2)
+        entry(284, 3, 1, 1)
+        if (icc != null) entry(34675, 7, icc.size, iccOffset)
+        buf.putInt(0)
+        buf.putShort(bps.toShort()); buf.putShort(bps.toShort()); buf.putShort(bps.toShort())
+        buf.putInt(72); buf.putInt(1); buf.putInt(72); buf.putInt(1)
+        buf.put(data.array())
+        if (icc != null) buf.put(icc)
+        return buf.array()
     }
 
     // 手写 TIFF 编码器（uncompressed RGB，16 位深，II little-endian）。icc 非空时写入 InterColorProfile(34675) 标签。

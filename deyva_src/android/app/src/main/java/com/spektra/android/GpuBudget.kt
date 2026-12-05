@@ -159,7 +159,9 @@ object GpuBudget {
                 bestPx = px
                 p?.edit()?.putLong(K_GOOD, px)?.apply()
             }
-            if (deadPx in 1 until px) {
+            // 跑通了"和死线一样大"也算反证：死线记的是画布像素，
+            // 同尺寸成功就说明那次失败不是尺寸造成的（设备丢失、过热、后台占用）。
+            if (deadPx in 1..px) {
                 deadPx = 0L
                 p?.edit()?.remove(K_BAD)?.apply()
             }
@@ -169,17 +171,31 @@ object GpuBudget {
         }
     }
 
-    /** 单块 SSBO 的可用字节数：驱动上报值与实测死线取小。 */
-    fun usableRangeBytes(engine: SpektraEngine): Long {
+    /**
+     * 驱动上报的单块可用字节数，**不含**实测死线。
+     *
+     * 死线是"某一次失败"的痕迹，不是这颗 GPU 的真实能力 —— 一次设备丢失
+     * 也会被记进来（r171.13 之前就是这样），从此把整台机器压在小图上。
+     * 用户明确要全尺寸时，用这个值去试一次，成功了再把死线清掉。
+     */
+    fun hardRangeBytes(engine: SpektraEngine): Long {
         val reported = engine.maxStorageBufferRange
         val range = if (reported >= MIN_REPORTED_RANGE) reported else FALLBACK_RANGE
-        var bytes = (range * HEADROOM).toLong()
+        return (range * HEADROOM).toLong()
+    }
+
+    /** 单块 SSBO 的可用字节数：驱动上报值与实测死线取小。 */
+    fun usableRangeBytes(engine: SpektraEngine): Long {
+        var bytes = hardRangeBytes(engine)
         if (deadPx > 0) {
             val learned = (deadPx * BACKOFF * BYTES_PER_PX).toLong()
             if (learned < bytes) bytes = learned
         }
         return bytes
     }
+
+    /** 当前死线（画布像素），0 = 没有。给日志用。 */
+    fun deadLinePx(): Long = deadPx
 
     /**
      * 一帧最多能有多少像素（`overscanArea` = 片边画布面积倍率，关片边时为 1）。
@@ -202,7 +218,14 @@ object GpuBudget {
      * 差 12%。比例要等 RAW 头读出来才知道，所以换算成长边这一步放在 native 侧做。
      */
     fun workPixels(engine: SpektraEngine, heapBytes: Long): Long {
-        val pxGpu = maxRenderPixels(engine, 1.0)
+        // [r171.13] 这里用**硬上限**，不套实测死线。
+        //
+        // 死线记的是"上一次导出失败时的画布"，而导入只是把源图解到原生
+        // （一个 12.6 MP 的平面 151 MB），跟"能不能一次写完整张画布"不是
+        // 一回事。套上死线的后果是**导入就被缩掉**：用户这台机 RAW 头那行
+        // 写着"设备预算 10 MP"，4096×3072 的源图从进门起就只有 3663 长边，
+        // 后面无论怎么选"全尺寸"都拿不回原分辨率。
+        val pxGpu = (hardRangeBytes(engine) / BYTES_PER_PX).toLong()
         val pxHeap = heapBudgetPx(heapBytes)
         return minOf(pxGpu, pxHeap).coerceAtLeast(1L)
     }
@@ -245,24 +268,56 @@ object GpuBudget {
         val framePx = srcPx * (if (kept in 0.0..1.0) kept else 1.0)
         val canvasPx = framePx * area
 
-        // 四条上限取小，单位都是**画布**像素：
+        // 三条上限取小，单位都是**画布**像素：
         //  · 机体上限（驱动值 ∩ 实测死线）；
         //  · Java 堆上限（rgba16 渲染结果是 8 B/px，全在堆上）—— 少了这一条，
         //    源图超过堆预算时 full 会直接 OOM，而不是降一档出图；
         //  · 单帧写入上限（2^24 像素，见 RENDER_PX_CEILING）—— 越过它的行
-        //    从来不会被写，以前靠渲染后的自愈去发现，等于先交 60 秒学费；
-        //  · 画布不许比原片更大 —— 片边不该让成品比相机原片还大。
+        //    从来不会被写，以前靠渲染后的自愈去发现，等于先交 60 秒学费。
+        //
+        // [r171.13] **去掉了"画布不许比原片更大"这一条。**
+        //
+        // 它原本是为了防止"把 22 MP 的画面凭空包装成 28 MP 画布"，但那条现在
+        // 由 2^24 硬上限挡着就够了。留着它的副作用是：片边一开，画布面积
+        // （帧 × 1.12~1.53）就必然超过源像素数，于是**照片本身被缩小** ——
+        // 用户选了"全尺寸 + 片边"，拿到的却是 3305 长边的照片，这正是
+        // "导出时降画质"的第二个来源。片边是外加的一圈，照片不该为它让出分辨率。
         val capDevicePx = usableRangeBytes(engine) / BYTES_PER_PX
+        val hardCapPx = hardRangeBytes(engine) / BYTES_PER_PX
         val capHeapPx = heapBudgetPx(heapBytes).toDouble()
         val capFramePx = RENDER_PX_CEILING.toDouble()
-        val capByFrame = capFramePx < capHeapPx && capFramePx < capDevicePx && capFramePx < srcPx
-        val capByHeap = !capByFrame && capHeapPx < capDevicePx && capHeapPx < srcPx
-        val capByDevice = !capByFrame && !capByHeap && capDevicePx < srcPx
-        val capPx = minOf(capDevicePx, capHeapPx, srcPx, capFramePx)
+        val capByFrame = capFramePx < capHeapPx && capFramePx < capDevicePx
+        val capByHeap = !capByFrame && capHeapPx < capDevicePx
+        val capByDevice = !capByFrame && !capByHeap
+        val capPx = minOf(capDevicePx, capHeapPx, capFramePx)
         val budget = capPx * BYTES_PER_PX
 
         val frameBytes = canvasPx * BYTES_PER_PX
         val wanted = if (targetEdge > 0) min(longEdge, targetEdge.toDouble()) else longEdge
+
+        // [r171.13] **死线不是能力，是历史。**
+        //
+        // 它由"某一次导出失败"建立，而失败可能是设备丢失（VkResult -4）——
+        // 那是这颗 VkDevice 坏了，与画布多大无关。一旦记上，预算就永久压在
+        // 死线的 80% 以下；而"清死线"的条件是"成功渲出一个比死线更大的画布"，
+        // 在预算压制下永远不可能发生 —— 死锁。
+        //
+        // 用户这台机就是这么坏掉的：一次 12.6 MP 的 PNG 导出丢了设备，
+        // 之后每一次导出都被算成"本机安全上限 115 MiB"，全分辨率再也拿不到，
+        // 重启也不恢复（死线持久化在 SharedPreferences，只在版本号变化时清）。
+        //
+        // 现在：用户明确要全尺寸、且**硬上限**装得下时，按全尺寸试一次。
+        // 成功 → 导出线程会 noteCanvas(ok=true) 把死线清掉；失败 → 降档并重记。
+        val learnedOnly = deadPx > 0 && capDevicePx < hardCapPx - 1
+        val wantsFull = wanted >= longEdge - 1.0
+        if (learnedOnly && wantsFull &&
+            canvasPx <= capFramePx &&
+            canvasPx <= capHeapPx &&
+            canvasPx <= hardCapPx
+        ) {
+            return null
+        }
+
         val overBudget = frameBytes > budget
 
         // 预算够、且用户要的就是全尺寸：交回 null，走 full。
@@ -285,17 +340,19 @@ object GpuBudget {
                 "全分辨率需要 ${"%.0f".format(needMiB)} MiB 渲染缓冲，本机堆上限 " +
                     "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
                     "（少 ${"%.1f".format(loss)}% 线性分辨率）"
-            } else if (capByDevice) {
+            } else {
+                // 只剩设备上限这一支（capByDevice 恒为兜底）。
                 val needMiB = frameBytes / 1048576.0
                 val capMiB = budget / 1048576.0
-                "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机安全上限 " +
-                    "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
-                    "（少 ${"%.1f".format(loss)}% 线性分辨率）"
-            } else {
-                // 画布比原片大：这一圈片边是"让"出来的，不是"变"出来的。
-                "片边画布 ${"%.1f".format(canvasPx / 1e6)} MP 比原片 " +
-                    "${"%.1f".format(srcPx / 1e6)} MP 还大；本次按 $edge 长边出图，" +
-                    "画布与照片同尺寸（少 ${"%.1f".format(loss)}% 线性分辨率）"
+                if (learnedOnly) {
+                    "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机实测上限 " +
+                        "${"%.0f".format(capMiB)} MiB（来自上一次失败的记录）；" +
+                        "本次按 $edge 长边出图（少 ${"%.1f".format(loss)}% 线性分辨率）"
+                } else {
+                    "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机安全上限 " +
+                        "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
+                        "（少 ${"%.1f".format(loss)}% 线性分辨率）"
+                }
             }
         } else {
             "按所选尺寸 $edge 长边直接渲染"
