@@ -6266,7 +6266,11 @@ private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, 
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    val maxEdge = 3000
+    // [r171.9.19] 3000 是给 256 MB 堆留的余量（bmp + IntArray + FloatArray 三份
+    // 同时在场，4096 长边约 251 MB）。512 MB 堆的机器没有必要吃这个亏：一张
+    // 4096×3072 的 JPEG 进来被压到 3000，导出时再想「全尺寸」也拿不回来。
+    // 按堆分档，小内存机保持原值。
+    val maxEdge = if (Runtime.getRuntime().maxMemory() >= 384L * 1024 * 1024) 4096 else 3000
     var sample = 1
     while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }

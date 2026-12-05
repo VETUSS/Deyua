@@ -80,6 +80,20 @@ object GpuBudget {
      * 区别只是现在**在渲染之前**就按它算账，不再先花两次 30 秒渲出一张半幅图。
      *
      * 留 0.4% 余量：边界是 16,777,216，取 16,700,000 让长边折算不会刚好压在线上。
+     *
+     * **r171.9.20 更正：descriptor 窗口化这条路是错的，已全部撤回。**
+     *
+     * 窗口化（`gpu::Arg::buf_window`，每 8.19 M 像素一个窗口）上线后所有片边导出
+     * 变成整幅全黑、只有齿孔是亮的。原因不在 shader，而在描述符本身：
+     * `VkDescriptorBufferInfo::offset` 在 Adreno 上同样被截到 24 位。16.5 MP 画布的
+     * 第二个窗口 offset 是 8,192,000 × 12 = 98 MB，回绕到缓冲开头，于是最后一个
+     * 窗口的像素盖掉了第一个窗口的，后 2/3 留着显存池的旧数据 —— 画布整体偏暗、
+     * 齿孔完好，`EXPORTCHECK` 只看整行是否全 0 所以一点没报警。
+     *
+     * 结论：**24 位是「shader 命名的下标」的宽度，不是字节数**（实测断点
+     * 16,778,020 像素 = 2^24 + 804，每个像素 3 个 float）。所以只要画布本身
+     * 不超过 2^24 像素，单次 dispatch 加绝对下标就是安全的，不需要也不该切片。
+     * 16.7 MP 这个 ceiling 就是那条线，主链路与片边链路共用它。
      */
     private const val RENDER_PX_CEILING = 16_700_000L
 
@@ -268,29 +282,28 @@ object GpuBudget {
         val framePx = srcPx * (if (kept in 0.0..1.0) kept else 1.0)
         val canvasPx = framePx * area
 
-        // 三条上限取小，单位都是**画布**像素：
-        //  · 机体上限（驱动值 ∩ 实测死线）；
-        //  · Java 堆上限（rgba16 渲染结果是 8 B/px，全在堆上）—— 少了这一条，
-        //    源图超过堆预算时 full 会直接 OOM，而不是降一档出图；
-        //  · 单帧写入上限（2^24 像素，见 RENDER_PX_CEILING）—— 越过它的行
-        //    从来不会被写，以前靠渲染后的自愈去发现，等于先交 60 秒学费。
+        // [r171.9.19] **上限落在画布上，不是帧上。**
         //
-        // [r171.13] **去掉了"画布不许比原片更大"这一条。**
+        // 片边不是最后一个节点：`film_overscan` 之后还有 blurs / log_curves /
+        // couplers / grain / print_spectral / glare / linear / scan_finish /
+        // edr / cctf / to_rgba16，**全部在画布尺寸下跑**。2^24 对它们是同一
+        // 堵墙（实测：18.15 MP 画布丢 409/3628 行）。
         //
-        // 它原本是为了防止"把 22 MP 的画面凭空包装成 28 MP 画布"，但那条现在
-        // 由 2^24 硬上限挡着就够了。留着它的副作用是：片边一开，画布面积
-        // （帧 × 1.12~1.53）就必然超过源像素数，于是**照片本身被缩小** ——
-        // 用户选了"全尺寸 + 片边"，拿到的却是 3305 长边的照片，这正是
-        // "导出时降画质"的第二个来源。片边是外加的一圈，照片不该为它让出分辨率。
+        // 以前按「帧 ≤ 16.7 MP」判定，于是 4096x3072 + 135 片边会先按 16.7 MP
+        // 帧渲染 30 秒、画布 18.9 MP 丢 409 行、自愈再降一档重渲一遍 —— 白跑
+        // 一整轮，还给了用户一个 5003 长边却残缺的中间结果。
+        //
+        // 现在直接把画布压在 16.7 MP 以内：135 片边（1.53x）反解到约 3815
+        // 长边，120 片边（1.13x）4096 仍能全分辨率。
         val capDevicePx = usableRangeBytes(engine) / BYTES_PER_PX
         val hardCapPx = hardRangeBytes(engine) / BYTES_PER_PX
         val capHeapPx = heapBudgetPx(heapBytes).toDouble()
-        val capFramePx = RENDER_PX_CEILING.toDouble()
-        val capByFrame = capFramePx < capHeapPx && capFramePx < capDevicePx
-        val capByHeap = !capByFrame && capHeapPx < capDevicePx
-        val capByDevice = !capByFrame && !capByHeap
-        val capPx = minOf(capDevicePx, capHeapPx, capFramePx)
-        val budget = capPx * BYTES_PER_PX
+        val capCanvasPx = minOf(RENDER_PX_CEILING.toDouble(), capDevicePx, capHeapPx)
+        val capFrameForCanvas = minOf(capCanvasPx / area, capDevicePx, capHeapPx)
+        val capCanvasPxEff = capFrameForCanvas * area
+        val capByFrame = capCanvasPx <= RENDER_PX_CEILING + 1e-6 &&
+            capCanvasPx <= capDevicePx + 1e-6
+        val budget = capCanvasPxEff * BYTES_PER_PX
 
         val frameBytes = canvasPx * BYTES_PER_PX
         val wanted = if (targetEdge > 0) min(longEdge, targetEdge.toDouble()) else longEdge
@@ -310,11 +323,7 @@ object GpuBudget {
         // 成功 → 导出线程会 noteCanvas(ok=true) 把死线清掉；失败 → 降档并重记。
         val learnedOnly = deadPx > 0 && capDevicePx < hardCapPx - 1
         val wantsFull = wanted >= longEdge - 1.0
-        if (learnedOnly && wantsFull &&
-            canvasPx <= capFramePx &&
-            canvasPx <= capHeapPx &&
-            canvasPx <= hardCapPx
-        ) {
+        if (learnedOnly && wantsFull && canvasPx <= capCanvasPxEff) {
             return null
         }
 
@@ -330,29 +339,16 @@ object GpuBudget {
         val note = if (overBudget) {
             val loss = (1.0 - edge / longEdge) * 100.0
             if (capByFrame) {
-                "这颗 GPU 单帧最多能完整写入 ${"%.1f".format(capFramePx / 1e6)} MP" +
-                    "（实测边界 2^24 像素，越过的行永不写入）；" +
-                    "全尺寸画布 ${"%.1f".format(canvasPx / 1e6)} MP，本次按 $edge 长边出图" +
-                    "（少 ${"%.1f".format(loss)}% 线性分辨率）"
-            } else if (capByHeap) {
+                "画布最多 ${"%.1f".format(capCanvasPxEff / 1e6)} MP：" +
+                    "片边之后整条显影链都在画布尺寸下跑，越过 2^24 像素的行永不写入；" +
+                    "本次按 $edge 长边出图（少 ${"%.1f".format(loss)}% 线性分辨率）。" +
+                    "关掉片边或换更窄的画幅（如 120）可拿回原生"
+            } else {
                 val needMiB = canvasPx * HEAP_BYTES_PER_PX / 1048576.0
-                val capMiB = capHeapPx * HEAP_BYTES_PER_PX / 1048576.0
+                val capMiB = capCanvasPxEff * HEAP_BYTES_PER_PX / 1048576.0
                 "全分辨率需要 ${"%.0f".format(needMiB)} MiB 渲染缓冲，本机堆上限 " +
                     "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
                     "（少 ${"%.1f".format(loss)}% 线性分辨率）"
-            } else {
-                // 只剩设备上限这一支（capByDevice 恒为兜底）。
-                val needMiB = frameBytes / 1048576.0
-                val capMiB = budget / 1048576.0
-                if (learnedOnly) {
-                    "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机实测上限 " +
-                        "${"%.0f".format(capMiB)} MiB（来自上一次失败的记录）；" +
-                        "本次按 $edge 长边出图（少 ${"%.1f".format(loss)}% 线性分辨率）"
-                } else {
-                    "全分辨率需要 ${"%.0f".format(needMiB)} MiB 画布，本机安全上限 " +
-                        "${"%.0f".format(capMiB)} MiB；本次按 $edge 长边出图" +
-                        "（少 ${"%.1f".format(loss)}% 线性分辨率）"
-                }
             }
         } else {
             "按所选尺寸 $edge 长边直接渲染"
