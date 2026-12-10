@@ -170,7 +170,9 @@ object BuildIntegrity {
  * 要求署名原作者并保留许可 —— 这些以前只写在 README 里，随包没有，等于没做。
  */
 @Composable
-fun AboutSheet(ctx: Context, liquid: LiquidSource? = null, onDismiss: () -> Unit) {
+fun AboutSheet(ctx: Context, liquid: LiquidSource? = null,
+               resetOnImport: Boolean = true, onResetOnImport: (Boolean) -> Unit = {},
+               onDismiss: () -> Unit) {
     val report = remember { BuildIntegrity.check(ctx) }
     val version = remember {
         runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: ""
@@ -227,7 +229,14 @@ fun AboutSheet(ctx: Context, liquid: LiquidSource? = null, onDismiss: () -> Unit
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter),
             )
 
+            // [r171.9.27] 换片行为：出厂默认值是"每导一张就清空调整"。有人拍一卷
+            // 连拍、只想改曝光/胶片不变，那就该能让它沿用上一张 —— 这是使用习惯，
+            // 不属于任何一张照片的配方，所以放在这里而不是调校面板里。
             Spacer(Modifier.height(8.dp))
+            Hairline(alpha = 0.06f)
+            SwitchRow("换片后恢复默认调整", resetOnImport, onResetOnImport,
+                note = "开启：导入新照片时清空曝光/片边/影调等全部调整。" +
+                    "关闭：沿用上一张调好的参数")
             Hairline(alpha = 0.06f)
             ActionRow(updLabel(st)) {
                 when (val s = st) {
@@ -461,3 +470,17 @@ private fun readNotice(ctx: Context, name: String): String =
     runCatching {
         ctx.assets.open("notices/$name").bufferedReader(Charsets.UTF_8).use { it.readText() }
     }.getOrElse { "无法读取 $name\n\n${it.message}" }
+
+/** 设置行：左边标题 + 说明，右边开关（和 Panels.kt 的 SwitchRow 同一套尺寸）。 */
+@Composable
+private fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, note: String? = null) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 50.dp)
+        .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Dv.label1, fontSize = Dv.Type.body.sp, letterSpacing = 0.2.sp)
+            if (note != null) Text(note, color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp)
+        }
+        DvToggle(checked, onChange, desc = title)
+    }
+}

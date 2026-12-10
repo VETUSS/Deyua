@@ -823,6 +823,13 @@ fun SpektraScreen(
     // 只有"叠片"和"撤销叠片"这两个内部导入例外：它们是从当前这张派生出来的，
     // 用户正在那条路上，把设置清掉等于把他的叠片结果一起清了。
     var keepSettingsOnImport by remember { mutableStateOf(false) }
+    // [r171.9.27] 换片时是否恢复默认调整。r171.9.24 起默认开（上一张的片边/日期/
+    // 暗房不该带到下一张）；关掉后导入新片沿用上一张的全部调整。持久化在 lab_prefs，
+    // 开关放在「关于」页 —— 这是"使用习惯"，不属于某一张照片的配方。
+    var resetOnImport by remember {
+        mutableStateOf(ctx.getSharedPreferences("lab_prefs", Context.MODE_PRIVATE)
+            .getBoolean("resetOnImport", true))
+    }
     // 片边上是否印字（胶片厂商的边码）。留个开关：
     // ① 有人就喜欢只有边、没有字；② 排查时可一键回到"完全不印字"的行为对照。
     var overscanEdgeText by remember { mutableStateOf(true) }
@@ -2550,10 +2557,13 @@ fun SpektraScreen(
             // 的调整，带到下一张上只会让新片一开始就是错的（而且用户很难判断
             // 哪些是"上一张留下的"）。这里不 commit：紧接着的导入自己会出图，
             // 再推一次 renderTick 只会让引擎拿旧会话白跑一帧。
-            // 叠片/撤销叠片走 keepSettingsOnImport，不清 —— 见上面的声明。
-            if (!keepSettingsOnImport) {
+            // [r171.9.27] 「关于」页开关可关掉它：关掉后沿用上一张的全部调整。
+            // 叠片/撤销叠片始终走 keepSettingsOnImport，不清 —— 见上面的声明。
+            if (!keepSettingsOnImport && resetOnImport) {
                 resetAllAdjustments(commit = false)
                 Diagnostics.log("import", "换片：调整已复位到出厂")
+            } else if (!keepSettingsOnImport) {
+                Diagnostics.log("import", "换片：沿用上一张调整（关于页开关已关）")
             }
             keepSettingsOnImport = false
             importBusy = true
@@ -4540,7 +4550,13 @@ fun SpektraScreen(
     // 许可证全文与构建校验都在这里落地。以前这一项只往 status 写一行版本号，
     // 4.5 秒后自动消失 —— 等于"关于"页什么也没告诉用户。
     if (showAbout) {
-        AboutSheet(ctx, liquid = navSrc) { showAbout = false }
+        AboutSheet(ctx, liquid = navSrc,
+            resetOnImport = resetOnImport,
+            onResetOnImport = { v ->
+                resetOnImport = v
+                ctx.getSharedPreferences("lab_prefs", Context.MODE_PRIVATE)
+                    .edit().putBoolean("resetOnImport", v).apply()
+            }) { showAbout = false }
     }
 
     // ===== 重置确认（r19 / r112 统一表）=====
