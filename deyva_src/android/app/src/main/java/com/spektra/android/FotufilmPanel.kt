@@ -9,6 +9,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -143,6 +145,7 @@ fun FotufilmPanel(
     available: Boolean,
     unavailableReason: String?,
     reduceMotion: Boolean,
+    modifier: Modifier = Modifier,
     scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
 ) {
     var tab by remember { mutableIntStateOf(0) }
@@ -151,12 +154,17 @@ fun FotufilmPanel(
     // 只列**这台机器上真有档案**的胶片：点一支没有 .fswp 的卷只会得到一句报错，
     // 那不是"可选"，是骗人。装了几支就列几支，剩下的支数如实写在下面。
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val installed = remember(available) {
-        FotufilmEngine.packs(ctx).map { it.name.substringBefore("__") }.toSet()
+    // 铺设 15 MB 档案是 IO，必须在 IO 线程做。放在 remember 里会在主线程跑，
+    // 首次切到 FotoFilm 会卡住界面（严重点就是 ANR）。
+    var installed by remember(available) { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(available) {
+        installed = withContext(Dispatchers.IO) {
+            FotufilmEngine.packs(ctx).map { it.name.substringBefore("__") }.toSet()
+        }
     }
 
     Column(
-        Modifier.fillMaxWidth().fillMaxHeight()
+        modifier.fillMaxWidth().fillMaxHeight()
             .verticalScroll(scrollState)
             .padding(vertical = 2.dp)
     ) {
@@ -227,17 +235,26 @@ fun FotufilmPanel(
                 }
             }
             1 -> Column(Modifier.fillMaxWidth()) {
+                // 只读：这个 JNI 版本（ABI 1）没有介质入参，输出介质烘焙在 .fswp 里。
+                // 做成可点的胶囊就是在骗人 —— 点了不会变。
                 SheetGroup("输出介质")
-                FotufilmCatalog.media.chunked(2).forEach { row ->
+                Text(
+                    "这一版 Fotufilm 的介质随档案烘焙（ABI 1 没有介质入参），所以这里是" +
+                        "档案自带的介质，不是可以现场切换的选项。",
+                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
+                )
+                FotufilmCatalog.media.take(6).chunked(2).forEach { row ->
                     Row(
                         Modifier.fillMaxWidth()
-                            .padding(horizontal = Dv.Space.gutter, vertical = 3.dp),
+                            .padding(horizontal = Dv.Space.gutter, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         row.forEach { m ->
-                            DvChip(m.label, cfg.mediumId == m.id,
-                                { onCfg(cfg.copy(mediumId = m.id)) }, size = 11)
+                            Text("· ${m.label}", color = Dv.label3, fontSize = 11.sp,
+                                modifier = Modifier.weight(1f))
                         }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }
@@ -302,4 +319,33 @@ fun FotufilmPanel(
         }
         Spacer(Modifier.height(12.dp))
     }
+}
+
+/**
+ * FotoFilm 的配方快照（r171.9.28）。
+ *
+ * 和 Deyva 的 76 项表**完全分开**：那边是 MainActivity 里几十个 `by remember`
+ * 变量的取/设闭包，键名与引擎字段一一对应；这边只有五个字段。共用一套 JSON
+ * 只会让"套了一看没变"这种 bug 再出现一次。
+ */
+object FotufilmRecipe {
+    fun snapshot(cfg: FotufilmCfg): String = org.json.JSONObject()
+        .put("filmId", cfg.filmId)
+        .put("mediumId", cfg.mediumId)
+        .put("kelvin", cfg.kelvin.toDouble())
+        .put("exposureEv", cfg.exposureEv.toDouble())
+        .put("seed", cfg.seed)
+        .toString()
+
+    /** 缺键一律沿用 [base]：老配方少字段时不该把用户此刻的调整抹掉。 */
+    fun apply(json: String, base: FotufilmCfg): FotufilmCfg = runCatching {
+        val o = org.json.JSONObject(json)
+        base.copy(
+            filmId = o.optString("filmId", base.filmId),
+            mediumId = o.optString("mediumId", base.mediumId),
+            kelvin = o.optDouble("kelvin", base.kelvin.toDouble()).toFloat(),
+            exposureEv = o.optDouble("exposureEv", base.exposureEv.toDouble()).toFloat(),
+            seed = o.optInt("seed", base.seed),
+        )
+    }.getOrDefault(base)
 }

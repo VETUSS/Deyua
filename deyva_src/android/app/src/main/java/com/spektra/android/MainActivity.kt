@@ -837,6 +837,18 @@ fun SpektraScreen(
     val fotuUnavailableReason = remember(engineKind) {
         if (fotuReady) null else FotufilmEngine.unavailableReason(ctx)
     }
+    // 首次真机排查最需要的一条：库有没有载入、内核在不在、档案有没有。
+    // 不铺档案（hasAnyPack 只看不写），所以这行不会拖慢启动。
+    LaunchedEffect(Unit) {
+        Diagnostics.log(
+            "fotu",
+            "lib=${com.pocketccd.prototype.fotufilm.FotufilmNative.loaded} " +
+                "abi=${runCatching { com.pocketccd.prototype.fotufilm.FotufilmNative.nativeAbiVersion() }.getOrElse { -1 }} " +
+                "native=${FotufilmEngine.available} hasPack=${FotufilmEngine.hasAnyPack(ctx)} " +
+                "reason=${FotufilmEngine.unavailableReason(ctx) ?: "ok"}",
+        )
+    }
+
     // [r171.9.27] 换片时是否恢复默认调整。r171.9.24 起默认开（上一张的片边/日期/
     // 暗房不该带到下一张）；关掉后导入新片沿用上一张的全部调整。持久化在 lab_prefs，
     // 开关放在「关于」页 —— 这是"使用习惯"，不属于某一张照片的配方。
@@ -4461,6 +4473,7 @@ fun SpektraScreen(
                         available = fotuReady,
                         unavailableReason = fotuUnavailableReason,
                         reduceMotion = reduceMotion,
+                        modifier = Modifier.weight(1f),
                         scrollState = fotuScroll,
                     )
                 }
@@ -4773,7 +4786,8 @@ fun SpektraScreen(
             liquid = navSrc,
             onDismiss = { showSaveRecipe = false },
             onSave = { name ->
-                val rec = RecipeStore.add(ctx, name, recipeSnapshot(), engineKind.id)
+                val snap = if (engineKind == EngineKind.FOTU) FotufilmRecipe.snapshot(fotuCfg) else recipeSnapshot()
+                val rec = RecipeStore.add(ctx, name, snap, engineKind.id)
                 recipes = RecipeStore.load(ctx)
                 showSaveRecipe = false
                 status = if (rec != null) "已保存配方「${rec.name}」" else "保存配方失败（详见日志）"
@@ -4786,7 +4800,13 @@ fun SpektraScreen(
             liquid = navSrc,
             onDismiss = { showRecipeList = false },
             onApply = { r ->
-                status = if (applyRecipe(r.snapshot)) "已应用配方「${r.name}」" else "配方数据损坏，未应用"
+                if (engineKind == EngineKind.FOTU) {
+                    val before = fotuCfg
+                    fotuCfg = FotufilmRecipe.apply(r.snapshot, before)
+                    status = "已应用配方「${r.name}」"
+                } else {
+                    status = if (applyRecipe(r.snapshot)) "已应用配方「${r.name}」" else "配方数据损坏，未应用"
+                }
                 showRecipeList = false
             },
             onRename = { r -> recipeRenameTarget = r },

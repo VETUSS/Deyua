@@ -10,14 +10,28 @@ package com.pocketccd.prototype.fotufilm
  * 我们自己的 APK 里提供**同一个包名 + 同一个类名**。所以这个文件不在
  * `com.spektra.android` 下 —— 它是 .so 的 ABI 契面，不是我们的业务代码。
  *
+ * **这个 object 不能是 internal**：Kotlin 会给 internal 成员的名字加模块后缀
+ * （`nativeProcess$app_release`），那样 JNI 侧按 `nativeProcess` 找符号就会
+ * `UnsatisfiedLinkError`。所以这里全部是 public。
+ *
  * 库缺失不是致命错误：没放 `.so` 时 [loaded] 为 false，界面据此把 FotoFilm
  * 面板标成"未安装"，而不是让 App 崩掉。
  */
-internal object FotufilmNative {
+object FotufilmNative {
 
     private const val LIBRARY = "fotufilm_android"
 
-    private val loadResult: Result<Unit> = runCatching { System.loadLibrary(LIBRARY) }
+    /**
+     * 上游这个 .so 是按 **API 29** 编的（ELF 里 .note.android.ident 写着 0x1d）。
+     * 应用 minSdk 是 24，所以旧机上不能硬 load：链接器会报符号缺失，日志里一片红。
+     * 这里先看系统版本，给一句人能看懂的话。
+     */
+    private val loadResult: Result<Unit> =
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            Result.failure(UnsupportedOperationException("FotoFilm 引擎需要 Android 10（API 29）以上"))
+        } else {
+            runCatching { System.loadLibrary(LIBRARY) }
+        }
 
     val loaded: Boolean get() = loadResult.isSuccess
     val loadFailure: Throwable? get() = loadResult.exceptionOrNull()
