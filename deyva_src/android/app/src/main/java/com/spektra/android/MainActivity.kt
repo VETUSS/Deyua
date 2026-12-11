@@ -2434,8 +2434,53 @@ fun SpektraScreen(
         batchStates = uris.map { "等待" }
     }
 
+    /**
+     * FotoFilm 的批量冲洗（r171.9.31）。
+     *
+     * 和 Deyva 那条**不能共用**：那边是 session → setParams → renderFrame → Layer2，
+     * 这边是"解码一张 → 整帧冲一遍 → 存"。硬套前面的流水线会得到一批空图。
+     */
+    fun runFotuBatch() {
+        val photos = batchUris
+        if (photos.isEmpty()) return
+        val cfgNow = fotuCfg
+        batchRunning = true; batchStop = false
+        batchStates = photos.map { "等待" }
+        Thread {
+            var ok = 0
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+            photos.forEachIndexed { i, uri ->
+                if (batchStop) return@forEachIndexed
+                mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "冲洗中…" } }
+                try {
+                    val src = decodeFotuSource(ctx, uri) ?: throw IllegalStateException("解不开")
+                    val out = FotufilmEngine.render(ctx, src, cfgNow)
+                        ?: throw IllegalStateException(FotufilmEngine.lastError ?: "冲洗失败")
+                    val nm = "DeyvaFoto_${stamp.format(java.util.Date())}_${i + 1}"
+                    val saved = saveJpegToGallery(ctx, out.bitmap, nm)
+                    out.bitmap.recycle()
+                    if (!saved) throw IllegalStateException("写入失败")
+                    ok++
+                    mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "已保存" } }
+                } catch (t: Throwable) {
+                    Diagnostics.log("batch", "FotoFilm 第 ${i + 1} 张失败: ${t.message}")
+                    mainHandler.post {
+                        batchStates = batchStates.toMutableList()
+                            .also { it[i] = "失败：${t.message?.take(20)}" }
+                    }
+                }
+            }
+            mainHandler.post {
+                batchRunning = false
+                status = "批量冲洗完成（FotoFilm）：$ok / ${photos.size} 张"
+            }
+        }.start()
+    }
+
     /** 批量冲洗：当前设置跑一遍选中的每张（逐张 open → 渲染 → 调色 → 写相册）。 */
     fun runBatch() {
+        // 两套引擎的流水线完全不同：FotoFilm 走自己那条。
+        if (engineKind == EngineKind.FOTU) { runFotuBatch(); return }
         val eng0 = engine ?: run { status = "引擎未就绪"; return }
         val photos = batchUris
         if (photos.isEmpty()) return

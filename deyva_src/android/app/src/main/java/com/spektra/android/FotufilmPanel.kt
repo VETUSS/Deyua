@@ -55,48 +55,55 @@ data class FotufilmCfg(
 /** 内置胶片档案清单。有 `assets/fotufilm/catalog.txt` 时以它为准。 */
 object FotufilmCatalog {
 
+    /** 与上游 47 支运行期档案一一对应（ids 取自 FILM-PROFILES.txt）。 */
     val films: List<FotuFilm> = listOf(
-        FotuFilm("gold200", "Gold 200", "color"),
-        FotuFilm("colorplus200", "ColorPlus 200", "color"),
-        FotuFilm("ultramax400", "UltraMax 400", "color"),
-        FotuFilm("ektar100", "Ektar 100", "color"),
-        FotuFilm("portra160", "Portra 160", "color"),
-        FotuFilm("portra400", "Portra 400", "color"),
-        FotuFilm("portra800", "Portra 800", "color"),
-        FotuFilm("proimage100", "Pro Image 100", "color"),
-        FotuFilm("c200", "C200", "color"),
-        FotuFilm("superia400", "Superia 400", "color"),
-        FotuFilm("pro400h", "Pro 400H", "color"),
-        FotuFilm("verita200d", "Verita 200D", "color"),
-        FotuFilm("cinestill800t", "CineStill 800T", "cine"),
-        FotuFilm("vision3_50d", "Vision3 50D", "cine"),
-        FotuFilm("vision3_250d", "Vision3 250D", "cine"),
-        FotuFilm("vision3_200t", "Vision3 200T", "cine"),
-        FotuFilm("vision3_500t", "Vision3 500T", "cine"),
-        FotuFilm("provia100f", "Provia 100F", "slide"),
-        FotuFilm("velvia50", "Velvia 50", "slide"),
-        FotuFilm("velvia100", "Velvia 100", "slide"),
-        FotuFilm("astia100f", "Astia 100F", "slide"),
-        FotuFilm("ektachrome100", "Ektachrome E100", "slide"),
-        FotuFilm("ektachrome64t", "Ektachrome 64T", "slide"),
-        FotuFilm("kodachrome25", "Kodachrome 25", "slide"),
-        FotuFilm("kodachrome64", "Kodachrome 64", "slide"),
-        FotuFilm("kodachrome200", "Kodachrome 200", "slide"),
-        FotuFilm("agfachrome50", "Agfachrome 50", "slide"),
+        FotuFilm("acros100", "Acros 100", "bw"),
+        FotuFilm("aerochrome1443", "Aerochrome 1443", "slide"),
+        FotuFilm("aerocolor2460", "Aerocolor 2460", "color"),
         FotuFilm("agfachrome100", "Agfachrome 100", "slide"),
         FotuFilm("agfachrome200", "Agfachrome 200", "slide"),
-        FotuFilm("aerochrome", "Aerochrome IR", "slide"),
-        FotuFilm("trix400", "Tri-X 400", "bw"),
+        FotuFilm("agfachrome50", "Agfachrome 50", "slide"),
+        FotuFilm("astia100f", "Astia 100F", "slide"),
+        FotuFilm("c200", "C200", "color"),
+        FotuFilm("cinestill400d", "CineStill 400D", "cine"),
+        FotuFilm("cinestill800t", "CineStill 800T", "cine"),
+        FotuFilm("delta3200", "Delta 3200", "bw"),
+        FotuFilm("doublex5222", "Double-X 5222", "bw"),
+        FotuFilm("ektachromee100", "Ektachrome E100", "slide"),
+        FotuFilm("ektar100", "Ektar 100", "color"),
+        FotuFilm("eterna500", "ETERNA 500", "cine"),
+        FotuFilm("eternavivid500", "ETERNA Vivid 500", "cine"),
+        FotuFilm("f64d", "F64D", "slide"),
+        FotuFilm("fp4plus125", "FP4 Plus 125", "bw"),
+        FotuFilm("gold200", "Gold 200", "color"),
+        FotuFilm("hp5plus400", "HP5 Plus 400", "bw"),
+        FotuFilm("infraredcolor", "Infrared Color", "slide"),
+        FotuFilm("instaxmini", "Instax Mini", "instax"),
+        FotuFilm("instaxwide", "Instax Wide", "instax"),
+        FotuFilm("kodachrome200", "Kodachrome 200", "slide"),
+        FotuFilm("kodachrome25", "Kodachrome 25", "slide"),
+        FotuFilm("kodachrome64", "Kodachrome 64", "slide"),
+        FotuFilm("kodacolor100", "Kodacolor 100", "color"),
+        FotuFilm("lomochromemetropolis", "LomoChrome Metropolis", "color"),
+        FotuFilm("lomochromepurple", "LomoChrome Purple", "color"),
+        FotuFilm("lomochrometurquoise", "LomoChrome Turquoise", "color"),
+        FotuFilm("lomocolor100", "LomoColor 100", "color"),
+        FotuFilm("phoenix200", "Phoenix 200", "color"),
+        FotuFilm("portra400", "Portra 400", "color"),
+        FotuFilm("pro160ns", "Pro 160NS", "color"),
+        FotuFilm("pro400h", "Pro 400H", "color"),
+        FotuFilm("provia100f", "Provia 100F", "slide"),
+        FotuFilm("reala100", "Reala 100", "color"),
+        FotuFilm("reala500d", "Reala 500D", "color"),
+        FotuFilm("superia200", "Superia 200", "color"),
+        FotuFilm("superia400", "Superia 400", "color"),
         FotuFilm("tmax100", "T-Max 100", "bw"),
-        FotuFilm("tmax400", "T-Max 400", "bw"),
-        FotuFilm("hp5", "HP5 Plus", "bw"),
-        FotuFilm("fp4", "FP4 Plus", "bw"),
-        FotuFilm("delta100", "Delta 100", "bw"),
-        FotuFilm("delta400", "Delta 400", "bw"),
-        FotuFilm("xp2", "XP2 Super", "bw"),
-        FotuFilm("acros100", "Acros 100", "bw"),
-        FotuFilm("panf", "Pan F Plus", "bw"),
-        FotuFilm("rollei_ir", "Rollei IR", "bw"),
+        FotuFilm("trix400", "Tri-X 400", "bw"),
+        FotuFilm("ultramax400", "UltraMax 400", "color"),
+        FotuFilm("velvia50", "Velvia 50", "slide"),
+        FotuFilm("verita200d", "Verita 200D", "color"),
+        FotuFilm("vision250d", "Vision3 250D", "cine"),
+        FotuFilm("vision500t", "Vision3 500T", "cine"),
     )
 
     val media: List<FotuMedium> = listOf(
@@ -120,7 +127,8 @@ object FotufilmCatalog {
     )
 
     private val groups = listOf(
-        "color" to "彩色负片", "cine" to "电影卷", "slide" to "反转片", "bw" to "黑白",
+        "color" to "彩色负片", "cine" to "电影卷", "slide" to "反转片",
+        "instax" to "一次成像", "bw" to "黑白",
     )
 
     fun film(id: String): FotuFilm = films.firstOrNull { it.id == id } ?: films.first()
@@ -157,7 +165,8 @@ fun FotufilmPanel(
     // 铺设 15 MB 档案是 IO，必须在 IO 线程做。放在 remember 里会在主线程跑，
     // 首次切到 FotoFilm 会卡住界面（严重点就是 ANR）。
     var installed by remember(available) { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(available) {
+    var refreshTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(available, refreshTick) {
         installed = withContext(Dispatchers.IO) {
             // 顺序不能反：先铺（assets → filesDir），再列。只列不铺永远是空的。
             val n = FotufilmEngine.provision(ctx)
@@ -231,10 +240,20 @@ fun FotufilmPanel(
                 val missing = FotufilmCatalog.films.size - installed.size
                 if (missing > 0) {
                     Text(
-                        "还有 $missing 支胶片的档案没装。补齐后会直接出现在这里，不用重装应用。",
+                        "还有 $missing 支胶片的档案没装。补齐后会直接出现，不用重装应用。",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                        modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
                     )
+                    Box(
+                        Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)
+                            .clip(RoundedCornerShape(Dv.rTile))
+                            .background(Dv.accent.copy(alpha = 0.16f))
+                            .iosTap(pressDim = 0.7f) { refreshTick++ }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Text("重新扫描档案", color = Dv.accent, fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
             1 -> Column(Modifier.fillMaxWidth()) {
