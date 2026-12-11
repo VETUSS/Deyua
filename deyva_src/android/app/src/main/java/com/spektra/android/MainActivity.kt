@@ -3083,7 +3083,49 @@ fun SpektraScreen(
         pushHistory()
     }
 
-    LaunchedEffect(previewBase, tone, renderRaw, toneSettle) {
+    // [r171.9.30] FotoFilm 的画布。
+    //
+    // 它不走 Deyva 的 session/引擎，也不套 Layer2 影调 —— FotoFilm 的模型里
+    // 曝光/光源是**胶片之前**的事，再叠一层曲线就是第二套冲洗。
+    // 所以这里直接把源图按档案帧冲一遍，再缩到屏幕尺寸当预览。
+    //
+    // 烧钱的地方：档案帧固定 4000×3000，任何一次参数变化都是整帧 CPU 冲洗
+    // （约 1–2 s）。所以拖动时用 280 ms 防抖，只冲松手后的那一次。
+    LaunchedEffect(engineKind, fotuCfg, srcUri, previewBase) {
+        if (engineKind != EngineKind.FOTU) return@LaunchedEffect
+        val uri = srcUri ?: run { preview = null; toneHist = null; return@LaunchedEffect }
+        delay(280)
+        status = "FotoFilm 正在冲洗…"
+        val src = withContext(Dispatchers.IO) { decodeFotuSource(ctx, uri, maxEdge = 1600) }
+        if (src == null) {
+            status = "FotoFilm：读不到这张图"
+            return@LaunchedEffect
+        }
+        val t0 = System.currentTimeMillis()
+        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, fotuCfg) }
+        if (out == null) {
+            status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
+            Diagnostics.log("fotu", "预览失败：${FotufilmEngine.lastError}")
+            return@LaunchedEffect
+        }
+        Diagnostics.log("fotu", "预览 ${out.width}x${out.height} 用 ${System.currentTimeMillis() - t0} ms 胶片=${fotuCfg.filmId}")
+        preview = withContext(Dispatchers.Default) {
+            val b = out.bitmap
+            val s = minOf(1f, 1400f / maxOf(b.width, b.height))
+            if (s < 1f) {
+                val small = Bitmap.createScaledBitmap(b, (b.width * s).toInt(), (b.height * s).toInt(), true)
+                b.recycle()   // 整帧 48 MB，缩完就还回去，否则下一次冲洗又要多一份
+                small
+            } else b
+        }
+        if (src !== previewBase) src.recycle()
+        status = "FotoFilm · " + FotufilmCatalog.film(fotuCfg.filmId).label
+    }
+
+    LaunchedEffect(previewBase, tone, renderRaw, toneSettle, engineKind) {
+        // FotoFilm 有自己的一条画布链（下面那个 effect），这一条不能抢：
+        // 否则每次参数变化它都会把 preview 覆盖回 Deyva 的那一帧。
+        if (engineKind == EngineKind.FOTU) return@LaunchedEffect
         val base = previewBase
         if (base == null) { preview = null; toneHist = null; return@LaunchedEffect }
         // 先把令牌换成自己：上一帧如果还在算，它下一次检查就会退出。
@@ -4621,22 +4663,8 @@ fun SpektraScreen(
             status = "FotoFilm 正在冲洗…"
             sheetScope.launch {
                 val bmp = withContext(Dispatchers.IO) {
-                    // 优先按档案尺寸（4000×3000）解码原图；RAW 解不了就退回当前预览。
-                    runCatching {
-                        val b0 = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        ctx.contentResolver.openInputStream(src)?.use {
-                            BitmapFactory.decodeStream(it, null, b0)
-                        }
-                        var sample = 1
-                        while (b0.outWidth / sample > 4000 || b0.outHeight / sample > 3000) sample *= 2
-                        val o = BitmapFactory.Options().apply {
-                            inSampleSize = sample
-                            inPreferredConfig = Bitmap.Config.ARGB_8888
-                        }
-                        ctx.contentResolver.openInputStream(src)?.use {
-                            BitmapFactory.decodeStream(it, null, o)
-                        }
-                    }.getOrNull() ?: preview
+                    // 优先按档案尺寸解码原图；RAW 解不了就退回当前预览。
+                    decodeFotuSource(ctx, src) ?: preview
                 }
                 if (bmp == null) {
                     fotuExporting = false
@@ -6442,6 +6470,44 @@ private fun readExifShooting(ctx: Context, uri: Uri): Pair<IntArray?, String> { 
     }
     return day to line
 }
+
+/**
+ * FotoFilm 的源图：按档案帧的尺寸量级解码（JPEG/PNG），RAW 交给上层兜底。
+ *
+ * 用 inSampleSize 而不是解码完整张再缩 —— 一张 6000×4000 的 24 MP 位图是 96 MB，
+ * 每拖一次滑杆都分配一份，GC 都追不上。
+ */
+private fun decodeFotuSource(ctx: Context, uri: Uri, maxEdge: Int = 4000): Bitmap? = runCatching {
+    val b0 = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, b0) }
+    if (b0.outWidth <= 0 || b0.outHeight <= 0) return@runCatching null
+    var sample = 1
+    while (maxOf(b0.outWidth, b0.outHeight) / (sample * 2) >= maxEdge) sample *= 2
+    val o = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val raw = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+        ?: return@runCatching null
+    // BitmapFactory 不读 EXIF 方向：竖拍的照片（Orientation 6/8）会横躺着进来，
+    // 再被 fitToFrame 按 4:3 裁一刀，观感就是"莫名其妙斜着的画面"。
+    val deg = runCatching {
+        ctx.contentResolver.openInputStream(uri)?.use { ins ->
+            when (ExifInterface(ins).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
+            )) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        } ?: 0f
+    }.getOrDefault(0f)
+    if (deg == 0f) raw else {
+        val m = android.graphics.Matrix().apply { postRotate(deg) }
+        Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also { raw.recycle() }
+    }
+}.getOrNull()
 
 /**
  * [r11 第 3 批] 读 EXIF 光圈。读不到返回 0（= 片边不印光圈），不编造。

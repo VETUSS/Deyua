@@ -29,7 +29,33 @@ class FotuOut(val bitmap: Bitmap, val frame16: Frame16?, val width: Int, val hei
 
 object FotufilmEngine {
 
+    /**
+     * 整幅输出平面缓存。
+     *
+     * native 侧要求三个平面都是 `outputWidth × outputHeight` 大小，4000×3000 一份
+     * 就是 48 MB、三份 144 MB。每次冲洗都重新 allocateDirect 会在原生堆里反复留
+     * 144 MB 的洞 —— 实测就是这么碎的：最后一次 48 MB 的 Bitmap 分配直接失败
+     * （"malloc_space fragmentation"）。所以按尺寸缓存、跨次复用。
+     */
+    private var cacheW = 0
+    private var cacheH = 0
+    private var cacheR: ByteBuffer? = null
+    private var cacheG: ByteBuffer? = null
+    private var cacheB: ByteBuffer? = null
+
+    private fun outputPlanes(w: Int, h: Int): Array<ByteBuffer> {
+        if (w != cacheW || h != cacheH || cacheR == null) {
+            cacheR = directFloats(w * h)
+            cacheG = directFloats(w * h)
+            cacheB = directFloats(w * h)
+            cacheW = w; cacheH = h
+            Log.i(TAG, "输出平面重建 ${w}x${h}（3 × ${w * h * 4 / 1048576} MB）")
+        }
+        return arrayOf(cacheR!!, cacheG!!, cacheB!!)
+    }
+
     private const val TAG = "FotufilmEngine"
+    private const val DEBUG_STATS = false
 
     /** 档案目录：`filesDir/fotufilm`，可由 adb push 增删。 */
     private fun dir(ctx: android.content.Context): File =
@@ -131,7 +157,9 @@ object FotufilmEngine {
                 lastError = "档案头部读不到"; return null
             }
             val pw = info[0]; val ph = info[1]
+            Log.i(TAG, "pack ${file.name} ${pw}x${ph} mask=0x${Integer.toHexString(info[2])} seed=${info[3]}")
             val halo = FotufilmNative.nativeMaxHalo(handle).coerceAtLeast(0)
+            Log.i(TAG, "pack halo=$halo")
             if (pw <= 0 || ph <= 0) { lastError = "档案尺寸非法 $pw×$ph"; return null }
 
             // 档案尺寸固定（4000×3000）。直接 createScaledBitmap 会把 3:2 / 竖幅
@@ -146,17 +174,16 @@ object FotufilmEngine {
             // 曝光 + 场景光源都作用在**线性光**域：曝光是整体乘 2^EV（这就是"多给一档光"的
             // 定义）；光源色温在黑体轨迹上取通道增益，再除以 5500K 的基准 —— 是近似，
             // 不是把场景光谱重新送进胶片的 81 波段模型（那需要 pack 里的光谱样本重算）。
-            val gains = colorGains(cfg)
+            val gains = colorGains(cfg, work)
             val gr = gains[0]; val gg = gains[1]; val gb = gains[2]
             val stripRows = 256
             val w = pw
             // **输出平面必须是整幅画布**：native 侧 writePlane 按 outputWidth × outputHeight
             // 校验容量，按条带给会直接 ERROR_BUFFER_TOO_SMALL。三平面 4000×3000 一共
             // 144 MB，所以整轮复用、不在带内重建。
-            val countAll = w * ph
-            val outR = directFloats(countAll)
-            val outG = directFloats(countAll)
-            val outB = directFloats(countAll)
+            // 三块整幅平面跨次复用：每张新图都重建 144 MB，原生堆必碎。
+            val planes = synchronized(this) { outputPlanes(w, ph) }
+            val outR = planes[0]; val outG = planes[1]; val outB = planes[2]
             val outRf = outR.asFloatBuffer(); val outGf = outG.asFloatBuffer(); val outBf = outB.asFloatBuffer()
             val encoded = IntArray(w * stripRows)
             val knee = shoulderKnee(cfg.filmId)
@@ -168,8 +195,10 @@ object FotufilmEngine {
                 val inH = inBot - inTop
                 val countIn = w * inH
 
-                val inR = directFloats(countIn); val inG = directFloats(countIn); val inB = directFloats(countIn)
-                val px = IntArray(countIn)
+                val ins = synchronized(this) { inputPlanes(countIn) }
+                val inR = ins[0]; val inG = ins[1]; val inB = ins[2]
+                if (scratchPx.size < countIn) scratchPx = IntArray(countIn)
+                val px = scratchPx
                 work.getPixels(px, 0, w, 0, inTop, w, inH)
                 decodeInto(px, countIn, inR.asFloatBuffer(), inG.asFloatBuffer(), inB.asFloatBuffer(),
                     gr, gg, gb)
@@ -183,6 +212,10 @@ object FotufilmEngine {
                     lastError = FotufilmNative.describe(code)
                     Log.w(TAG, "strip ${top}..${top + ih} 失败：$lastError")
                     return null
+                }
+                if (top == 0 && DEBUG_STATS) {
+                    Log.i(TAG, "in  R ${stats(inR, countIn)}")
+                    Log.i(TAG, "out R ${stats(outR, w * ih)} G ${stats(outG, w * ih)} B ${stats(outB, w * ih)}")
                 }
                 // kernel 按绝对行写进整幅平面：从 top 行开始取本带那 ih 行。
                 outRf.position(top * w); outGf.position(top * w); outBf.position(top * w)
@@ -214,12 +247,45 @@ object FotufilmEngine {
      * 色温用黑体轨迹的常用近似（Tanner Helland），再除以 5500K 的值归一到 1 ——
      * 这样"0 或 5500K"就是不变换，避免默认状态下悄悄改了颜色。
      */
-    private fun colorGains(cfg: FotufilmCfg): FloatArray {
-        val ev = 2f.pow(cfg.exposureEv)
+    private fun colorGains(cfg: FotufilmCfg, work: Bitmap): FloatArray {
+        // 自动曝光基准：引擎的感光曲线是"场景光"进、密度出，给它一帧白点=1 的
+        // 绝对线性值会整体过曝（实测：直方图被压进 0.63–0.92，整幅发白）。
+        // 这里按画面中位数把它定位到 18% 灰，用户再用 ±EV 相对微调 —— 和相机测光
+        // 决定曝光是同一件事。
+        val auto = autoGain(work)
+        val ev = 2f.pow(cfg.exposureEv) * auto
         if (cfg.kelvin < 1000f) return floatArrayOf(ev, ev, ev)
         val base = planck(5500f)
         val t = planck(cfg.kelvin)
         return floatArrayOf(ev * t[0] / base[0], ev * t[1] / base[1], ev * t[2] / base[2])
+    }
+
+    /** 采样求中位亮度，返回把中位压到 18% 需要乘的系数（限幅，防极端图爆掉）。 */
+    private fun autoGain(work: Bitmap): Float {
+        val w = work.width; val h = work.height
+        val stepX = (w / 96).coerceAtLeast(1)
+        val stepY = (h / 96).coerceAtLeast(1)
+        val samples = ArrayList<Float>(4096)
+        val row = IntArray(w)
+        var y = 0
+        while (y < h) {
+            work.getPixels(row, 0, w, 0, y, w, 1)
+            var x = 0
+            while (x < w) {
+                val p = row[x]
+                val lr = DECODE[(p ushr 16) and 0xFF]
+                val lg = DECODE[(p ushr 8) and 0xFF]
+                val lb = DECODE[p and 0xFF]
+                samples.add(0.2126f * lr + 0.7152f * lg + 0.0722f * lb)
+                x += stepX
+            }
+            y += stepY
+        }
+        if (samples.isEmpty()) return 1f
+        samples.sort()
+        val median = samples[samples.size / 2]
+        val g = if (median <= 1e-4f) 1f else 0.18f / median
+        return g.coerceIn(0.05f, 20f)
     }
 
     private fun planck(kelvin: Float): FloatArray {
@@ -237,21 +303,28 @@ object FotufilmEngine {
         )
     }
 
-    /** 居中裁成档案比例后再缩放，输出尺寸精确等于档案帧。 */
+    /**
+     * 居中裁成档案比例 + 缩放，一次完成。
+     *
+     * 用 `createBitmap(src, x, y, w, h, matrix, true)` 而不是"先裁一张、再缩一张"：
+     * 后者在 4000×3000 上是多一份 42 MB 的中间位图，原生堆一碎就轮到它 OOM。
+     */
     private fun fitToFrame(src: Bitmap, pw: Int, ph: Int): Bitmap {
         if (src.width == pw && src.height == ph) return src
         val targetAspect = pw.toFloat() / ph
         val srcAspect = src.width.toFloat() / src.height
-        val crop = if (srcAspect > targetAspect) {
-            val w = (src.height * targetAspect).toInt().coerceAtMost(src.width)
-            Bitmap.createBitmap(src, (src.width - w) / 2, 0, w, src.height)
+        val cw: Int; val ch: Int; val cx: Int; val cy: Int
+        if (srcAspect > targetAspect) {
+            cw = (src.height * targetAspect).toInt().coerceAtMost(src.width); ch = src.height
+            cx = (src.width - cw) / 2; cy = 0
         } else {
-            val h = (src.width / targetAspect).toInt().coerceAtMost(src.height)
-            Bitmap.createBitmap(src, 0, (src.height - h) / 2, src.width, h)
+            cw = src.width; ch = (src.width / targetAspect).toInt().coerceAtMost(src.height)
+            cx = 0; cy = (src.height - ch) / 2
         }
-        val scaled = Bitmap.createScaledBitmap(crop, pw, ph, true)
-        if (crop !== src) crop.recycle()
-        return scaled
+        val m = android.graphics.Matrix().apply {
+            setScale(pw.toFloat() / cw, ph.toFloat() / ch)
+        }
+        return Bitmap.createBitmap(src, cx, cy, cw, ch, m, true)
     }
 
     @Volatile var lastError: String? = null
@@ -284,6 +357,23 @@ object FotufilmEngine {
     private val DECODE = FloatArray(256) { i ->
         val c = i / 255f
         if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
+    }
+
+    private var scratchPx: IntArray = IntArray(0)
+    private var inCacheN = 0
+    private var inCacheR: ByteBuffer? = null
+    private var inCacheG: ByteBuffer? = null
+    private var inCacheB: ByteBuffer? = null
+
+    /** 条带输入平面：按出现过的最大条带缓存，避免每带 3 次 allocateDirect。 */
+    private fun inputPlanes(count: Int): Array<ByteBuffer> {
+        if (inCacheR == null || inCacheN < count) {
+            inCacheR = directFloats(count)
+            inCacheG = directFloats(count)
+            inCacheB = directFloats(count)
+            inCacheN = count
+        }
+        return arrayOf(inCacheR!!, inCacheG!!, inCacheB!!)
     }
 
     private fun directFloats(count: Int): ByteBuffer =
@@ -353,6 +443,19 @@ object FotufilmEngine {
         val e0 = ENCODE[idx]
         val e = e0 + (ENCODE[idx + 1] - e0) * frac
         return ((e * 65535f + 0.5f).toInt()).coerceIn(0, 65535)
+    }
+
+    private fun stats(buf: ByteBuffer, count: Int): String {
+        val f = buf.asFloatBuffer(); f.position(0)
+        var mn = Float.MAX_VALUE; var mx = -Float.MAX_VALUE; var sum = 0.0
+        val n = min(count, 400_000)
+        for (i in 0 until n) {
+            val v = f.get(i)
+            if (v < mn) mn = v
+            if (v > mx) mx = v
+            sum += v
+        }
+        return "n=$n min=%.4f max=%.4f mean=%.4f".format(mn, mx, sum / n)
     }
 
     private fun code(x: Float, knee: Float): Int {
