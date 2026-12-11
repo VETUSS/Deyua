@@ -55,7 +55,13 @@ object FotufilmEngine {
         return null
     }
 
-    /** 已安装的档案，按文件名。首次运行会把 APK 内带的种子档案铺到 filesDir。 */
+    /**
+     * 已安装的档案，按文件名。
+     *
+     * **只读，不铺**：铺设由调用方在 IO 线程先调 [provision]。曾经这两件事
+     * 绑在一起，结果"为了不阻塞主线程"把 provision 摘掉后忘了补调用，
+     * 界面上就成了"0 支可用、41 支未安装"。
+     */
     fun packs(ctx: android.content.Context): List<File> {
         return dir(ctx).listFiles { f -> f.isFile && f.name.endsWith(".fswp") }?.sortedBy { it.name }
             ?: emptyList()
@@ -79,10 +85,13 @@ object FotufilmEngine {
             runCatching { ctx.assets.list("fotufilm")?.any { it.endsWith(".fswp") } == true }
                 .getOrDefault(false)
 
-    fun provision(ctx: android.content.Context) {
+    /** 返回铺设后目录里的档案数（0 表示 assets 里没有或全部拷贝失败）。 */
+    fun provision(ctx: android.content.Context): Int {
         val d = dir(ctx)
-        if (d.listFiles { f -> f.name.endsWith(".fswp") }?.isNotEmpty() == true) return
-        val names = runCatching { ctx.assets.list("fotufilm") }.getOrNull() ?: return
+        if (d.listFiles { f -> f.name.endsWith(".fswp") }?.isNotEmpty() == true) {
+            return d.listFiles { f -> f.name.endsWith(".fswp") }?.size ?: 0
+        }
+        val names = runCatching { ctx.assets.list("fotufilm") }.getOrNull() ?: return 0
         names.filter { it.endsWith(".fswp") }.forEach { n ->
             runCatching {
                 ctx.assets.open("fotufilm/$n").use { i ->
@@ -90,6 +99,7 @@ object FotufilmEngine {
                 }
             }.onFailure { Log.w(TAG, "铺档案 $n 失败：${it.message}") }
         }
+        return d.listFiles { f -> f.name.endsWith(".fswp") }?.size ?: 0
     }
 
     /** 档案 id → 文件。文件名形如 `portra400__4000x3000.fswp`，取 `__` 前那段。 */

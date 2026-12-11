@@ -159,6 +159,9 @@ fun FotufilmPanel(
     var installed by remember(available) { mutableStateOf(emptySet<String>()) }
     LaunchedEffect(available) {
         installed = withContext(Dispatchers.IO) {
+            // 顺序不能反：先铺（assets → filesDir），再列。只列不铺永远是空的。
+            val n = FotufilmEngine.provision(ctx)
+            if (n == 0) Diagnostics.log("fotu", "档案铺设失败：assets 里没有 .fswp 或拷贝全部失败")
             FotufilmEngine.packs(ctx).map { it.name.substringBefore("__") }.toSet()
         }
     }
@@ -205,7 +208,7 @@ fun FotufilmPanel(
         when (tab) {
             0 -> Column(Modifier.fillMaxWidth()) {
                 if (installed.isEmpty()) {
-                    Text("没有可用胶片档案。", color = Dv.label3, fontSize = 11.sp,
+                    Text("正在准备胶片档案…", color = Dv.label3, fontSize = 11.sp,
                         modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp))
                 }
                 FotufilmCatalog.byGroup().forEach { (name, all) ->
@@ -228,35 +231,33 @@ fun FotufilmPanel(
                 val missing = FotufilmCatalog.films.size - installed.size
                 if (missing > 0) {
                     Text(
-                        "另有 $missing 支胶片未安装：把对应的 .fswp 放进 files/fotufilm/ 即可出现。",
+                        "还有 $missing 支胶片的档案没装。补齐后会直接出现在这里，不用重装应用。",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                         modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp),
                     )
                 }
             }
             1 -> Column(Modifier.fillMaxWidth()) {
-                // 只读：这个 JNI 版本（ABI 1）没有介质入参，输出介质烘焙在 .fswp 里。
-                // 做成可点的胶囊就是在骗人 —— 点了不会变。
                 SheetGroup("输出介质")
-                Text(
-                    "这一版 Fotufilm 的介质随档案烘焙（ABI 1 没有介质入参），所以这里是" +
-                        "档案自带的介质，不是可以现场切换的选项。",
-                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
-                )
-                FotufilmCatalog.media.take(6).chunked(2).forEach { row ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .padding(horizontal = Dv.Space.gutter, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        row.forEach { m ->
-                            Text("· ${m.label}", color = Dv.label3, fontSize = 11.sp,
-                                modifier = Modifier.weight(1f))
-                        }
-                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                // 介质是胶片档案自带的一部分（同一支卷 + 同一张纸才是一张完整的照片），
+                // 所以这里只有当前这支档案的介质，没有可切换的列表。
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(film.label, color = Dv.label1, fontSize = Dv.Type.body.sp)
+                        Text("随档案自带：${medium.note}", color = Dv.label3, fontSize = 11.sp)
                     }
+                    Text("已锁定", color = Dv.label3, fontSize = 11.sp, letterSpacing = 0.4.sp)
                 }
+                Hairline(alpha = 0.06f)
+                Text(
+                    "胶片和相纸在 Fotufilm 里是一体的：一支卷配一张纸才算一次完整的冲洗，" +
+                        "所以介质跟着档案走，不单独换。",
+                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp),
+                )
             }
             2 -> Column(Modifier.fillMaxWidth()) {
                 ParamBlock(
