@@ -217,16 +217,29 @@ object FotufilmEngine {
                     Log.i(TAG, "in  R ${stats(inR, countIn)}")
                     Log.i(TAG, "out R ${stats(outR, w * ih)} G ${stats(outG, w * ih)} B ${stats(outB, w * ih)}")
                 }
-                // kernel 按绝对行写进整幅平面：从 top 行开始取本带那 ih 行。
-                outRf.position(top * w); outGf.position(top * w); outBf.position(top * w)
-                val n = w * ih
-                encodeInto(outRf, outGf, outBf, n, encoded, knee)
-                out.setPixels(encoded, 0, w, 0, top, w, ih)
-                if (rgba16 != null) {
-                    outRf.position(top * w); outGf.position(top * w); outBf.position(top * w)
-                    encodeInto16(outRf, outGf, outBf, n, rgba16, top * w, knee)
-                }
                 top += ih
+            }
+
+            // 印相/扫描这一段：引擎交出来的是**底片**（彩色包实测只有 0.02–0.27，
+            // 黑白包 0.008–0.72）。真实链条里这是"印到相纸上/扫描仪定黑白场"的那一步，
+            // 上游把它留给宿主（JNI 注释："sRGB 编码必须由宿主完成"）。
+            // 这里按画面自己的直方图定每个通道的黑白场 —— 等同于彩扩机的自动校色。
+            val levels = autoLevels(outRf, outGf, outBf, w * ph)
+
+            var y = 0
+            while (y < ph) {
+                val rows = min(stripRows, ph - y)
+                val n = w * rows
+                outRf.position(y * w); outGf.position(y * w); outBf.position(y * w)
+                encodeInto(outRf, outGf, outBf, n, encoded, knee, levels)
+                out.setPixels(encoded, 0, w, 0, y, w, rows)
+                if (rgba16 != null) {
+                    outRf.position(y * w); outGf.position(y * w); outBf.position(y * w)
+                    // rgba16 每像素 4 个 short，基址必须 ×4；只传 y*w 会让后面几条带
+                    // 盖回前面的行，成品上只有顶上一条有画面、其余全黑。
+                    encodeInto16(outRf, outGf, outBf, n, rgba16, y * w * 4, knee, levels)
+                }
+                y += rows
             }
             if (work !== src) work.recycle()
             // 直接交档案帧（4000×3000），**不**放大回源图尺寸：放大不增加任何真实信息，
@@ -399,10 +412,12 @@ object FotufilmEngine {
 
     /** 线性 Display P3 → sRGB 8bit，带肩部与 clamp。 */
     private fun encodeInto(r: java.nio.FloatBuffer, g: java.nio.FloatBuffer,
-                           b: java.nio.FloatBuffer, count: Int, out: IntArray, knee: Float) {
-        r.position(0); g.position(0); b.position(0)
+                           b: java.nio.FloatBuffer, count: Int, out: IntArray, knee: Float,
+                           lv: Levels) {
         for (i in 0 until count) {
-            val pr = r.get(); val pg = g.get(); val pb = b.get()
+            val pr = norm(r.get(), lv.bl[0], lv.wh[0])
+            val pg = norm(g.get(), lv.bl[1], lv.wh[1])
+            val pb = norm(b.get(), lv.bl[2], lv.wh[2])
             val sr = P3_TO_SRGB[0] * pr + P3_TO_SRGB[1] * pg + P3_TO_SRGB[2] * pb
             val sg = P3_TO_SRGB[3] * pr + P3_TO_SRGB[4] * pg + P3_TO_SRGB[5] * pb
             val sb = P3_TO_SRGB[6] * pr + P3_TO_SRGB[7] * pg + P3_TO_SRGB[8] * pb
@@ -413,11 +428,13 @@ object FotufilmEngine {
     /** 与 [encodeInto] 同一条曲线，但量化到 16 bit（0…65535），写进 rgba16 平面。 */
     private fun encodeInto16(
         r: java.nio.FloatBuffer, g: java.nio.FloatBuffer, b: java.nio.FloatBuffer,
-        count: Int, dst: ShortArray, basePixel: Int, knee: Float,
+        count: Int, dst: ShortArray, basePixel: Int, knee: Float, lv: Levels,
     ) {
         var p = basePixel
         for (i in 0 until count) {
-            val pr = r.get(); val pg = g.get(); val pb = b.get()
+            val pr = norm(r.get(), lv.bl[0], lv.wh[0])
+            val pg = norm(g.get(), lv.bl[1], lv.wh[1])
+            val pb = norm(b.get(), lv.bl[2], lv.wh[2])
             val sr = P3_TO_SRGB[0] * pr + P3_TO_SRGB[1] * pg + P3_TO_SRGB[2] * pb
             val sg = P3_TO_SRGB[3] * pr + P3_TO_SRGB[4] * pg + P3_TO_SRGB[5] * pb
             val sb = P3_TO_SRGB[6] * pr + P3_TO_SRGB[7] * pg + P3_TO_SRGB[8] * pb
@@ -445,6 +462,48 @@ object FotufilmEngine {
         return ((e * 65535f + 0.5f).toInt()).coerceIn(0, 65535)
     }
 
+    /** 每通道的 [黑场, 白场]。空图或对比度极低时退回 0/1。 */
+    private class Levels(val bl: FloatArray, val wh: FloatArray)
+
+    private fun autoLevels(
+        r: java.nio.FloatBuffer, g: java.nio.FloatBuffer, b: java.nio.FloatBuffer, count: Int,
+    ): Levels {
+        val stride = (count / 60000).coerceAtLeast(1)
+        val order = intArrayOf(0, 1, 2)
+        val arrays = arrayOf(FloatArray(count / stride + 1), FloatArray(count / stride + 1), FloatArray(count / stride + 1))
+        var n = 0
+        r.position(0); g.position(0); b.position(0)
+        var i = 0
+        while (i < count) {
+            arrays[0][n] = r.get(i); arrays[1][n] = g.get(i); arrays[2][n] = b.get(i)
+            n++
+            i += stride
+        }
+        // **三个通道共用同一个黑白场**。
+        //
+        // 按通道各定一套（自动白平衡）会把胶片自身的色偏一起抹平：实测 Portra 400
+        // 和 Gold 200 出来的差异只剩 1.2/255，等于所有卷都长一个样 —— 那还不如不做。
+        // 彩色包确实有偏蓝（B 比 R 高约三成），但那是这支卷成像的一部分，该保留。
+        // 这里只做"整幅底片压进可显示范围"这一件事，用三通道并集取分位数。
+        val lo = FloatArray(n); val hi = FloatArray(n)
+        var m = 0
+        for (i in 0 until n) {
+            lo[i] = minOf(arrays[0][i], arrays[1][i], arrays[2][i])
+            hi[i] = maxOf(arrays[0][i], arrays[1][i], arrays[2][i])
+            m++
+        }
+        java.util.Arrays.sort(lo, 0, m)
+        java.util.Arrays.sort(hi, 0, m)
+        val black = lo[(m * 0.004f).toInt().coerceIn(0, m - 1)]
+        val white = hi[(m * 0.996f).toInt().coerceIn(0, m - 1)]
+        val bl = FloatArray(3) { black }
+        val wh = FloatArray(3) {
+            if (white - black < 0.02f) 1f else white
+        }
+        if (white - black < 0.02f) { bl.fill(0f) }
+        return Levels(bl, wh)
+    }
+
     private fun stats(buf: ByteBuffer, count: Int): String {
         val f = buf.asFloatBuffer(); f.position(0)
         var mn = Float.MAX_VALUE; var mx = -Float.MAX_VALUE; var sum = 0.0
@@ -456,6 +515,12 @@ object FotufilmEngine {
             sum += v
         }
         return "n=$n min=%.4f max=%.4f mean=%.4f".format(mn, mx, sum / n)
+    }
+
+    /** 黑白场归一 + 轻微 S 形肩部，把底片压进可显示的范围。 */
+    private fun norm(v: Float, black: Float, white: Float): Float {
+        val t = (v - black) / maxOf(white - black, 1e-5f)
+        return if (t <= 0f) 0f else if (t >= 1f) 1f else t
     }
 
     private fun code(x: Float, knee: Float): Int {

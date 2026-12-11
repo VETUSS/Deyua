@@ -4692,10 +4692,17 @@ fun SpektraScreen(
                 val meta = "引擎: FotoFilm · 胶片: ${film.label} · 介质: " +
                     FotufilmCatalog.medium(fotuCfg.mediumId).label
                 val (ok, ext) = withContext(Dispatchers.IO) {
-                    Exporter.encodeAndSave(
-                        ctx, out.bitmap, fmt, "sRGB", 95, true, name, meta,
-                        emptyMap(), out.frame16,
-                    )
+                    val f16 = out.frame16
+                    if (fmt == ExportFormat.TIFF && f16 != null) {
+                        // 流式写盘：encodeAndSave 里那条 16 位 TIFF 会先 allocate 72 MB，
+                        // 此时堆里还压着 rgba16 和整帧位图，实测直接 OOM 崩掉。
+                        Exporter.saveTiff16(ctx, f16, true, name) to "tif"
+                    } else {
+                        Exporter.encodeAndSave(
+                            ctx, out.bitmap, fmt, "sRGB", 95, true, name, meta,
+                            emptyMap(), out.frame16,
+                        )
+                    }
                 }
                 fotuExporting = false
                 showFotuExport = false

@@ -945,6 +945,52 @@ object Exporter {
     }.getOrNull()
 
     /** 保存任意字节流（如 Ultra HDR JPEG）到照片或文件。 */
+    /**
+     * 直接把 16 位 TIFF 流进目标（相册 / 文件），不经过内存里的整份字节。
+     *
+     * 4000×3000 的 16 位 TIFF 是 72 MB：`readBytes()` 一次就把堆吃满，
+     * 紧接着 `saveBytes` 还要再拿一份 —— 实测必 OOM。
+     */
+    fun saveTiff16(ctx: Context, frame: Frame16, saveToPhotos: Boolean, name: String): Boolean {
+        return try {
+            if (saveToPhotos) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "$name.tif")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/tiff")
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Deyva")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                        val f = File(dir, "Deyva/$name.tif"); f.parentFile?.mkdirs()
+                        put(MediaStore.Images.Media.DATA, f.absolutePath)
+                    }
+                }
+                val resolver = ctx.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+                val ok = resolver.openOutputStream(uri)?.use { os -> tiff16ToStream(frame, null, os) } ?: false
+                if (!ok) {
+                    if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
+                    return false
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+                true
+            } else {
+                val dir = ctx.getExternalFilesDir(null)?.let { File(it, "Deyva") } ?: return false
+                dir.mkdirs()
+                FileOutputStream(uniqueFile(dir, name, "tif")).use { os -> tiff16ToStream(frame, null, os) }
+                true
+            }
+        } catch (e: Exception) {
+            Diagnostics.log("export", "保存(TIFF16)失败: ${e.message}")
+            false
+        }
+    }
+
     fun saveBytes(ctx: Context, bytes: ByteArray, ext: String, saveToPhotos: Boolean, name: String): Boolean {
         return try {
             val fname = "$name.$ext"
@@ -1100,6 +1146,63 @@ object Exporter {
     //
     // 引擎吐的 Frame16 就是 rgba16 交错（每像素 4 个 Short，A 在最前），
     // 这里取 RGB 三通道原样写进 TIFF，码值不做任何拉伸 —— 这才是"无损"。
+    /**
+     * 流式写 16 位 TIFF（r171.9.29c）。
+     *
+     * `tiffEncode16` 会先 allocate 一整条 72 MB 的字节数组（4000×3000×6），
+     * FotoFilm 那条路上此时堆里还压着 rgba16（96 MB）和整帧位图（48 MB），
+     * 实测直接 OOM 崩在 `ByteBuffer.allocate`。这里改成边算边写：头部几百字节、
+     * 每行 24 KB，峰值内存只剩一个常量。
+     */
+    fun tiff16ToStream(frame: Frame16, icc: ByteArray?, out: java.io.OutputStream): Boolean {
+        val w = frame.w; val h = frame.h
+        if (w <= 0 || h <= 0) return false
+        val src = frame.px
+        if (src.size < w * h * 4) return false
+        val spp = 3; val bps = 16
+        val stripBytes = w * h * spp * 2
+        val nEntries = 13 + (if (icc != null) 1 else 0)
+        val ifdOffset = 8
+        val bitsOffset = ifdOffset + 2 + 12 * nEntries + 4
+        val resOffset = bitsOffset + 6
+        val dataOffset = resOffset + 16
+        val iccOffset = if (icc != null) dataOffset + stripBytes else 0
+
+        val head = ByteBuffer.allocate(dataOffset).order(ByteOrder.LITTLE_ENDIAN)
+        head.put("II".toByteArray()); head.putShort(42); head.putInt(ifdOffset)
+        head.putShort(nEntries.toShort())
+        fun entry(tag: Int, type: Int, count: Int, value: Int) {
+            head.putShort(tag.toShort()); head.putShort(type.toShort()); head.putInt(count)
+            val b = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            if (type == 3 && count == 1) b.putShort(value.toShort()) else b.putInt(value)
+            head.put(b.array())
+        }
+        entry(256, 4, 1, w); entry(257, 4, 1, h); entry(258, 3, 3, bitsOffset)
+        entry(259, 3, 1, 1); entry(262, 3, 1, 2); entry(273, 4, 1, dataOffset)
+        entry(277, 3, 1, spp); entry(278, 4, 1, h); entry(279, 4, 1, stripBytes)
+        entry(282, 5, 1, resOffset); entry(283, 5, 1, resOffset + 8)
+        entry(296, 3, 1, 2); entry(284, 3, 1, 1)
+        if (icc != null) entry(34675, 7, icc.size, iccOffset)
+        head.putInt(0)
+        head.putShort(bps.toShort()); head.putShort(bps.toShort()); head.putShort(bps.toShort())
+        head.putInt(72); head.putInt(1); head.putInt(72); head.putInt(1)
+        out.write(head.array(), 0, dataOffset)
+
+        val rowBuf = ByteBuffer.allocate(w * spp * 2).order(ByteOrder.LITTLE_ENDIAN)
+        var i = 0
+        for (y in 0 until h) {
+            rowBuf.clear()
+            for (x in 0 until w) {
+                rowBuf.putShort(src[i]); rowBuf.putShort(src[i + 1]); rowBuf.putShort(src[i + 2])
+                i += 4
+            }
+            out.write(rowBuf.array(), 0, w * spp * 2)
+        }
+        if (icc != null) out.write(icc)
+        out.flush()
+        return true
+    }
+
     private fun tiffEncode16(frame: Frame16, icc: ByteArray? = null): ByteArray {
         val w = frame.w; val h = frame.h
         val spp = 3; val bps = 16; val bytesPerSample = 2
