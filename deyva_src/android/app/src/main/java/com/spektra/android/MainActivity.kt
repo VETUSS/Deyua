@@ -599,6 +599,7 @@ class MainActivity : ComponentActivity() {
         Diagnostics.init(applicationContext) // 持久化诊断日志：崩溃后保留上次会话日志
         DvTheme.init(applicationContext)      // 明/夜主题：读取上次选择
         EngineChoice.init(applicationContext) // [r171.9.28] 冲洗引擎：读取上次选择
+        FotufilmCatalog.init(applicationContext) // [r171.9.32] 47 支胶片清单（catalog.txt）
         setContent {
             // [r171.9.8] 主界面系统栏跟随明/夜主题（原来从没设过，永远是黑色，
             // 明亮主题下顶部那条黑栏和米白界面接不上）。
@@ -842,9 +843,7 @@ fun SpektraScreen(
     LaunchedEffect(Unit) {
         Diagnostics.log(
             "fotu",
-            "lib=${com.pocketccd.prototype.fotufilm.FotufilmNative.loaded} " +
-                "abi=${runCatching { com.pocketccd.prototype.fotufilm.FotufilmNative.nativeAbiVersion() }.getOrElse { -1 }} " +
-                "native=${FotufilmEngine.available} hasPack=${FotufilmEngine.hasAnyPack(ctx)} " +
+            "host=${FotufilmEngine.available} stocks=${FotufilmCatalog.films().size} " +
                 "reason=${FotufilmEngine.unavailableReason(ctx) ?: "ok"}",
         )
     }
@@ -2457,8 +2456,8 @@ fun SpektraScreen(
                     val out = FotufilmEngine.render(ctx, src, cfgNow)
                         ?: throw IllegalStateException(FotufilmEngine.lastError ?: "冲洗失败")
                     val nm = "DeyvaFoto_${stamp.format(java.util.Date())}_${i + 1}"
-                    val saved = saveJpegToGallery(ctx, out.bitmap, nm)
-                    out.bitmap.recycle()
+                    val saved = saveJpegToGallery(ctx, out, nm)
+                    out.recycle()
                     if (!saved) throw IllegalStateException("写入失败")
                     ok++
                     mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "已保存" } }
@@ -3155,7 +3154,7 @@ fun SpektraScreen(
         }
         Diagnostics.log("fotu", "预览 ${out.width}x${out.height} 用 ${System.currentTimeMillis() - t0} ms 胶片=${fotuCfg.filmId}")
         preview = withContext(Dispatchers.Default) {
-            val b = out.bitmap
+            val b = out
             val s = minOf(1f, 1400f / maxOf(b.width, b.height))
             if (s < 1f) {
                 val small = Bitmap.createScaledBitmap(b, (b.width * s).toInt(), (b.height * s).toInt(), true)
@@ -3164,7 +3163,7 @@ fun SpektraScreen(
             } else b
         }
         if (src !== previewBase) src.recycle()
-        status = "FotoFilm · " + FotufilmCatalog.film(fotuCfg.filmId).label
+        status = "FotoFilm · " + (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)
     }
 
     LaunchedEffect(previewBase, tone, renderRaw, toneSettle, engineKind) {
@@ -4716,9 +4715,8 @@ fun SpektraScreen(
                     status = "导出失败：读不到源图"
                     return@launch
                 }
-                val sixteen = fotuFmt == 2
                 val out = withContext(Dispatchers.Default) {
-                    FotufilmEngine.render(ctx, bmp, fotuCfg, sixteen)
+                    FotufilmEngine.render(ctx, bmp, fotuCfg)
                 }
                 if (out == null) {
                     fotuExporting = false
@@ -4727,38 +4725,27 @@ fun SpektraScreen(
                 }
                 val fmt = when (fotuFmt) {
                     1 -> ExportFormat.PNG
-                    2 -> ExportFormat.TIFF
                     else -> ExportFormat.JPEG
                 }
-                val film = FotufilmCatalog.film(fotuCfg.filmId)
+                val filmName = FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                     .format(java.util.Date())
-                val name = "DeyvaFoto_${film.label.replace(" ", "")}_$stamp"
-                val meta = "引擎: FotoFilm · 胶片: ${film.label} · 介质: " +
-                    FotufilmCatalog.medium(fotuCfg.mediumId).label
+                val name = "DeyvaFoto_${filmName.replace(" ", "")}_$stamp"
+                val meta = "引擎: FotoFilm · 胶片: $filmName · 介质: " +
+                    FotufilmEngine.mediumLabel(fotuCfg.mediumId)
                 val (ok, ext) = withContext(Dispatchers.IO) {
-                    val f16 = out.frame16
-                    if (fmt == ExportFormat.TIFF && f16 != null) {
-                        // 流式写盘：encodeAndSave 里那条 16 位 TIFF 会先 allocate 72 MB，
-                        // 此时堆里还压着 rgba16 和整帧位图，实测直接 OOM 崩掉。
-                        Exporter.saveTiff16(ctx, f16, true, name) to "tif"
-                    } else {
-                        Exporter.encodeAndSave(
-                            ctx, out.bitmap, fmt, "sRGB", 95, true, name, meta,
-                            emptyMap(), out.frame16,
-                        )
-                    }
+                    Exporter.encodeAndSave(ctx, out, fmt, "sRGB", 95, true, name, meta)
                 }
                 fotuExporting = false
                 showFotuExport = false
                 status = if (ok) "已导出 ${out.width}×${out.height}（$ext）" else "导出失败"
-                Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height} f16=${out.frame16 != null}")
+                Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height}")
             }
         }
-        DvSheet("导出 · FotoFilm", meta = FotufilmCatalog.film(fotuCfg.filmId).label,
+        DvSheet("导出 · FotoFilm", meta = (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId),
             liquid = navSrc, onDismiss = { if (!fotuExporting) showFotuExport = false }) {
             Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 8.dp)) {
-                listOf("JPEG", "PNG", "TIFF 16").forEachIndexed { i, t ->
+                listOf("JPEG", "PNG").forEachIndexed { i, t ->
                     DvChip(t, fotuFmt == i, { fotuFmt = i }, size = 11)
                     Spacer(Modifier.width(6.dp))
                 }
@@ -4766,21 +4753,13 @@ fun SpektraScreen(
             }
             Hairline(alpha = 0.06f)
             Text(
-                "胶片 ${FotufilmCatalog.film(fotuCfg.filmId).label} · 介质 " +
-                    FotufilmCatalog.medium(fotuCfg.mediumId).label +
+                "胶片 ${(FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)} · 介质 " +
+                    FotufilmEngine.mediumLabel(fotuCfg.mediumId) +
                     (if (fotuCfg.exposureEv != 0f) " · ${"%+.2f".format(fotuCfg.exposureEv)} 档" else "") +
-                    "\n输出尺寸固定 4000×3000（档案帧）；颗粒与光晕按这个尺寸烘焙，换尺寸等于换光学系统。",
+                    "\n输出尺寸跟随源图；要缩到固定长边请用 Deyva 引擎那条导出。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
             )
-            if (fotuFmt == 2) {
-                Text(
-                    "TIFF 16 是真 16 位：引擎给的是线性浮点，直接按 16 bit 量化，" +
-                        "不是把 8 位拉开（那只是 256 个码值填空格）。",
-                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp),
-                )
-            }
             ActionRow(if (fotuExporting) "正在冲洗…" else "导出") { runFotuExport() }
             ActionRow("取消") { if (!fotuExporting) showFotuExport = false }
         }

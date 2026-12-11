@@ -1,0 +1,47 @@
+acros100|Acros 100 II|Fujifilm · B&W negative|1|0|0
+aerochrome1443|Kodak Aerochrome 1443|AR-5 · RGB infrared proxy|0|1|0
+aerocolor2460|Aerocolor IV 2460|Kodak · color negative|0|0|0
+agfachrome100|Agfachrome RSX II 100|Agfa · color transparency|0|1|0
+agfachrome200|Agfachrome RSX II 200|Agfa · color transparency|0|1|0
+agfachrome50|Agfachrome RSX II 50|Agfa · color transparency|0|1|0
+astia100f|Astia 100F|Fujifilm · color transparency|0|1|0
+c200|C200|Fujifilm · color negative|0|0|0
+cinestill400d|CineStill 400D|CineStill · daylight negative|0|0|0
+cinestill800t|CineStill 800T|CineStill · tungsten negative|0|0|0
+delta3200|Delta 3200 Professional|Ilford · B&W negative|1|0|0
+doublex5222|Double-X 5222|Kodak · B&W motion picture|1|0|0
+ektachromee100|Ektachrome E100|Kodak · color transparency|0|1|0
+ektar100|Ektar 100|Kodak · color negative|0|0|0
+eterna500|Eterna 500|Fujifilm · motion picture|0|0|0
+eternavivid500|Eterna Vivid 500|Fujifilm · motion picture|0|0|0
+f64d|F-64D|Fujifilm · motion picture|0|0|0
+fp4plus125|FP4 Plus|Ilford · B&W negative|1|0|0
+gold200|Gold 200|Kodak · color negative|0|0|0
+hp5plus400|HP5 Plus|Ilford · B&W negative|1|0|0
+infraredcolor|Infrared Color|Creative · spectral infrared|0|1|0
+instaxmini|instax mini|Fujifilm · instant color|0|1|1
+instaxwide|instax wide|Fujifilm · instant color|0|1|1
+kodachrome200|Kodachrome 200|Kodak · color transparency|0|1|0
+kodachrome25|Kodachrome 25|Kodak · color transparency|0|1|0
+kodachrome64|Kodachrome 64|Kodak · color transparency|0|1|0
+kodacolor100|Kodacolor 100|Kodak · color negative|0|0|0
+lomochromemetropolis|LomoChrome Metropolis|Lomography · creative C-41|0|0|0
+lomochromepurple|LomoChrome Purple|Lomography · creative C-41|0|0|0
+lomochrometurquoise|LomoChrome Turquoise|Lomography · creative C-41|0|0|0
+lomocolor100|Color Negative 100|Lomography · scan-referenced color negative|0|0|0
+phoenix200|Harman Phoenix 200|Harman · color negative|0|0|0
+portra400|Portra 400|Kodak · color negative|0|0|0
+pro160ns|PRO 160NS|Fujifilm · color negative|0|0|0
+pro400h|PRO 400H|Fujifilm · color negative|0|0|0
+provia100f|Provia 100F|Fujifilm · color transparency|0|1|0
+reala100|Reala 100|Fujifilm · color negative|0|0|0
+reala500d|Reala 500D|Fujifilm · motion picture|0|0|0
+superia200|Superia 200|Fujifilm · color negative|0|0|0
+superia400|Superia X-TRA 400|Fujifilm · color negative|0|0|0
+tmax100|T-MAX 100|Kodak · B&W negative|1|0|0
+trix400|Tri-X 400|Kodak · B&W negative|1|0|0
+ultramax400|UltraMax 400|Kodak · color negative|0|0|0
+velvia50|Velvia 50|Fujifilm · color transparency|0|1|0
+verita200d|VERITA 200D|Kodak · motion picture|0|0|0
+vision250d|Vision3 250D|Kodak · motion picture|0|0|0
+vision500t|Vision3 500T|Kodak · motion picture|0|0|0

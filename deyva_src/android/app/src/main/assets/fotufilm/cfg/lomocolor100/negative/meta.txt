@@ -1,0 +1,2 @@
+feature_mask=1150
+seed=1179208781

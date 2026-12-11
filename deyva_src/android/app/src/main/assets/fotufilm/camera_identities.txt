@@ -1,0 +1,52 @@
+arri-d21	ARRI	D21
+arashi-vision-insta360-x5	Arashi Vision	Insta360 X5
+canon-digital-rebel-xti	Canon	Digital Rebel XTi
+canon-eos-1d-x-mark-ii	Canon	EOS-1D X Mark II
+canon-eos-1ds-mark-iii	Canon	EOS-1Ds Mark III
+canon-eos-1ds-mark-ii	Canon	EOS-1Ds Mark II
+canon-eos-100d	Canon	EOS 100D
+canon-eos-200d	Canon	EOS 200D
+canon-eos-200d-ii	Canon	EOS 200D II
+canon-eos-5ds	Canon	EOS 5DS
+canon-eos-5d	Canon	EOS 5D
+canon-eos-5d-mark-iii	Canon	EOS 5D Mark III
+canon-eos-5d-mark-ii	Canon	EOS 5D Mark II
+canon-eos-5d-mark-iv	Canon	EOS 5D Mark IV
+canon-eos-600d	Canon	EOS 600D
+canon-eos-m	Canon	EOS M
+canon-eos-r10	Canon	EOS R10
+canon-eos-r5	Canon	EOS R5
+canon-eos-r5m2	Canon	EOS R5m2
+canon-eos-r6	Canon	EOS R6
+canon-eos-r6m2	Canon	EOS R6m2
+canon-eos-rp	Canon	EOS RP
+canon-eos-r	Canon	EOS R
+canon-powershot-s90	Canon	PowerShot S90
+fujifilm-gfx-100	Fujifilm	GFX 100
+fujifilm-x-t3	Fujifilm	X-T3
+fujifilm-x-t4	Fujifilm	X-T4
+hasselblad-l1d-20c	Hasselblad	L1D-20c
+hasselblad-l2d-20c	Hasselblad	L2D-20c
+nikon-d200	Nikon	D200
+nikon-d3300	Nikon	D3300
+nikon-d5100	Nikon	D5100
+nikon-d5300	Nikon	D5300
+nikon-d7000	Nikon	D7000
+nikon-d700	Nikon	D700
+nikon-d70	Nikon	D70
+nikon-d800e	Nikon	D800E
+nikon-d810	Nikon	D810
+nikon-d850	Nikon	D850
+nikon-z-f	Nikon	Z f
+panasonic-dc-gx9	Panasonic	DC-GX9
+sony-dsc-rx100m4	Sony	DSC-RX100M4
+sony-ilce-6400	Sony	ILCE-6400
+sony-ilce-7cm2	Sony	ILCE-7CM2
+sony-ilce-7m3	Sony	ILCE-7M3
+sony-ilce-7m4	Sony	ILCE-7M4
+sony-ilce-7rm2	Sony	ILCE-7RM2
+sony-ilce-7rm3	Sony	ILCE-7RM3
+sony-ilce-7rm4	Sony	ILCE-7RM4
+sony-ilce-7sm2	Sony	ILCE-7SM2
+sony-ilce-7sm3	Sony	ILCE-7SM3
+sony-ilce-9	Sony	ILCE-9
