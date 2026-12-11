@@ -39,12 +39,17 @@ object RecipeStore {
         val at: Long,
         /** 完整快照的 JSON 文本。 */
         val snapshot: String,
+        /**
+         * r171.9.28 这条配方属于哪个引擎。老文件没有这个键，读到 null 时按
+         * "deyva" 处理 —— 升级前存的配方全是 Deyva 的。
+         */
+        val engine: String = "deyva",
     )
 
     private fun file(ctx: Context): File = File(ctx.filesDir, FILE)
 
     /** 读全部配方；文件缺失/损坏都返回空表（不崩、不覆盖，损坏文件留作排查）。 */
-    fun load(ctx: Context): List<Recipe> {
+    fun load(ctx: Context, engine: String? = null): List<Recipe> {
         val f = file(ctx)
         if (!f.exists() || f.length() == 0L) return emptyList()
         return try {
@@ -57,9 +62,10 @@ object RecipeStore {
                     val name = o.optString("name")
                     val snap = o.optJSONObject("snapshot")?.toString() ?: continue
                     if (id.isEmpty()) continue
-                    add(Recipe(id, name.ifEmpty { "未命名" }, o.optLong("at", 0L), snap))
+                    add(Recipe(id, name.ifEmpty { "未命名" }, o.optLong("at", 0L), snap,
+                        o.optString("engine", "deyva")))
                 }
-            }.sortedByDescending { it.at }
+            }.filter { engine == null || it.engine == engine }.sortedByDescending { it.at }
         } catch (t: Throwable) {
             Diagnostics.log("recipe", "读取配方失败（保留原文件）：${t.message}")
             emptyList()
@@ -67,7 +73,7 @@ object RecipeStore {
     }
 
     /** 新增一条配方；同名时覆盖旧的那条（用户再存一次同名 = 更新，不产生重名项）。 */
-    fun add(ctx: Context, name: String, snapshot: String): Recipe? {
+    fun add(ctx: Context, name: String, snapshot: String, engine: String = "deyva"): Recipe? {
         val clean = name.trim().ifEmpty { "未命名" }.take(40)
         return try {
             val all = load(ctx).toMutableList()
@@ -75,9 +81,9 @@ object RecipeStore {
             val idx = all.indexOfFirst { it.name == clean }
             val rec = if (idx >= 0) {
                 // 同名：更新快照与时间，id 保持不变（应用中的引用不会失效）
-                all[idx].copy(snapshot = snapshot, at = now).also { all[idx] = it }
+                all[idx].copy(snapshot = snapshot, at = now, engine = engine).also { all[idx] = it }
             } else {
-                Recipe(nextId(now), clean, now, snapshot).also { all.add(it) }
+                Recipe(nextId(now), clean, now, snapshot, engine).also { all.add(it) }
             }
             write(ctx, all)
             Diagnostics.log("recipe", "已保存配方「$clean」共 ${all.size} 条")
@@ -121,6 +127,7 @@ object RecipeStore {
             o.put("at", r.at)
             // 快照解析失败时存空对象，至少不让整个文件写坏
             o.put("snapshot", runCatching { JSONObject(r.snapshot) }.getOrElse { JSONObject() })
+            o.put("engine", r.engine)
             arr.put(o)
         }
         root.put("recipes", arr)

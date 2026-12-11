@@ -598,6 +598,7 @@ class MainActivity : ComponentActivity() {
         }
         Diagnostics.init(applicationContext) // 持久化诊断日志：崩溃后保留上次会话日志
         DvTheme.init(applicationContext)      // 明/夜主题：读取上次选择
+        EngineChoice.init(applicationContext) // [r171.9.28] 冲洗引擎：读取上次选择
         setContent {
             // [r171.9.8] 主界面系统栏跟随明/夜主题（原来从没设过，永远是黑色，
             // 明亮主题下顶部那条黑栏和米白界面接不上）。
@@ -823,6 +824,19 @@ fun SpektraScreen(
     // 只有"叠片"和"撤销叠片"这两个内部导入例外：它们是从当前这张派生出来的，
     // 用户正在那条路上，把设置清掉等于把他的叠片结果一起清了。
     var keepSettingsOnImport by remember { mutableStateOf(false) }
+    // [r171.9.28] 冲洗引擎与 FotoFilm 的独立状态。
+    //
+    // FotoFilm 的参数**不进** RecipeSpec 那 76 项表：那张表用闭包直接绑 MainActivity
+    // 里 Deyva 的 `by remember` 变量，键名与引擎字段一一对应；混进第二套语义会在
+    // 存配方、套配方、buildDelta 三处同时出错。
+    val engineKind = EngineChoice.current
+    var fotuCfg by remember { mutableStateOf(FotufilmCfg()) }
+    val fotuScroll = remember { androidx.compose.foundation.ScrollState(0) }
+    // 引擎是否可用只在切引擎时重算：档案是文件，不会在第 60 帧变出来。
+    val fotuReady = remember(engineKind) { FotufilmEngine.available }
+    val fotuUnavailableReason = remember(engineKind) {
+        if (fotuReady) null else FotufilmEngine.unavailableReason(ctx)
+    }
     // [r171.9.27] 换片时是否恢复默认调整。r171.9.24 起默认开（上一张的片边/日期/
     // 暗房不该带到下一张）；关掉后导入新片沿用上一张的全部调整。持久化在 lab_prefs，
     // 开关放在「关于」页 —— 这是"使用习惯"，不属于某一张照片的配方。
@@ -1091,6 +1105,10 @@ fun SpektraScreen(
     val solvedSession = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     var showExport by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
+    // [r171.9.28] FotoFilm 的导出表：格式比 Deyva 少（没有 HDR/DNG/HEIF），
+    // 因为它的输出就是"一张冲洗好的照片"，没有增益图也没有线性 DNG 那条路。
+    var showFotuExport by remember { mutableStateOf(false) }
+    var fotuExporting by remember { mutableStateOf(false) }
     var exportInfo by remember { mutableStateOf("") }
     var exportOk by remember { mutableStateOf<Boolean?>(null) }
 
@@ -1763,7 +1781,7 @@ fun SpektraScreen(
     }
 
     // 冷启动读一次配方列表（文件不存在就是空表）
-    LaunchedEffect(Unit) { recipes = RecipeStore.load(ctx) }
+    LaunchedEffect(engineKind) { recipes = RecipeStore.load(ctx, engineKind.id) }
 
     /** 从宽容度 JSON 里取一个数（够画卡片，不引入完整解析器）。 */
     fun latNum(json: String, key: String): Double? {
@@ -2977,6 +2995,8 @@ fun SpektraScreen(
     //   · 导出从最右的角落移到控制台右上（拇指自然落点），重置/更多收成图标。
     // 所有状态与回调一字未改，只换了摆放方式。
     var showMore by remember { mutableStateOf(false) }
+    // [r171.9.28] 引擎选择表：这是"使用习惯"，和照片/配方都无关，放「更多」第一格。
+    var showEngine by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     val sheetFrac = remember { Animatable(0.58f) }
     // [r123] **布局档位**：和 sheetFrac 分开。
@@ -4049,7 +4069,12 @@ fun SpektraScreen(
                         }
                     }
                     Spacer(Modifier.width(4.dp))
-                    DvPrimaryButton("导出", enabled = session != 0L) { if (session != 0L) showExport = true }
+                    DvPrimaryButton("导出", enabled = session != 0L) {
+                        if (session != 0L) {
+                            // [r171.9.28] 两套引擎的导出格式不同：FotoFilm 没有 HDR/DNG/HEIF。
+                            if (engineKind == EngineKind.FOTU) showFotuExport = true else showExport = true
+                        }
+                    }
                 }
 
                 // [r171.9.24] 收起态不再把内容整棵移出组合。
@@ -4068,6 +4093,10 @@ fun SpektraScreen(
                 // "我这一下动了什么、为什么要等"。
                 // [r94] 页签行右端放撤销 / 重做：它们不属于任何一页（调色和冲洗都能撤），
                 // 放页签旁边是唯一"永远够得着、又不占顶栏"的位置。
+                // [r171.9.28] 两套引擎、两棵面板树。这里不是"换皮肤"：FotoFilm 的
+                // 参数是胶片档案 + 输出介质 + 场景光源，Deyva 的是 76 项配方，
+                // 硬塞进同一棵树会让两边的状态互相污染。
+                if (engineKind == EngineKind.DEYVA) {
                 Row(
                     Modifier.fillMaxWidth()
                         .padding(start = Dv.Space.gutter, end = 8.dp, top = 2.dp, bottom = 8.dp),
@@ -4426,6 +4455,15 @@ fun SpektraScreen(
                         )
                     }
                 }
+                } else {
+                    FotufilmPanel(
+                        cfg = fotuCfg, onCfg = { fotuCfg = it },
+                        available = fotuReady,
+                        unavailableReason = fotuUnavailableReason,
+                        reduceMotion = reduceMotion,
+                        scrollState = fotuScroll,
+                    )
+                }
             }
             }   // ← 关闭 [r122] 的主界面容器 Box（浮层必须在它外面，否则会录进自己）
 
@@ -4440,6 +4478,16 @@ fun SpektraScreen(
                 DvSheet("更多", meta = shortLabelOf(filmVariant), liquid = navSrc,
             onDismiss = { showMore = false }) {
                     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        // [r171.9.28] 冲洗引擎：两套引擎的界面各自独立，这一格是唯一的切换口。
+                        SheetGroup("引擎", 0)
+                        Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionCell("冲洗引擎 · ${engineKind.label}", engineKind.note) {
+                                showMore = false
+                                showEngine = true
+                            }
+                            EmptyCell()
+                        }
                         SheetGroup("输出", 1)
                         Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4500,7 +4548,7 @@ fun SpektraScreen(
                             }
                             ActionCell("我的配方 · ${recipes.size}", "应用 / 改名 / 删除") {
                                 showMore = false
-                                recipes = RecipeStore.load(ctx)
+                                recipes = RecipeStore.load(ctx, engineKind.id)
                                 showRecipeList = true
                             }
                         }
@@ -4546,6 +4594,144 @@ fun SpektraScreen(
         }
     }
 
+    // ===== FotoFilm 导出（r171.9.28）=====
+    //
+    // 只做"冲洗好的一张照片"：JPEG / PNG / 真 16 位 TIFF。没有 HDR 增益图、没有
+    // 线性 DNG —— 那些是 Deyva 引擎输出域的东西，Fotufilm 的模型里没有对应概念。
+    if (showFotuExport) {
+        var fotuFmt by remember { mutableStateOf(0) }
+        fun runFotuExport() {
+            if (fotuExporting) return
+            val src = srcUri
+            if (src == null) { status = "还没有照片"; return }
+            fotuExporting = true
+            status = "FotoFilm 正在冲洗…"
+            sheetScope.launch {
+                val bmp = withContext(Dispatchers.IO) {
+                    // 优先按档案尺寸（4000×3000）解码原图；RAW 解不了就退回当前预览。
+                    runCatching {
+                        val b0 = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        ctx.contentResolver.openInputStream(src)?.use {
+                            BitmapFactory.decodeStream(it, null, b0)
+                        }
+                        var sample = 1
+                        while (b0.outWidth / sample > 4000 || b0.outHeight / sample > 3000) sample *= 2
+                        val o = BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        ctx.contentResolver.openInputStream(src)?.use {
+                            BitmapFactory.decodeStream(it, null, o)
+                        }
+                    }.getOrNull() ?: preview
+                }
+                if (bmp == null) {
+                    fotuExporting = false
+                    status = "导出失败：读不到源图"
+                    return@launch
+                }
+                val out = withContext(Dispatchers.Default) {
+                    FotufilmEngine.render(ctx, bmp, fotuCfg)
+                }
+                if (out == null) {
+                    fotuExporting = false
+                    status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
+                    return@launch
+                }
+                val fmt = when (fotuFmt) {
+                    1 -> ExportFormat.PNG
+                    2 -> ExportFormat.TIFF
+                    else -> ExportFormat.JPEG
+                }
+                val film = FotufilmCatalog.film(fotuCfg.filmId)
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val name = "DeyvaFoto_${film.label.replace(" ", "")}_$stamp"
+                val meta = "引擎: FotoFilm · 胶片: ${film.label} · 介质: " +
+                    FotufilmCatalog.medium(fotuCfg.mediumId).label
+                val (ok, ext) = withContext(Dispatchers.IO) {
+                    Exporter.encodeAndSave(ctx, out, fmt, "sRGB", 95, true, name, meta)
+                }
+                fotuExporting = false
+                showFotuExport = false
+                status = if (ok) "已导出 ${out.width}×${out.height}（$ext）" else "导出失败"
+                Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height}")
+            }
+        }
+        DvSheet("导出 · FotoFilm", meta = FotufilmCatalog.film(fotuCfg.filmId).label,
+            liquid = navSrc, onDismiss = { if (!fotuExporting) showFotuExport = false }) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 8.dp)) {
+                listOf("JPEG", "PNG", "TIFF 16").forEachIndexed { i, t ->
+                    DvChip(t, fotuFmt == i, { fotuFmt = i }, size = 11)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Spacer(Modifier.weight(1f))
+            }
+            Hairline(alpha = 0.06f)
+            Text(
+                "胶片 ${FotufilmCatalog.film(fotuCfg.filmId).label} · 介质 " +
+                    FotufilmCatalog.medium(fotuCfg.mediumId).label +
+                    (if (fotuCfg.exposureEv != 0f) " · ${"%+.2f".format(fotuCfg.exposureEv)} 档" else ""),
+                color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
+            )
+            ActionRow(if (fotuExporting) "正在冲洗…" else "导出") { runFotuExport() }
+            ActionRow("取消") { if (!fotuExporting) showFotuExport = false }
+        }
+    }
+
+    // ===== 冲洗引擎（r171.9.28）=====
+    //
+    // 两个选项对应两套**完全不同的界面**：切过去不是换一张皮，是换一棵面板树。
+    // 所以这里只负责选，不负责迁移参数 —— 两边的参数各自留着，切回来还是上次调的那样。
+    if (showEngine) {
+        DvSheet("冲洗引擎", meta = engineKind.label, liquid = navSrc,
+            onDismiss = { showEngine = false }) {
+            val options = listOf(
+                EngineKind.DEYVA to "胶片 · 相纸 · 影调 · 调校；含片边、日期后背、暗房与 HDR/DNG 导出",
+                EngineKind.FOTU to "胶片档案 · 输出介质 · 场景光源；颗粒与光晕随档案烘焙",
+            )
+            options.forEach { (kind, desc) ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .iosTap(pressDim = 0.65f) {
+                            if (kind != engineKind) {
+                                EngineChoice.set(ctx, kind)
+                                status = "已切换到${kind.label}"
+                                showEngine = false
+                            }
+                        }
+                        .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(kind.label, color = Dv.label1, fontSize = Dv.Type.body.sp,
+                            letterSpacing = 0.2.sp)
+                        Text(desc, color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp)
+                        if (kind == EngineKind.FOTU && !fotuReady) {
+                            Text(
+                                "未安装：" + (fotuUnavailableReason ?: "缺少引擎库或胶片档案"),
+                                color = Dv.red, fontSize = 11.sp, lineHeight = 14.sp,
+                            )
+                        }
+                    }
+                    if (kind == engineKind) {
+                        Text("当前", color = Dv.accent, fontSize = 11.sp, letterSpacing = 0.4.sp)
+                    }
+                }
+                Hairline(alpha = 0.06f)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "两个引擎的参数互不相通：各自记住自己的调整，存配方也分开列。",
+                color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
+            )
+            Spacer(Modifier.height(4.dp))
+            ActionRow("关闭") { showEngine = false }
+        }
+    }
+
     // ===== 关于（r30）=====
     // 许可证全文与构建校验都在这里落地。以前这一项只往 status 写一行版本号，
     // 4.5 秒后自动消失 —— 等于"关于"页什么也没告诉用户。
@@ -4587,7 +4773,7 @@ fun SpektraScreen(
             liquid = navSrc,
             onDismiss = { showSaveRecipe = false },
             onSave = { name ->
-                val rec = RecipeStore.add(ctx, name, recipeSnapshot())
+                val rec = RecipeStore.add(ctx, name, recipeSnapshot(), engineKind.id)
                 recipes = RecipeStore.load(ctx)
                 showSaveRecipe = false
                 status = if (rec != null) "已保存配方「${rec.name}」" else "保存配方失败（详见日志）"
