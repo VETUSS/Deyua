@@ -24,6 +24,9 @@ import kotlin.math.pow
  *  3. **整帧内存是 6 × w × h × 4 字节**，12 MP 就是 288 MB。所以按行带跑，
  *     每带按 `maxHalo` 上下各扩一圈，带内只保留 interior 段。
  */
+/** 一次冲洗的结果：8 bit 位图给预览/JPEG/PNG，[frame16] 只在要真 16 位时存在。 */
+class FotuOut(val bitmap: Bitmap, val frame16: Frame16?, val width: Int, val height: Int)
+
 object FotufilmEngine {
 
     private const val TAG = "FotufilmEngine"
@@ -100,7 +103,9 @@ object FotufilmEngine {
      *
      * 不做片边、不做日期后背：Fotufilm 的片边是画上去的，和 Deyva 的乳剂层不是一回事。
      */
-    fun render(ctx: android.content.Context, src: Bitmap, cfg: FotufilmCfg): Bitmap? {
+    fun render(
+        ctx: android.content.Context, src: Bitmap, cfg: FotufilmCfg, sixteen: Boolean = false,
+    ): FotuOut? {
         if (!available) { lastError = unavailableReason(ctx); return null }
         val file = packFor(ctx, cfg.filmId) ?: run {
             lastError = "没有 ${cfg.filmId}.fswp 档案"
@@ -124,6 +129,10 @@ object FotufilmEngine {
             val work = fitToFrame(src, pw, ph)
 
             val out = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+            // 16 位是**真**的：引擎给的本来就是线性浮点，直接按 16 bit 量化写出去，
+            // 不是把 8 bit 乘 257 拉开（那是 r171.13 修掉的假 16 位）。
+            // rgba16 每像素 4 个 short，4000×3000 是 96 MB —— 只在选了 TIFF 16 时分配。
+            val rgba16 = if (sixteen) ShortArray(pw * ph * 4) else null
             // 曝光 + 场景光源都作用在**线性光**域：曝光是整体乘 2^EV（这就是"多给一档光"的
             // 定义）；光源色温在黑体轨迹上取通道增益，再除以 5500K 的基准 —— 是近似，
             // 不是把场景光谱重新送进胶片的 81 波段模型（那需要 pack 里的光谱样本重算）。
@@ -170,12 +179,16 @@ object FotufilmEngine {
                 val n = w * ih
                 encodeInto(outRf, outGf, outBf, n, encoded, knee)
                 out.setPixels(encoded, 0, w, 0, top, w, ih)
+                if (rgba16 != null) {
+                    outRf.position(top * w); outGf.position(top * w); outBf.position(top * w)
+                    encodeInto16(outRf, outGf, outBf, n, rgba16, top * w, knee)
+                }
                 top += ih
             }
             if (work !== src) work.recycle()
             // 直接交档案帧（4000×3000），**不**放大回源图尺寸：放大不增加任何真实信息，
             // 却要多占一份 24 MP ≈ 96 MB 的位图 —— 低内存机上正好是压垮的那一下。
-            return out
+            return FotuOut(out, rgba16?.let { Frame16(it, pw, ph) }, pw, ph)
         } catch (t: Throwable) {
             lastError = "冲洗异常：${t.message}"
             Log.w(TAG, "render 失败", t)
@@ -295,6 +308,41 @@ object FotufilmEngine {
             val sb = P3_TO_SRGB[6] * pr + P3_TO_SRGB[7] * pg + P3_TO_SRGB[8] * pb
             out[i] = (0xFF shl 24) or (code(sr, knee) shl 16) or (code(sg, knee) shl 8) or code(sb, knee)
         }
+    }
+
+    /** 与 [encodeInto] 同一条曲线，但量化到 16 bit（0…65535），写进 rgba16 平面。 */
+    private fun encodeInto16(
+        r: java.nio.FloatBuffer, g: java.nio.FloatBuffer, b: java.nio.FloatBuffer,
+        count: Int, dst: ShortArray, basePixel: Int, knee: Float,
+    ) {
+        var p = basePixel
+        for (i in 0 until count) {
+            val pr = r.get(); val pg = g.get(); val pb = b.get()
+            val sr = P3_TO_SRGB[0] * pr + P3_TO_SRGB[1] * pg + P3_TO_SRGB[2] * pb
+            val sg = P3_TO_SRGB[3] * pr + P3_TO_SRGB[4] * pg + P3_TO_SRGB[5] * pb
+            val sb = P3_TO_SRGB[6] * pr + P3_TO_SRGB[7] * pg + P3_TO_SRGB[8] * pb
+            dst[p] = code16(sr, knee).toShort()
+            dst[p + 1] = code16(sg, knee).toShort()
+            dst[p + 2] = code16(sb, knee).toShort()
+            dst[p + 3] = 0xFFFF.toShort()
+            p += 4
+        }
+    }
+
+    private fun code16(x: Float, knee: Float): Int {
+        var v = x
+        if (knee < 1f && v > knee) {
+            val over = v - knee; val room = 1f - knee
+            v = knee + room * over / (over + room)
+        }
+        if (v <= 0f) return 0
+        if (v >= 1f) return 65535
+        val pos = v * 4096f
+        val idx = pos.toInt()
+        val frac = pos - idx
+        val e0 = ENCODE[idx]
+        val e = e0 + (ENCODE[idx + 1] - e0) * frac
+        return ((e * 65535f + 0.5f).toInt()).coerceIn(0, 65535)
     }
 
     private fun code(x: Float, knee: Float): Int {

@@ -4643,8 +4643,9 @@ fun SpektraScreen(
                     status = "导出失败：读不到源图"
                     return@launch
                 }
+                val sixteen = fotuFmt == 2
                 val out = withContext(Dispatchers.Default) {
-                    FotufilmEngine.render(ctx, bmp, fotuCfg)
+                    FotufilmEngine.render(ctx, bmp, fotuCfg, sixteen)
                 }
                 if (out == null) {
                     fotuExporting = false
@@ -4663,12 +4664,15 @@ fun SpektraScreen(
                 val meta = "引擎: FotoFilm · 胶片: ${film.label} · 介质: " +
                     FotufilmCatalog.medium(fotuCfg.mediumId).label
                 val (ok, ext) = withContext(Dispatchers.IO) {
-                    Exporter.encodeAndSave(ctx, out, fmt, "sRGB", 95, true, name, meta)
+                    Exporter.encodeAndSave(
+                        ctx, out.bitmap, fmt, "sRGB", 95, true, name, meta,
+                        emptyMap(), out.frame16,
+                    )
                 }
                 fotuExporting = false
                 showFotuExport = false
                 status = if (ok) "已导出 ${out.width}×${out.height}（$ext）" else "导出失败"
-                Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height}")
+                Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height} f16=${out.frame16 != null}")
             }
         }
         DvSheet("导出 · FotoFilm", meta = FotufilmCatalog.film(fotuCfg.filmId).label,
@@ -4684,10 +4688,19 @@ fun SpektraScreen(
             Text(
                 "胶片 ${FotufilmCatalog.film(fotuCfg.filmId).label} · 介质 " +
                     FotufilmCatalog.medium(fotuCfg.mediumId).label +
-                    (if (fotuCfg.exposureEv != 0f) " · ${"%+.2f".format(fotuCfg.exposureEv)} 档" else ""),
+                    (if (fotuCfg.exposureEv != 0f) " · ${"%+.2f".format(fotuCfg.exposureEv)} 档" else "") +
+                    "\n输出尺寸固定 4000×3000（档案帧）；颗粒与光晕按这个尺寸烘焙，换尺寸等于换光学系统。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
             )
+            if (fotuFmt == 2) {
+                Text(
+                    "TIFF 16 是真 16 位：引擎给的是线性浮点，直接按 16 bit 量化，" +
+                        "不是把 8 位拉开（那只是 256 个码值填空格）。",
+                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp),
+                )
+            }
             ActionRow(if (fotuExporting) "正在冲洗…" else "导出") { runFotuExport() }
             ActionRow("取消") { if (!fotuExporting) showFotuExport = false }
         }
