@@ -39,6 +39,43 @@ object FotufilmEngine {
 
     fun defaultMedium(id: String): String = FotuFilm.defaultMedium(id)
 
+    /** 介质按"印相到哪一步"分组：相纸 / 电影印片 / Ilfochrome 直印 / 不印相。 */
+    fun mediumGroups(available: List<String>): List<Triple<String, String, List<String>>> {
+        val defs = listOf(
+            Triple("相纸印相", "彩色相纸 · RA-4 投影印相",
+                listOf("crystal-archive", "ektacolor-edge", "endura-premier", "agfa-cp30")),
+            Triple("电影印片", "电影拷贝正片",
+                listOf("vision-2383", "vision-2393", "eterna-cp", "eterna-cp-3521xd", "exr-5386")),
+            Triple("银盐直印", "Ilfochrome 正片直印",
+                listOf("ilfochrome-cps-1k", "ilfochrome-clm-1k")),
+            Triple("不印相", "数字参考 / 负片 / 调色",
+                listOf("screen", "negative", "cineon-log")),
+        )
+        return defs.mapNotNull { (n, note, ids) ->
+            val l = ids.filter { it in available }
+            if (l.isEmpty()) null else Triple(n, note, l)
+        }
+    }
+
+    /** 每种介质的半句话说明，给列表第二行用。 */
+    fun mediumNote(m: String): String = when (m) {
+        "crystal-archive" -> "彩色相纸 · 经典印相"
+        "ektacolor-edge" -> "彩色相纸 · 高反差"
+        "endura-premier" -> "彩色相纸 · 人像与商业"
+        "agfa-cp30" -> "彩色相纸 · 德系色调"
+        "vision-2383" -> "电影拷贝片 · 印片"
+        "vision-2393" -> "电影拷贝片 · 印片"
+        "eterna-cp" -> "电影拷贝片 · 低反差"
+        "eterna-cp-3521xd" -> "电影拷贝片 · 低反差"
+        "exr-5386" -> "早期电影印片"
+        "ilfochrome-cps-1k" -> "银盐直印 · 高饱和"
+        "ilfochrome-clm-1k" -> "银盐直印 · 金属色"
+        "screen" -> "不印纸 · 直接显示"
+        "negative" -> "停在底片 · 负片"
+        "cineon-log" -> "调色用 · Log 编码"
+        else -> ""
+    }
+
     /** 库是否可用：三个 .so 能载入即可，资源由 [resources] 负责。 */
     val available: Boolean
         get() = runCatching {
@@ -103,11 +140,13 @@ object FotufilmEngine {
                 // paper 要的是"表文件名"（paper_*.bin），不是介质 id；
                 // 传 id 时宿主会去找 <resources>/crystal-archive（实测就是这么报的）。
                 stock, FotuFilm.mediumBin(medium), maxEdge, medium == FotuFilm.SCREEN,
-                cfg.exposureEv, 0f, 0f, 0f, 0f,
-                1f,                        // quality
+                // saturation 的 1f 是中性（不是 0）—— 上游默认 fotuSaturation = 1f，
+                // 传 0 会把彩色卷整幅洗成黑白。
+                cfg.exposureEv, 0f, 0f, 1f, 0f,
+                0.95f,                     // quality
                 cfg.warmth, cfg.tint, 0f, 0f, 0f,
                 cfg.expiredYears, cfg.bleach,
-                tableCache, "", cfg.pushStops, "",
+                tableCache, null, cfg.pushStops, "",
             )
         }.getOrElse { t ->
             lastError = "调用异常：${t.message}"

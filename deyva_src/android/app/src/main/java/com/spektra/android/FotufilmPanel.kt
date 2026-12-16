@@ -1,6 +1,9 @@
 package com.spektra.android
 
 import android.content.Context
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -8,8 +11,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.spektralab.engine.FotuFilm
@@ -76,6 +81,130 @@ object FotufilmCatalog {
     }
 }
 
+
+/* ---------------- 列表组件（r171.9.34 重新设计） ---------------- */
+
+@Composable
+private fun FilmGroup(
+    name: String,
+    list: List<FotuFilm.Stock>,
+    currentId: String,
+    onPick: (FotuFilm.Stock) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(name, color = Dv.label2, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                letterSpacing = 0.6.sp)
+            Spacer(Modifier.width(6.dp))
+            Text("${list.size}", color = Dv.label3, fontSize = 10.5.sp)
+            Spacer(Modifier.weight(1f))
+            Box(Modifier.fillMaxWidth(0.55f).height(1.dp).background(Dv.label3.copy(alpha = 0.12f)))
+        }
+        list.chunked(2).forEach { row ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                row.forEach { f ->
+                    FilmCard(f, f.id == currentId, Modifier.weight(1f)) { onPick(f) }
+                }
+                if (row.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilmCard(
+    f: FotuFilm.Stock,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val border = if (selected) Dv.accent.copy(alpha = 0.55f) else Dv.label3.copy(alpha = 0.16f)
+    val bg = if (selected) Dv.accent.copy(alpha = 0.12f) else Color.Transparent
+    val nameColor = if (selected) Dv.accent else Dv.label1
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier
+            .clip(shape)
+            .background(bg)
+            .border(0.8.dp, border, shape)
+            .iosTap(pressDim = 0.72f) { onClick() }
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(f.name, color = nameColor, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            val kind = f.kindMark()
+            if (kind.isNotEmpty()) {
+                Spacer(Modifier.width(4.dp))
+                Text(kind, color = if (selected) Dv.accent else Dv.label3, fontSize = 9.sp,
+                    letterSpacing = 0.3.sp)
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(f.brand, color = Dv.label3, fontSize = 10.5.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun MediumGroup(
+    name: String,
+    note: String,
+    items: List<String>,
+    current: String,
+    onPick: (String) -> Unit,
+) {
+    if (items.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(name, color = Dv.label2, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                letterSpacing = 0.6.sp)
+            Spacer(Modifier.width(8.dp))
+            Text(note, color = Dv.label3, fontSize = 10.5.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        }
+        items.forEach { m ->
+            val selected = m == current
+            val shape = RoundedCornerShape(10.dp)
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = Dv.Space.gutter, vertical = 2.dp)
+                    .clip(shape)
+                    .background(if (selected) Dv.accent.copy(alpha = 0.12f) else Color.Transparent)
+                    .border(
+                        0.8.dp,
+                        if (selected) Dv.accent.copy(alpha = 0.55f) else Dv.label3.copy(alpha = 0.14f),
+                        shape,
+                    )
+                    .iosTap(pressDim = 0.72f) { onPick(m) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(FotufilmEngine.mediumLabel(m),
+                        color = if (selected) Dv.accent else Dv.label1,
+                        fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(2.dp))
+                    Text(FotufilmEngine.mediumNote(m), color = Dv.label3,
+                        fontSize = 10.5.sp, lineHeight = 14.sp)
+                }
+                if (selected) {
+                    Text("已选", color = Dv.accent, fontSize = 10.5.sp, letterSpacing = 0.4.sp)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun FotufilmPanel(
     cfg: FotufilmCfg,
@@ -132,64 +261,28 @@ fun FotufilmPanel(
         when (tab) {
             0 -> Column(Modifier.fillMaxWidth()) {
                 FotufilmCatalog.groups().forEach { (name, list) ->
-                    SheetGroup(name)
-                    list.chunked(3).forEach { row ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .padding(horizontal = Dv.Space.gutter, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            row.forEach { f ->
-                                DvChip(f.name, cfg.filmId == f.id, {
-                                    // 换卷时连介质一起带回这支卷的默认介质 ——
-                                    // 正片放不进彩色纸的骨架，留着会让冲洗直接失败。
-                                    onCfg(cfg.copy(
-                                        filmId = f.id,
-                                        mediumId = FotufilmEngine.defaultMedium(f.id),
-                                    ))
-                                }, size = 11)
-                            }
-                        }
+                    FilmGroup(name, list, cfg.filmId) { f ->
+                        onCfg(cfg.copy(
+                            filmId = f.id,
+                            mediumId = FotufilmEngine.defaultMedium(f.id),
+                        ))
                     }
                 }
             }
             1 -> Column(Modifier.fillMaxWidth()) {
-                SheetGroup("输出介质")
-                mediums.chunked(2).forEach { row ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .padding(horizontal = Dv.Space.gutter, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        row.forEach { m ->
-                            DvChip(
-                                FotufilmEngine.mediumLabel(m), cfg.mediumId == m,
-                                { onCfg(cfg.copy(mediumId = m)) }, size = 11,
-                            )
-                        }
-                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                val media = mediums
+                FotufilmEngine.mediumGroups(media).forEach { (groupName, groupNote, items) ->
+                    MediumGroup(groupName, groupNote, items, cfg.mediumId) { m ->
+                        onCfg(cfg.copy(mediumId = m))
                     }
                 }
                 Text(
-                    "介质决定印相/扫描那一步：相纸是投影印相，Ilfochrome 是正片直印，" +
-                        "「数字参考」不印纸。换卷时会回到这支卷的默认介质。",
+                    "介质决定印相/扫描那一步：相纸是投影印相，电影印片是拷贝印制，" +
+                        "Ilfochrome 是银盐直印；「数字参考」「负片」「Cineon Log」不印纸。" +
+                        "换卷时会回到这支卷的默认介质。",
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 10.dp),
                 )
-            }
-            2 -> Column(Modifier.fillMaxWidth()) {
-                ParamBlock("曝光", "%+.2f 档".format(cfg.exposureEv), note = "ev") {
-                    TickerSlider(cfg.exposureEv, { onCfg(cfg.copy(exposureEv = it)) }, {},
-                        -2f..2f, 0.05f, 0.5f, reduceMotion, 0f)
-                }
-                ParamBlock("暖度", "%+.2f".format(cfg.warmth), note = "warmth") {
-                    TickerSlider(cfg.warmth, { onCfg(cfg.copy(warmth = it)) }, {},
-                        -1f..1f, 0.02f, 0.25f, reduceMotion, 0f)
-                }
-                ParamBlock("色调", "%+.2f".format(cfg.tint), note = "tint") {
-                    TickerSlider(cfg.tint, { onCfg(cfg.copy(tint = it)) }, {},
-                        -1f..1f, 0.02f, 0.25f, reduceMotion, 0f)
-                }
             }
             else -> Column(Modifier.fillMaxWidth()) {
                 ParamBlock("推冲", "%+.1f 档".format(cfg.pushStops), note = "push") {
