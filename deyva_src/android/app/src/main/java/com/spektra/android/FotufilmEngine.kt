@@ -155,7 +155,58 @@ object FotufilmEngine {
         if (cfg.shadowDetail > 1e-4f) add("sd:", f4(cfg.shadowDetail))
         if (cfg.highlightDetail > 1e-4f) add("hd:", f4(cfg.highlightDetail))
         if (cfg.printCorrection > 1e-4f) add("pc:", f4(cfg.printCorrection))
+        if (!cfg.localTone) p.add("lct:0")
+        if (cfg.digitalRef.isNotEmpty() && cfg.digitalRef != "auto-levels") add("dsr:", cfg.digitalRef)
+        if (cfg.printFrame.isNotEmpty() && cfg.printFrame != "none") {
+            add("pf:", cfg.printFrame)
+            if (cfg.printFrame == "film" || cfg.printFrame == "film-positive") {
+                add("pfg:", cfg.printFrameGate)
+                add("pffr:", "1")
+                add("pfcam:", "panoramic")
+            }
+        }
+        if (cfg.gaugeMm > 0f) add("mm:", String.format(java.util.Locale.US, "%.2f", cfg.gaugeMm))
+        val v = DoubleArray(66)
+        v[0] = cfg.vTemp.toDouble(); v[1] = cfg.vTint.toDouble(); v[2] = cfg.vExp.toDouble()
+        v[3] = cfg.vCon.toDouble(); v[4] = cfg.vBri.toDouble(); v[5] = cfg.vSat.toDouble()
+        v[6] = cfg.vHi.toDouble(); v[7] = cfg.vSh.toDouble(); v[8] = cfg.vBlk.toDouble()
+        v[9] = cfg.vWht.toDouble(); v[10] = cfg.vVig.toDouble(); v[11] = 50.0
+        v[49] = cfg.vSharp.toDouble(); v[50] = 1.0; v[51] = 0.0; v[52] = cfg.vTex.toDouble()
+        var anyView = false
+        for (i in v.indices) if (i != 11 && i != 50 && kotlin.math.abs(v[i]) > 1e-6) { anyView = true; break }
+        if (anyView) {
+            add("view:", v.joinToString(",") { String.format(java.util.Locale.US, "%.4f", it) })
+        }
         return p.joinToString(";")
+    }
+
+    /**
+     * 胶片强度（0..1）：按比例把洗出来的画面往原片混。
+     *
+     * 上游是在 CompareView 里做 src-over 合成（不经过引擎），这里直接混像素 ——
+     * 预览与导出都会经过 render()，所以两边一致。1 = 纯胶片结果。
+     */
+    private fun blendWithSource(dev: Bitmap, src: Bitmap, k: Float): Bitmap {
+        val w = dev.width; val h = dev.height
+        val s = if (src.width == w && src.height == h) src else Bitmap.createScaledBitmap(src, w, h, true)
+        val res = dev.copy(Bitmap.Config.ARGB_8888, true) ?: dev
+        val dp = IntArray(w); val sp = IntArray(w)
+        val inv = 1f - k
+        for (y in 0 until h) {
+            res.getPixels(dp, 0, w, 0, y, w, 1)
+            s.getPixels(sp, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                val a = dp[x]; val b = sp[x]
+                val r = (((a ushr 16) and 0xFF) * k + ((b ushr 16) and 0xFF) * inv).toInt()
+                val g = (((a ushr 8) and 0xFF) * k + ((b ushr 8) and 0xFF) * inv).toInt()
+                val bl = ((a and 0xFF) * k + (b and 0xFF) * inv).toInt()
+                dp[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+            }
+            res.setPixels(dp, 0, w, 0, y, w, 1)
+        }
+        if (s !== src) s.recycle()
+        if (res !== dev) dev.recycle()
+        return res
     }
 
     private val lock = Any()
@@ -221,7 +272,9 @@ object FotufilmEngine {
         val bmp = runCatching { BitmapFactory.decodeFile(output.absolutePath) }.getOrNull()
         runCatching { input.delete(); output.delete() }
         if (bmp == null) { lastError = "输出读取失败"; return null }
-        Log.i(TAG, "冲洗 ${bmp.width}x${bmp.height} 用 ${System.currentTimeMillis() - t0} ms $stock/$medium")
-        return bmp
+        val outBmp = if (cfg.filmStrength < 0.999f) blendWithSource(bmp, src, cfg.filmStrength) else bmp
+        Log.i(TAG, "冲洗 ${outBmp.width}x${outBmp.height} 用 ${System.currentTimeMillis() - t0} ms $stock/$medium" +
+            " strength=${cfg.filmStrength}")
+        return outBmp
     }
 }

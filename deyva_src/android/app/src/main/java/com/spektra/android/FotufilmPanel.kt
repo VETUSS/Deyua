@@ -74,10 +74,29 @@ data class FotufilmCfg(
     val printerG: Float = 25.0f,
     val printerB: Float = 25.0f,
     val printerPreflash: Float = 0.0f,
+    val filmStrength: Float = 1.0f,
+    val vTemp: Float = 0.0f,
+    val vTint: Float = 0.0f,
+    val vExp: Float = 0.0f,
+    val vCon: Float = 0.0f,
+    val vBri: Float = 0.0f,
+    val vSat: Float = 0.0f,
+    val vHi: Float = 0.0f,
+    val vSh: Float = 0.0f,
+    val vBlk: Float = 0.0f,
+    val vWht: Float = 0.0f,
+    val vVig: Float = 0.0f,
+    val vSharp: Float = 0.0f,
+    val vTex: Float = 0.0f,
     val filmGrain: Boolean = false,
     val condenser: Boolean = false,
     val printer: Boolean = false,
+    val localTone: Boolean = true,
     val printLight: String = "",   // "" 参考 / d65 / tungsten
+    val digitalRef: String = "",   // "" 自动色阶 / graded-print / reference-exposure
+    val printFrame: String = "none",
+    val printFrameGate: String = "135",
+    val gaugeMm: Float = 0f,
 )
 
 /** 胶片清单门面：数据来自 `assets/fotufilm/catalog.txt`（47 行随包走）。 */
@@ -128,7 +147,7 @@ fun FotufilmPanel(
                 .padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            listOf("films" to "胶片", "media" to "介质", "tone" to "影调", "colour" to "色彩", "film" to "冲洗", "grain" to "颗粒", "halo" to "光晕", "lens" to "镜头", "paper" to "相纸").forEach { (key, label) ->
+            listOf("films" to "胶片", "media" to "介质", "tone" to "影调", "colour" to "色彩", "film" to "冲洗", "grain" to "颗粒", "halo" to "光晕", "lens" to "镜头", "paper" to "相纸", "view" to "光学", "frame" to "边框").forEach { (key, label) ->
                 val on = tab == key
                 Column(Modifier.iosTap(pressDim = 0.72f) { tab = key }, horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(label, color = if (on) Dv.accent else Dv.label3, fontSize = 12.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
@@ -223,6 +242,12 @@ fun FotufilmPanel(
                 }
                 ParamBlock("推冲", "%+.1f 档".format(cfg.pushStops), note = "pushStops") {
                     TickerSlider(cfg.pushStops, { onCfg(cfg.copy(pushStops = it)) }, {}, 0.0f..2.0f, 0.1f, 0.5f, reduceMotion, 0.0f)
+                }
+                ParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note = "filmStrength") {
+                    TickerSlider(cfg.filmStrength, { onCfg(cfg.copy(filmStrength = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
+                }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("局部色调", "按画面区域分配影调；关掉后改为逐像素（发 lct:0）", cfg.localTone, { onCfg(cfg.copy(localTone = it)) })
                 }
             }
             "grain" -> Column(Modifier.fillMaxWidth()) {
@@ -320,6 +345,7 @@ fun FotufilmPanel(
                 Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
                     ToggleRow("光学印片机", "打开后下面的灯温、滤镜与三色光合才生效", cfg.printer, { onCfg(cfg.copy(printer = it)) })
                 }
+                ChoiceRow("数字参考样式", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { onCfg(cfg.copy(digitalRef = it)) }
                 Text("观察光源", color = Dv.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp))
                 Row(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("" to "参考（D50）", "d65" to "日光", "tungsten" to "钨丝").forEach { (k, l) ->
@@ -327,8 +353,72 @@ fun FotufilmPanel(
                     }
                 }
             }
+            "view" -> Column(Modifier.fillMaxWidth()) {
+                Text("光学页是冲印之后的观看调整（上游 view 槽），不改底片密度。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
+                ParamBlock("色温", "%+.0f".format(cfg.vTemp), note = "vTemp") {
+                    TickerSlider(cfg.vTemp, { onCfg(cfg.copy(vTemp = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("色调", "%+.0f".format(cfg.vTint), note = "vTint") {
+                    TickerSlider(cfg.vTint, { onCfg(cfg.copy(vTint = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("曝光", "%+.2f".format(cfg.vExp), note = "vExp") {
+                    TickerSlider(cfg.vExp, { onCfg(cfg.copy(vExp = it)) }, {}, -3.0f..3.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
+                }
+                ParamBlock("对比度", "%+.0f".format(cfg.vCon), note = "vCon") {
+                    TickerSlider(cfg.vCon, { onCfg(cfg.copy(vCon = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("亮度", "%+.0f".format(cfg.vBri), note = "vBri") {
+                    TickerSlider(cfg.vBri, { onCfg(cfg.copy(vBri = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("饱和度", "%+.0f".format(cfg.vSat), note = "vSat") {
+                    TickerSlider(cfg.vSat, { onCfg(cfg.copy(vSat = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("高光", "%+.0f".format(cfg.vHi), note = "vHi") {
+                    TickerSlider(cfg.vHi, { onCfg(cfg.copy(vHi = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("阴影", "%+.0f".format(cfg.vSh), note = "vSh") {
+                    TickerSlider(cfg.vSh, { onCfg(cfg.copy(vSh = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("黑色色阶", "%.0f".format(cfg.vBlk), note = "vBlk") {
+                    TickerSlider(cfg.vBlk, { onCfg(cfg.copy(vBlk = it)) }, {}, 0.0f..50.0f, 1.0f, 5.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("白色色阶", "%.0f".format(cfg.vWht), note = "vWht") {
+                    TickerSlider(cfg.vWht, { onCfg(cfg.copy(vWht = it)) }, {}, 0.0f..50.0f, 1.0f, 5.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("暗角", "%.0f".format(cfg.vVig), note = "vVig") {
+                    TickerSlider(cfg.vVig, { onCfg(cfg.copy(vVig = it)) }, {}, 0.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("锐化", "%.0f".format(cfg.vSharp), note = "vSharp") {
+                    TickerSlider(cfg.vSharp, { onCfg(cfg.copy(vSharp = it)) }, {}, 0.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                ParamBlock("纹理", "%.0f".format(cfg.vTex), note = "vTex") {
+                    TickerSlider(cfg.vTex, { onCfg(cfg.copy(vTex = it)) }, {}, 0.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+            }
+            "frame" -> Column(Modifier.fillMaxWidth()) {
+                Text("边框走 print_frame（胶片边 / 相纸 / 留白等 15 种）；尺度决定颗粒与光晕按多大片幅缩放。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
+                ChoiceRow("片边 · 印刷边框", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
+                ChoiceRow("片框规格（胶片边用）", listOf("135" to "135", "120_6x6" to "120 · 6×6", "120_6x7" to "120 · 6×7", "120_6x9" to "120 · 6×9", "4x5" to "4×5"), cfg.printFrameGate) { onCfg(cfg.copy(printFrameGate = it)) }
+                ChoiceRow("片幅尺度", listOf("0" to "不指定", "24.13" to "135 · 24.1 mm", "56" to "120 · 56 mm", "120" to "4×5 · 120 mm"), "%.2f".format(cfg.gaugeMm)) { onCfg(cfg.copy(gaugeMm = it.toFloat())) }
+            }
         }
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun ChoiceRow(title: String, options: List<Pair<String, String>>, current: String, onPick: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 6.dp)) {
+        Text(title, color = Dv.label2, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(6.dp))
+        options.chunked(3).forEach { row ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { (k, l) ->
+                    Box(Modifier.weight(1f)) { DvChip(l, current == k, { onPick(k) }, size = 11) }
+                }
+                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }
 
@@ -422,10 +512,10 @@ private fun MediumGroup(name: String, note: String, items: List<String>, current
 }
 
 object FotufilmRecipe {
-    private val FIELDS = listOf("exposureEv", "highlights", "shadows", "shadowDetail", "highlightDetail", "printCorrection", "blackPoint", "whitePoint", "saturation", "vibrance", "warmth", "tint", "couplers", "gradeLift", "gradeGain", "preflash", "expiredYears", "bleach", "pushStops", "grain", "grainSize", "grainColour", "grainSoft", "grainR", "grainG", "grainB", "mottle", "halation", "halationColour", "couplerReach", "couplerRG", "couplerGB", "couplerSelf", "flare", "fringe", "fringeRadius", "printerLamp", "printerM", "printerY", "printerEv", "printerR", "printerG", "printerB", "printerPreflash", "filmId", "mediumId", "printLight", "filmGrain", "condenser", "printer")
     fun snapshot(cfg: FotufilmCfg): String {
         val o = JSONObject()
         o.put("filmId", cfg.filmId); o.put("mediumId", cfg.mediumId); o.put("printLight", cfg.printLight)
+        o.put("digitalRef", cfg.digitalRef); o.put("printFrame", cfg.printFrame); o.put("printFrameGate", cfg.printFrameGate); o.put("gaugeMm", cfg.gaugeMm.toDouble())
         o.put("exposureEv", cfg.exposureEv.toDouble())
         o.put("highlights", cfg.highlights.toDouble())
         o.put("shadows", cfg.shadows.toDouble())
@@ -470,9 +560,24 @@ object FotufilmRecipe {
         o.put("printerG", cfg.printerG.toDouble())
         o.put("printerB", cfg.printerB.toDouble())
         o.put("printerPreflash", cfg.printerPreflash.toDouble())
+        o.put("filmStrength", cfg.filmStrength.toDouble())
+        o.put("vTemp", cfg.vTemp.toDouble())
+        o.put("vTint", cfg.vTint.toDouble())
+        o.put("vExp", cfg.vExp.toDouble())
+        o.put("vCon", cfg.vCon.toDouble())
+        o.put("vBri", cfg.vBri.toDouble())
+        o.put("vSat", cfg.vSat.toDouble())
+        o.put("vHi", cfg.vHi.toDouble())
+        o.put("vSh", cfg.vSh.toDouble())
+        o.put("vBlk", cfg.vBlk.toDouble())
+        o.put("vWht", cfg.vWht.toDouble())
+        o.put("vVig", cfg.vVig.toDouble())
+        o.put("vSharp", cfg.vSharp.toDouble())
+        o.put("vTex", cfg.vTex.toDouble())
         o.put("filmGrain", cfg.filmGrain)
         o.put("condenser", cfg.condenser)
         o.put("printer", cfg.printer)
+        o.put("localTone", cfg.localTone)
         return o.toString()
     }
     fun apply(json: String, base: FotufilmCfg): FotufilmCfg = runCatching {
@@ -481,6 +586,10 @@ object FotufilmRecipe {
             filmId = o.optString("filmId", base.filmId),
             mediumId = o.optString("mediumId", base.mediumId),
             printLight = o.optString("printLight", base.printLight),
+            digitalRef = o.optString("digitalRef", base.digitalRef),
+            printFrame = o.optString("printFrame", base.printFrame),
+            printFrameGate = o.optString("printFrameGate", base.printFrameGate),
+            gaugeMm = o.optDouble("gaugeMm", base.gaugeMm.toDouble()).toFloat(),
             exposureEv = o.optDouble("exposureEv", base.exposureEv.toDouble()).toFloat(),
             highlights = o.optDouble("highlights", base.highlights.toDouble()).toFloat(),
             shadows = o.optDouble("shadows", base.shadows.toDouble()).toFloat(),
@@ -525,9 +634,24 @@ object FotufilmRecipe {
             printerG = o.optDouble("printerG", base.printerG.toDouble()).toFloat(),
             printerB = o.optDouble("printerB", base.printerB.toDouble()).toFloat(),
             printerPreflash = o.optDouble("printerPreflash", base.printerPreflash.toDouble()).toFloat(),
+            filmStrength = o.optDouble("filmStrength", base.filmStrength.toDouble()).toFloat(),
+            vTemp = o.optDouble("vTemp", base.vTemp.toDouble()).toFloat(),
+            vTint = o.optDouble("vTint", base.vTint.toDouble()).toFloat(),
+            vExp = o.optDouble("vExp", base.vExp.toDouble()).toFloat(),
+            vCon = o.optDouble("vCon", base.vCon.toDouble()).toFloat(),
+            vBri = o.optDouble("vBri", base.vBri.toDouble()).toFloat(),
+            vSat = o.optDouble("vSat", base.vSat.toDouble()).toFloat(),
+            vHi = o.optDouble("vHi", base.vHi.toDouble()).toFloat(),
+            vSh = o.optDouble("vSh", base.vSh.toDouble()).toFloat(),
+            vBlk = o.optDouble("vBlk", base.vBlk.toDouble()).toFloat(),
+            vWht = o.optDouble("vWht", base.vWht.toDouble()).toFloat(),
+            vVig = o.optDouble("vVig", base.vVig.toDouble()).toFloat(),
+            vSharp = o.optDouble("vSharp", base.vSharp.toDouble()).toFloat(),
+            vTex = o.optDouble("vTex", base.vTex.toDouble()).toFloat(),
             filmGrain = o.optBoolean("filmGrain", base.filmGrain),
             condenser = o.optBoolean("condenser", base.condenser),
             printer = o.optBoolean("printer", base.printer),
+            localTone = o.optBoolean("localTone", base.localTone),
         )
     }.getOrDefault(base)
 }
