@@ -237,6 +237,7 @@ object FotufilmEngine {
         if (!wrote) { lastError = "输入写入失败"; return null }
 
         val slots = buildSlots(cfg, root, stock)
+        if (slots.isNotEmpty()) Log.i(TAG, "slots=$slots")
         val t0 = System.currentTimeMillis()
         val code = runCatching {
             FotuFilm.process(
@@ -251,7 +252,7 @@ object FotufilmEngine {
                 // 传 0 会把彩色卷整幅洗成黑白。
                 cfg.exposureEv, cfg.highlights, cfg.shadows, cfg.saturation, cfg.vibrance,
                 0.95f,                     // quality
-                cfg.warmth, cfg.tint, cfg.flare, cfg.gradeLift, cfg.gradeGain,
+                cfg.warmth, cfg.tint, 0f, cfg.gradeLift, cfg.gradeGain,  // flare: 宿主实测无反应，面板已移除
                 cfg.expiredYears, cfg.bleach,
                 tableCache, null, cfg.pushStops, slots,
             )
@@ -269,6 +270,7 @@ object FotufilmEngine {
             Log.w(TAG, why)
             return null
         }
+        if (slots.isNotEmpty()) FotuFilm.lastLog()?.let { Log.i(TAG, "hostlog=${it.take(300)}") }
         val bmp = runCatching { BitmapFactory.decodeFile(output.absolutePath) }.getOrNull()
         runCatching { input.delete(); output.delete() }
         if (bmp == null) { lastError = "输出读取失败"; return null }

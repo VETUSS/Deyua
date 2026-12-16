@@ -21,12 +21,6 @@ import androidx.compose.ui.unit.sp
 import app.spektralab.engine.FotuFilm
 import org.json.JSONObject
 
-/**
- * FotoFilm 面板（r171.9.35）。
- *
- * 控件表照搬上游的七页设计（影调 / 色彩 / 胶片 / 颗粒 / 光晕 / 镜头 / 相纸），
- * 每个滑杆的区间、默认值、步长与它一致；另外加了 胶片 / 介质 两页。
- */
 data class FotufilmCfg(
     val filmId: String = "portra400",
     val mediumId: String = "crystal-archive",
@@ -49,6 +43,7 @@ data class FotufilmCfg(
     val expiredYears: Float = 0.0f,
     val bleach: Float = 0.0f,
     val pushStops: Float = 0.0f,
+    val filmStrength: Float = 1.0f,
     val grain: Float = 1.0f,
     val grainSize: Float = 1.0f,
     val grainColour: Float = 1.0f,
@@ -63,7 +58,6 @@ data class FotufilmCfg(
     val couplerRG: Float = 1.0f,
     val couplerGB: Float = 1.0f,
     val couplerSelf: Float = 1.0f,
-    val flare: Float = 0.0f,
     val fringe: Float = 0.0f,
     val fringeRadius: Float = 100.0f,
     val printerLamp: Float = 3200.0f,
@@ -74,7 +68,6 @@ data class FotufilmCfg(
     val printerG: Float = 25.0f,
     val printerB: Float = 25.0f,
     val printerPreflash: Float = 0.0f,
-    val filmStrength: Float = 1.0f,
     val vTemp: Float = 0.0f,
     val vTint: Float = 0.0f,
     val vExp: Float = 0.0f,
@@ -88,18 +81,17 @@ data class FotufilmCfg(
     val vVig: Float = 0.0f,
     val vSharp: Float = 0.0f,
     val vTex: Float = 0.0f,
+    val localTone: Boolean = true,
     val filmGrain: Boolean = false,
     val condenser: Boolean = false,
     val printer: Boolean = false,
-    val localTone: Boolean = true,
-    val printLight: String = "",   // "" 参考 / d65 / tungsten
-    val digitalRef: String = "",   // "" 自动色阶 / graded-print / reference-exposure
+    val printLight: String = "",
+    val digitalRef: String = "",
     val printFrame: String = "none",
     val printFrameGate: String = "135",
     val gaugeMm: Float = 0f,
 )
 
-/** 胶片清单门面：数据来自 `assets/fotufilm/catalog.txt`（47 行随包走）。 */
 object FotufilmCatalog {
     private var stocks: List<FotuFilm.Stock> = emptyList()
     private var ready = false
@@ -112,6 +104,19 @@ object FotufilmCatalog {
         }
         return listOf("彩色负片", "反转片", "一次成像", "黑白").mapNotNull { k -> byKind[k]?.let { k to it } }
     }
+}
+
+fun FotufilmCfg.resetTab(tab: String): FotufilmCfg = when (tab) {
+    "tone" -> copy(exposureEv = 0.0f, highlights = 0.0f, shadows = 0.0f, shadowDetail = 0.0f, highlightDetail = 0.0f, printCorrection = 0.0f, blackPoint = 0.0f, whitePoint = 1.0f)
+    "colour" -> copy(saturation = 1.0f, vibrance = 0.0f, warmth = 0.0f, tint = 0.0f, couplers = 1.0f, gradeLift = 0.0f, gradeGain = 0.0f)
+    "film" -> copy(preflash = 0.0f, expiredYears = 0.0f, bleach = 0.0f, pushStops = 0.0f, filmStrength = 1.0f, localTone = true)
+    "grain" -> copy(grain = 1.0f, grainSize = 1.0f, filmGrain = false, grainColour = 1.0f, grainSoft = 1.0f, grainR = 1.0f, grainG = 1.0f, grainB = 1.0f, mottle = 0.0f)
+    "halo" -> copy(halation = 1.0f, halationColour = 0.0f, couplerReach = 1.0f, couplerRG = 1.0f, couplerGB = 1.0f, couplerSelf = 1.0f)
+    "lens" -> copy(fringe = 0.0f, fringeRadius = 100.0f, condenser = false)
+    "paper" -> copy(printer = false, printerLamp = 3200.0f, printerM = 0.4f, printerY = 0.5f, printerEv = 0.0f, printerR = 25.0f, printerG = 25.0f, printerB = 25.0f, printerPreflash = 0.0f, printLight = "", digitalRef = "")
+    "view" -> copy(vTemp = 0.0f, vTint = 0.0f, vExp = 0.0f, vCon = 0.0f, vBri = 0.0f, vSat = 0.0f, vHi = 0.0f, vSh = 0.0f, vBlk = 0.0f, vWht = 0.0f, vVig = 0.0f, vSharp = 0.0f, vTex = 0.0f)
+    "frame" -> copy(printFrame = "none", printFrameGate = "135", gaugeMm = 0f)
+    else -> this
 }
 
 @Composable
@@ -141,18 +146,22 @@ fun FotufilmPanel(
         }
         Hairline(alpha = 0.06f)
 
-        // 九个页签：横向可滚，避免九格平分到看不清字。
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            listOf("films" to "胶片", "media" to "介质", "tone" to "影调", "colour" to "色彩", "film" to "冲洗", "grain" to "颗粒", "halo" to "光晕", "lens" to "镜头", "paper" to "相纸", "view" to "光学", "frame" to "边框").forEach { (key, label) ->
+            let { listOf("films" to "胶片", "media" to "介质", "tone" to "影调", "colour" to "色彩", "film" to "冲洗", "grain" to "颗粒", "halo" to "光晕", "lens" to "镜头", "paper" to "相纸", "view" to "光学", "frame" to "边框") }.forEach { (key, label) ->
                 val on = tab == key
-                Column(Modifier.iosTap(pressDim = 0.72f) { tab = key }, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(label, color = if (on) Dv.accent else Dv.label3, fontSize = 12.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
-                    Spacer(Modifier.height(4.dp))
-                    Box(Modifier.width(16.dp).height(2.dp).background(if (on) Dv.accent else Color.Transparent))
+                val shape = RoundedCornerShape(8.dp)
+                Box(
+                    Modifier.clip(shape)
+                        .background(if (on) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
+                        .iosTap(pressDim = 0.72f) { tab = key }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(label, color = if (on) Dv.accent else Dv.label3, fontSize = 12.sp,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                 }
             }
         }
@@ -161,6 +170,31 @@ fun FotufilmPanel(
         if (!available) {
             Text(unavailableReason ?: "FotoFilm 引擎未安装。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp))
+        }
+
+        if (tab != "films" && tab != "media") {
+            val note = when (tab) {
+                "tone" -> "高光/阴影是印相曲线两端；提暗部·收高光·印相校正作用在更细的层次上。"
+                "colour" -> "饱和度 1 是原样；层间抑制是乳剂层之间的化学串扰；分级是印片的提升/增益。"
+                "film" -> "相机预闪 / 过期 / 漂白 / 推冲都发生在冲洗之前或冲洗中；胶片强度是结果与原片的混合。"
+                "grain" -> "颗粒总量与大小；开了「真胶片颗粒」后，彩色颗粒/扫描柔度/三层分量才生效。"
+                "halo" -> "光晕是强光在片基里回弹；层间扩散与边缘对比决定相邻乳剂层互相影响。"
+                "lens" -> "色边发生在镜头与胶片之间；聚光/漫射是放大机的光源类型。"
+                "paper" -> "光学印片机打开后灯温、滤镜与三色光合才参与成像；数字参考样式只在「数字参考」介质下生效。"
+                "view" -> "冲印之后的观看调整（上游 view 槽），不改底片密度。"
+                "frame" -> "边框走 print_frame（胶片边 / 相纸 / 留白等 14 种）；尺度决定颗粒与光晕按多大片幅缩放。"
+                else -> ""
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = 12.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(note, color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                    modifier = Modifier.weight(1f))
+                Text("复位本页", color = Dv.accent.copy(alpha = 0.85f), fontSize = 10.5.sp,
+                    modifier = Modifier.iosTap(pressDim = 0.7f) { onCfg(cfg.resetTab(tab)) }
+                        .padding(start = 8.dp, top = 4.dp, bottom = 4.dp))
+            }
         }
 
         when (tab) {
@@ -179,238 +213,259 @@ fun FotufilmPanel(
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 10.dp))
             }
             "tone" -> Column(Modifier.fillMaxWidth()) {
-                Text("高光/阴影是印相曲线两端；提暗部/收高光/印相校正作用在更细的层次上。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("曝光", "%+.2f 档".format(cfg.exposureEv), note = "exposureEv") {
+                SectionLabel("曲线")
+                ParamBlock("曝光", "%+.2f 档".format(cfg.exposureEv), note = "底片受光量") {
                     TickerSlider(cfg.exposureEv, { onCfg(cfg.copy(exposureEv = it)) }, {}, -2.0f..2.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
                 }
-                ParamBlock("高光", "%+.2f".format(cfg.highlights), note = "highlights") {
+                ParamBlock("高光", "%+.2f".format(cfg.highlights), note = "往右收高光") {
                     TickerSlider(cfg.highlights, { onCfg(cfg.copy(highlights = it)) }, {}, -1.0f..1.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
                 }
-                ParamBlock("阴影", "%+.2f".format(cfg.shadows), note = "shadows") {
+                ParamBlock("阴影", "%+.2f".format(cfg.shadows), note = "往右提阴影") {
                     TickerSlider(cfg.shadows, { onCfg(cfg.copy(shadows = it)) }, {}, -1.0f..1.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
                 }
-                ParamBlock("提暗部", "%.2f".format(cfg.shadowDetail), note = "shadowDetail") {
+                SectionLabel("印相（相纸）")
+                ParamBlock("提暗部", "%.2f".format(cfg.shadowDetail), note = "实测仅数字参考介质生效") {
                     TickerSlider(cfg.shadowDetail, { onCfg(cfg.copy(shadowDetail = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("收高光", "%.2f".format(cfg.highlightDetail), note = "highlightDetail") {
+                ParamBlock("收高光", "%.2f".format(cfg.highlightDetail), note = "实测仅数字参考介质生效") {
                     TickerSlider(cfg.highlightDetail, { onCfg(cfg.copy(highlightDetail = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("印相校正", "%.2f".format(cfg.printCorrection), note = "printCorrection") {
+                ParamBlock("印相校正", "%.2f".format(cfg.printCorrection), note = "往右把偏色收到中性") {
                     TickerSlider(cfg.printCorrection, { onCfg(cfg.copy(printCorrection = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("黑点", "%.2f".format(cfg.blackPoint), note = "blackPoint") {
+                ParamBlock("黑点", "%.2f".format(cfg.blackPoint), note = "把黑抬成灰") {
                     TickerSlider(cfg.blackPoint, { onCfg(cfg.copy(blackPoint = it)) }, {}, 0.0f..0.5f, 0.01f, 0.1f, reduceMotion, 0.0f)
                 }
-                ParamBlock("白点", "%.2f".format(cfg.whitePoint), note = "whitePoint") {
+                ParamBlock("白点", "%.2f".format(cfg.whitePoint), note = "把白压暗，留高光余量") {
                     TickerSlider(cfg.whitePoint, { onCfg(cfg.copy(whitePoint = it)) }, {}, 0.5f..1.0f, 0.01f, 0.1f, reduceMotion, 1.0f)
                 }
             }
             "colour" -> Column(Modifier.fillMaxWidth()) {
-                Text("饱和度 1 是原样；层间抑制是胶片乳剂层之间的化学串扰；分级是印片的提升/增益。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("饱和度", "%.2f".format(cfg.saturation), note = "saturation") {
+                SectionLabel("基础")
+                ParamBlock("饱和度", "%.2f".format(cfg.saturation), note = "1 是原样") {
                     TickerSlider(cfg.saturation, { onCfg(cfg.copy(saturation = it)) }, {}, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("鲜艳度", "%+.2f".format(cfg.vibrance), note = "vibrance") {
+                ParamBlock("鲜艳度", "%+.2f".format(cfg.vibrance), note = "只动低饱和的地方") {
                     TickerSlider(cfg.vibrance, { onCfg(cfg.copy(vibrance = it)) }, {}, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("色温", "%+.2f".format(cfg.warmth), note = "warmth") {
+                ParamBlock("色温", "%+.2f".format(cfg.warmth), note = "往右暖，往左冷") {
                     TickerSlider(cfg.warmth, { onCfg(cfg.copy(warmth = it)) }, {}, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("色调", "%+.2f".format(cfg.tint), note = "tint") {
+                ParamBlock("色调", "%+.2f".format(cfg.tint), note = "往右品红，往左绿") {
                     TickerSlider(cfg.tint, { onCfg(cfg.copy(tint = it)) }, {}, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("层间抑制", "%.2f".format(cfg.couplers), note = "couplers") {
+                SectionLabel("乳剂")
+                ParamBlock("层间抑制", "%.2f".format(cfg.couplers), note = "乳剂层之间的串扰") {
                     TickerSlider(cfg.couplers, { onCfg(cfg.copy(couplers = it)) }, {}, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("分级·提升", "%+.2f".format(cfg.gradeLift), note = "gradeLift") {
+                SectionLabel("分级")
+                ParamBlock("分级 · 提升", "%+.2f".format(cfg.gradeLift), note = "暗部染色") {
                     TickerSlider(cfg.gradeLift, { onCfg(cfg.copy(gradeLift = it)) }, {}, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("分级·增益", "%+.2f".format(cfg.gradeGain), note = "gradeGain") {
+                ParamBlock("分级 · 增益", "%+.2f".format(cfg.gradeGain), note = "高光染色") {
                     TickerSlider(cfg.gradeGain, { onCfg(cfg.copy(gradeGain = it)) }, {}, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
             }
             "film" -> Column(Modifier.fillMaxWidth()) {
-                Text("相机预闪 / 过期 / 漂白 / 推冲 —— 都是发生在冲洗之前或冲洗中的事。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("相机预闪", "%.3f".format(cfg.preflash), note = "preflash") {
+                SectionLabel("时间与老化")
+                ParamBlock("相机预闪", "%.3f".format(cfg.preflash), note = "拍时的预闪，抬暗部") {
                     TickerSlider(cfg.preflash, { onCfg(cfg.copy(preflash = it)) }, {}, 0.0f..0.25f, 0.005f, 0.05f, reduceMotion, 0.0f)
                 }
-                ParamBlock("过期", "%.0f 年".format(cfg.expiredYears), note = "expiredYears") {
+                ParamBlock("过期", "%.0f 年".format(cfg.expiredYears), note = "速度损失加灰雾") {
                     TickerSlider(cfg.expiredYears, { onCfg(cfg.copy(expiredYears = it)) }, {}, 0.0f..20.0f, 1.0f, 5.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("漂白", "%.2f".format(cfg.bleach), note = "bleach") {
+                ParamBlock("漂白", "%.2f".format(cfg.bleach), note = "留银：反差更高，颜色更淡") {
                     TickerSlider(cfg.bleach, { onCfg(cfg.copy(bleach = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("推冲", "%+.1f 档".format(cfg.pushStops), note = "pushStops") {
+                SectionLabel("显影")
+                ParamBlock("推冲", "%+.1f 档".format(cfg.pushStops), note = "推拉显影") {
                     TickerSlider(cfg.pushStops, { onCfg(cfg.copy(pushStops = it)) }, {}, 0.0f..2.0f, 0.1f, 0.5f, reduceMotion, 0.0f)
                 }
-                ParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note = "filmStrength") {
+                SectionLabel("与原片混合")
+                ParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note = "1 = 纯胶片，0 = 原片") {
                     TickerSlider(cfg.filmStrength, { onCfg(cfg.copy(filmStrength = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
                 Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
-                    ToggleRow("局部色调", "按画面区域分配影调；关掉后改为逐像素（发 lct:0）", cfg.localTone, { onCfg(cfg.copy(localTone = it)) })
+                    ToggleRow("目标色调", "按区域分配影调；关掉改为逐像素", cfg.localTone, { onCfg(cfg.copy(localTone = it)) })
                 }
             }
             "grain" -> Column(Modifier.fillMaxWidth()) {
-                Text("颗粒总量、大小与三层分量；开了「真胶片颗粒」后，彩色颗粒/扫描柔度/三层分量才生效。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("颗粒强度", "%.2f".format(cfg.grain), note = "grain") {
+                SectionLabel("总量")
+                ParamBlock("颗粒强度", "%.2f".format(cfg.grain), note = "总量") {
                     TickerSlider(cfg.grain, { onCfg(cfg.copy(grain = it)) }, {}, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("颗粒大小", "%.2f".format(cfg.grainSize), note = "grainSize") {
+                ParamBlock("颗粒大小", "%.2f".format(cfg.grainSize), note = "团块粗细") {
                     TickerSlider(cfg.grainSize, { onCfg(cfg.copy(grainSize = it)) }, {}, 0.5f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("彩色颗粒", "%.2f".format(cfg.grainColour), note = "grainColour") {
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("真胶片颗粒", "打开后彩色颗粒/扫描柔度/三层分量才有效", cfg.filmGrain, { onCfg(cfg.copy(filmGrain = it)) })
+                }
+                SectionLabel("真胶片颗粒（需开启）")
+                ParamBlock("彩色颗粒", "%.2f".format(cfg.grainColour), note = "只对真胶片颗粒有效") {
                     TickerSlider(cfg.grainColour, { onCfg(cfg.copy(grainColour = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("扫描柔度", "%.2f".format(cfg.grainSoft), note = "grainSoft") {
+                ParamBlock("扫描柔度", "%.2f".format(cfg.grainSoft), note = "只对真胶片颗粒有效") {
                     TickerSlider(cfg.grainSoft, { onCfg(cfg.copy(grainSoft = it)) }, {}, 0.5f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("红层颗粒", "%.2f".format(cfg.grainR), note = "grainR") {
+                ParamBlock("红层颗粒", "%.2f".format(cfg.grainR), note = "只对真胶片颗粒有效") {
                     TickerSlider(cfg.grainR, { onCfg(cfg.copy(grainR = it)) }, {}, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("绿层颗粒", "%.2f".format(cfg.grainG), note = "grainG") {
+                ParamBlock("绿层颗粒", "%.2f".format(cfg.grainG), note = "只对真胶片颗粒有效") {
                     TickerSlider(cfg.grainG, { onCfg(cfg.copy(grainG = it)) }, {}, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("蓝层颗粒", "%.2f".format(cfg.grainB), note = "grainB") {
+                ParamBlock("蓝层颗粒", "%.2f".format(cfg.grainB), note = "只对真胶片颗粒有效") {
                     TickerSlider(cfg.grainB, { onCfg(cfg.copy(grainB = it)) }, {}, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
-                ParamBlock("颗粒不匀", "%.2f".format(cfg.mottle), note = "mottle") {
+                SectionLabel("不匀")
+                ParamBlock("颗粒不匀", "%.2f".format(cfg.mottle), note = "团簇起伏") {
                     TickerSlider(cfg.mottle, { onCfg(cfg.copy(mottle = it)) }, {}, 0.0f..0.9f, 0.02f, 0.25f, reduceMotion, 0.0f)
-                }
-                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
-                    ToggleRow("真胶片颗粒", "彩色颗粒 / 扫描柔度 / 三层分量要开了它才有效", cfg.filmGrain, { onCfg(cfg.copy(filmGrain = it)) })
                 }
             }
             "halo" -> Column(Modifier.fillMaxWidth()) {
-                Text("光晕是强光在片基里回弹；层间扩散与边缘对比决定相邻乳剂层的互相影响。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("光晕", "%.2f".format(cfg.halation), note = "halation") {
+                SectionLabel("光晕")
+                ParamBlock("光晕", "%.2f".format(cfg.halation), note = "强光在片基里回弹") {
                     TickerSlider(cfg.halation, { onCfg(cfg.copy(halation = it)) }, {}, 0.0f..4.0f, 0.05f, 0.5f, reduceMotion, 1.0f)
                 }
-                ParamBlock("光晕颜色", "%.2f".format(cfg.halationColour), note = "halationColour") {
+                ParamBlock("光晕颜色", "%.2f".format(cfg.halationColour), note = "") {
                     TickerSlider(cfg.halationColour, { onCfg(cfg.copy(halationColour = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("层间扩散", "%.2f".format(cfg.couplerReach), note = "couplerReach") {
+                SectionLabel("乳剂层扩散")
+                ParamBlock("层间扩散", "%.2f".format(cfg.couplerReach), note = "") {
                     TickerSlider(cfg.couplerReach, { onCfg(cfg.copy(couplerReach = it)) }, {}, 0.0f..3.0f, 0.05f, 0.5f, reduceMotion, 1.0f)
                 }
-                ParamBlock("红–绿扩散", "%.2f".format(cfg.couplerRG), note = "couplerRG") {
+                ParamBlock("红–绿扩散", "%.2f".format(cfg.couplerRG), note = "") {
                     TickerSlider(cfg.couplerRG, { onCfg(cfg.copy(couplerRG = it)) }, {}, 0.0f..3.0f, 0.05f, 0.5f, reduceMotion, 1.0f)
                 }
-                ParamBlock("绿–蓝扩散", "%.2f".format(cfg.couplerGB), note = "couplerGB") {
+                ParamBlock("绿–蓝扩散", "%.2f".format(cfg.couplerGB), note = "") {
                     TickerSlider(cfg.couplerGB, { onCfg(cfg.copy(couplerGB = it)) }, {}, 0.0f..3.0f, 0.05f, 0.5f, reduceMotion, 1.0f)
                 }
-                ParamBlock("边缘对比", "%.2f".format(cfg.couplerSelf), note = "couplerSelf") {
+                ParamBlock("边缘对比", "%.2f".format(cfg.couplerSelf), note = "") {
                     TickerSlider(cfg.couplerSelf, { onCfg(cfg.copy(couplerSelf = it)) }, {}, 0.0f..3.0f, 0.05f, 0.5f, reduceMotion, 1.0f)
                 }
             }
             "lens" -> Column(Modifier.fillMaxWidth()) {
-                Text("眩光与色边发生在镜头与胶片之间；聚光/漫射是放大机的光源类型。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("眩光", "%.2f".format(cfg.flare), note = "flare") {
-                    TickerSlider(cfg.flare, { onCfg(cfg.copy(flare = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
-                }
-                ParamBlock("色边", "%.2f".format(cfg.fringe), note = "fringe") {
+                SectionLabel("镜头")
+                ParamBlock("色边", "%.2f".format(cfg.fringe), note = "高反差边缘的色散") {
                     TickerSlider(cfg.fringe, { onCfg(cfg.copy(fringe = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
-                ParamBlock("色边半径", "%.0f".format(cfg.fringeRadius), note = "fringeRadius") {
+                ParamBlock("色边半径", "%.0f".format(cfg.fringeRadius), note = "单位微米，要大过层间扩散") {
                     TickerSlider(cfg.fringeRadius, { onCfg(cfg.copy(fringeRadius = it)) }, {}, 20.0f..300.0f, 5.0f, 20.0f, reduceMotion, 100.0f)
                 }
                 Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
-                    ToggleRow("聚光放大机", "聚光对比更硬、颗粒更露；关闭是彩扩机的漫射光", cfg.condenser, { onCfg(cfg.copy(condenser = it)) })
+                    ToggleRow("聚光放大机", "聚光对比更硬、颗粒更露；关闭是彩扩机漫射光", cfg.condenser, { onCfg(cfg.copy(condenser = it)) })
                 }
             }
             "paper" -> Column(Modifier.fillMaxWidth()) {
-                Text("光学印片机打开后，灯温、滤镜与三色光合才参与成像。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("印片灯温", "%.0f K".format(cfg.printerLamp), note = "printerLamp") {
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("光学印片机", "打开后灯温、滤镜与三色光合才生效", cfg.printer, { onCfg(cfg.copy(printer = it)) })
+                }
+                SectionLabel("印片机")
+                ParamBlock("印片灯温", "%.0f K".format(cfg.printerLamp), note = "3200 是默认") {
                     TickerSlider(cfg.printerLamp, { onCfg(cfg.copy(printerLamp = it)) }, {}, 2800.0f..3600.0f, 10.0f, 100.0f, reduceMotion, 3200.0f)
                 }
-                ParamBlock("洋红滤镜", "%.2f".format(cfg.printerM), note = "printerM") {
+                ParamBlock("洋红滤镜", "%.2f".format(cfg.printerM), note = "加洋红让画面偏绿") {
                     TickerSlider(cfg.printerM, { onCfg(cfg.copy(printerM = it)) }, {}, 0.0f..1.2f, 0.02f, 0.1f, reduceMotion, 0.4f)
                 }
-                ParamBlock("黄滤镜", "%.2f".format(cfg.printerY), note = "printerY") {
+                ParamBlock("黄滤镜", "%.2f".format(cfg.printerY), note = "加黄让画面偏蓝") {
                     TickerSlider(cfg.printerY, { onCfg(cfg.copy(printerY = it)) }, {}, 0.0f..1.2f, 0.02f, 0.1f, reduceMotion, 0.5f)
                 }
-                ParamBlock("印片曝光", "%+.1f".format(cfg.printerEv), note = "printerEv") {
+                ParamBlock("印片曝光", "%+.1f".format(cfg.printerEv), note = "相纸整体曝光") {
                     TickerSlider(cfg.printerEv, { onCfg(cfg.copy(printerEv = it)) }, {}, -6.0f..6.0f, 0.1f, 1.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("红光合", "%.0f".format(cfg.printerR), note = "printerR") {
+                ParamBlock("红光合", "%.0f".format(cfg.printerR), note = "电影正片用，25 是瞄准值") {
                     TickerSlider(cfg.printerR, { onCfg(cfg.copy(printerR = it)) }, {}, 1.0f..50.0f, 1.0f, 5.0f, reduceMotion, 25.0f)
                 }
-                ParamBlock("绿光合", "%.0f".format(cfg.printerG), note = "printerG") {
+                ParamBlock("绿光合", "%.0f".format(cfg.printerG), note = "") {
                     TickerSlider(cfg.printerG, { onCfg(cfg.copy(printerG = it)) }, {}, 1.0f..50.0f, 1.0f, 5.0f, reduceMotion, 25.0f)
                 }
-                ParamBlock("蓝光合", "%.0f".format(cfg.printerB), note = "printerB") {
+                ParamBlock("蓝光合", "%.0f".format(cfg.printerB), note = "") {
                     TickerSlider(cfg.printerB, { onCfg(cfg.copy(printerB = it)) }, {}, 1.0f..50.0f, 1.0f, 5.0f, reduceMotion, 25.0f)
                 }
-                ParamBlock("印片预闪", "%.3f".format(cfg.printerPreflash), note = "printerPreflash") {
+                SectionLabel("预闪")
+                ParamBlock("印片预闪", "%.3f".format(cfg.printerPreflash), note = "整体预闪，抬暗部") {
                     TickerSlider(cfg.printerPreflash, { onCfg(cfg.copy(printerPreflash = it)) }, {}, 0.0f..0.1f, 0.005f, 0.02f, reduceMotion, 0.0f)
                 }
-                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
-                    ToggleRow("光学印片机", "打开后下面的灯温、滤镜与三色光合才生效", cfg.printer, { onCfg(cfg.copy(printer = it)) })
-                }
-                ChoiceRow("数字参考样式", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { onCfg(cfg.copy(digitalRef = it)) }
-                Text("观察光源", color = Dv.label2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp))
-                Row(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("" to "参考（D50）", "d65" to "日光", "tungsten" to "钨丝").forEach { (k, l) ->
-                        DvChip(l, cfg.printLight == k, { onCfg(cfg.copy(printLight = k)) }, size = 11)
-                    }
-                }
+                SectionLabel("观察光源")
+                Spacer(Modifier.height(2.dp))
+                ChoiceRow("" , listOf("" to "参考（D50）", "d65" to "日光", "tungsten" to "钨丝"), cfg.printLight) { onCfg(cfg.copy(printLight = it)) }
+                SectionLabel("数字参考")
+                ChoiceRow("", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { onCfg(cfg.copy(digitalRef = it)) }
             }
             "view" -> Column(Modifier.fillMaxWidth()) {
-                Text("光学页是冲印之后的观看调整（上游 view 槽），不改底片密度。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ParamBlock("色温", "%+.0f".format(cfg.vTemp), note = "vTemp") {
+                SectionLabel("白平衡")
+                ParamBlock("色温", "%+.0f".format(cfg.vTemp), note = "") {
                     TickerSlider(cfg.vTemp, { onCfg(cfg.copy(vTemp = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("色调", "%+.0f".format(cfg.vTint), note = "vTint") {
+                ParamBlock("色调", "%+.0f".format(cfg.vTint), note = "") {
                     TickerSlider(cfg.vTint, { onCfg(cfg.copy(vTint = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("曝光", "%+.2f".format(cfg.vExp), note = "vExp") {
+                SectionLabel("影调")
+                ParamBlock("曝光", "%+.2f".format(cfg.vExp), note = "") {
                     TickerSlider(cfg.vExp, { onCfg(cfg.copy(vExp = it)) }, {}, -3.0f..3.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
                 }
-                ParamBlock("对比度", "%+.0f".format(cfg.vCon), note = "vCon") {
+                ParamBlock("对比度", "%+.0f".format(cfg.vCon), note = "") {
                     TickerSlider(cfg.vCon, { onCfg(cfg.copy(vCon = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("亮度", "%+.0f".format(cfg.vBri), note = "vBri") {
+                ParamBlock("亮度", "%+.0f".format(cfg.vBri), note = "") {
                     TickerSlider(cfg.vBri, { onCfg(cfg.copy(vBri = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("饱和度", "%+.0f".format(cfg.vSat), note = "vSat") {
-                    TickerSlider(cfg.vSat, { onCfg(cfg.copy(vSat = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
-                }
-                ParamBlock("高光", "%+.0f".format(cfg.vHi), note = "vHi") {
+                ParamBlock("高光", "%+.0f".format(cfg.vHi), note = "") {
                     TickerSlider(cfg.vHi, { onCfg(cfg.copy(vHi = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("阴影", "%+.0f".format(cfg.vSh), note = "vSh") {
+                ParamBlock("阴影", "%+.0f".format(cfg.vSh), note = "") {
                     TickerSlider(cfg.vSh, { onCfg(cfg.copy(vSh = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("黑色色阶", "%.0f".format(cfg.vBlk), note = "vBlk") {
+                ParamBlock("黑色色阶", "%.0f".format(cfg.vBlk), note = "") {
                     TickerSlider(cfg.vBlk, { onCfg(cfg.copy(vBlk = it)) }, {}, 0.0f..50.0f, 1.0f, 5.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("白色色阶", "%.0f".format(cfg.vWht), note = "vWht") {
+                ParamBlock("白色色阶", "%.0f".format(cfg.vWht), note = "") {
                     TickerSlider(cfg.vWht, { onCfg(cfg.copy(vWht = it)) }, {}, 0.0f..50.0f, 1.0f, 5.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("暗角", "%.0f".format(cfg.vVig), note = "vVig") {
+                SectionLabel("色彩")
+                ParamBlock("饱和度", "%+.0f".format(cfg.vSat), note = "") {
+                    TickerSlider(cfg.vSat, { onCfg(cfg.copy(vSat = it)) }, {}, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                }
+                SectionLabel("细节")
+                ParamBlock("暗角", "%.0f".format(cfg.vVig), note = "") {
                     TickerSlider(cfg.vVig, { onCfg(cfg.copy(vVig = it)) }, {}, 0.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("锐化", "%.0f".format(cfg.vSharp), note = "vSharp") {
+                ParamBlock("锐化", "%.0f".format(cfg.vSharp), note = "") {
                     TickerSlider(cfg.vSharp, { onCfg(cfg.copy(vSharp = it)) }, {}, 0.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
-                ParamBlock("纹理", "%.0f".format(cfg.vTex), note = "vTex") {
+                ParamBlock("纹理", "%.0f".format(cfg.vTex), note = "") {
                     TickerSlider(cfg.vTex, { onCfg(cfg.copy(vTex = it)) }, {}, 0.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                 }
             }
             "frame" -> Column(Modifier.fillMaxWidth()) {
-                Text("边框走 print_frame（胶片边 / 相纸 / 留白等 15 种）；尺度决定颗粒与光晕按多大片幅缩放。", color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp))
-                ChoiceRow("片边 · 印刷边框", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
-                ChoiceRow("片框规格（胶片边用）", listOf("135" to "135", "120_6x6" to "120 · 6×6", "120_6x7" to "120 · 6×7", "120_6x9" to "120 · 6×9", "4x5" to "4×5"), cfg.printFrameGate) { onCfg(cfg.copy(printFrameGate = it)) }
-                ChoiceRow("片幅尺度", listOf("0" to "不指定", "24.13" to "135 · 24.1 mm", "56" to "120 · 56 mm", "120" to "4×5 · 120 mm"), "%.2f".format(cfg.gaugeMm)) { onCfg(cfg.copy(gaugeMm = it.toFloat())) }
+                SectionLabel("片边 · 印刷边框")
+                ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
+                SectionLabel("片框规格（胶片边用）")
+                ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
+                SectionLabel("片幅尺度")
+                ChoiceRow("", listOf("0" to "不指定", "24.13" to "135 · 24.1 mm", "56" to "120 · 56 mm", "120" to "4×5 · 120 mm"), if (cfg.gaugeMm <= 0f) "0" else "%.2f".format(cfg.gaugeMm)) { onCfg(cfg.copy(gaugeMm = it.toFloat())) }
             }
         }
         Spacer(Modifier.height(16.dp))
     }
 }
 
+
+@Composable
+private fun SectionLabel(text: String) {
+    Column(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 10.dp, bottom = 2.dp)) {
+        Text(text.uppercase(), color = Dv.label3, fontSize = 10.5.sp, letterSpacing = 0.8.sp)
+        Spacer(Modifier.height(3.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Dv.label3.copy(alpha = 0.10f)))
+    }
+}
+
 @Composable
 private fun ChoiceRow(title: String, options: List<Pair<String, String>>, current: String, onPick: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 6.dp)) {
-        Text(title, color = Dv.label2, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-        Spacer(Modifier.height(6.dp))
+    Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+        if (title.isNotEmpty()) {
+            Text(title, color = Dv.label2, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(4.dp))
+        }
         options.chunked(3).forEach { row ->
             Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 row.forEach { (k, l) ->
@@ -515,7 +570,9 @@ object FotufilmRecipe {
     fun snapshot(cfg: FotufilmCfg): String {
         val o = JSONObject()
         o.put("filmId", cfg.filmId); o.put("mediumId", cfg.mediumId); o.put("printLight", cfg.printLight)
-        o.put("digitalRef", cfg.digitalRef); o.put("printFrame", cfg.printFrame); o.put("printFrameGate", cfg.printFrameGate); o.put("gaugeMm", cfg.gaugeMm.toDouble())
+        o.put("digitalRef", cfg.digitalRef); o.put("printFrame", cfg.printFrame)
+        o.put("printFrameGate", cfg.printFrameGate); o.put("gaugeMm", cfg.gaugeMm.toDouble())
+
         o.put("exposureEv", cfg.exposureEv.toDouble())
         o.put("highlights", cfg.highlights.toDouble())
         o.put("shadows", cfg.shadows.toDouble())
@@ -535,6 +592,7 @@ object FotufilmRecipe {
         o.put("expiredYears", cfg.expiredYears.toDouble())
         o.put("bleach", cfg.bleach.toDouble())
         o.put("pushStops", cfg.pushStops.toDouble())
+        o.put("filmStrength", cfg.filmStrength.toDouble())
         o.put("grain", cfg.grain.toDouble())
         o.put("grainSize", cfg.grainSize.toDouble())
         o.put("grainColour", cfg.grainColour.toDouble())
@@ -549,7 +607,6 @@ object FotufilmRecipe {
         o.put("couplerRG", cfg.couplerRG.toDouble())
         o.put("couplerGB", cfg.couplerGB.toDouble())
         o.put("couplerSelf", cfg.couplerSelf.toDouble())
-        o.put("flare", cfg.flare.toDouble())
         o.put("fringe", cfg.fringe.toDouble())
         o.put("fringeRadius", cfg.fringeRadius.toDouble())
         o.put("printerLamp", cfg.printerLamp.toDouble())
@@ -560,7 +617,6 @@ object FotufilmRecipe {
         o.put("printerG", cfg.printerG.toDouble())
         o.put("printerB", cfg.printerB.toDouble())
         o.put("printerPreflash", cfg.printerPreflash.toDouble())
-        o.put("filmStrength", cfg.filmStrength.toDouble())
         o.put("vTemp", cfg.vTemp.toDouble())
         o.put("vTint", cfg.vTint.toDouble())
         o.put("vExp", cfg.vExp.toDouble())
@@ -574,10 +630,10 @@ object FotufilmRecipe {
         o.put("vVig", cfg.vVig.toDouble())
         o.put("vSharp", cfg.vSharp.toDouble())
         o.put("vTex", cfg.vTex.toDouble())
+        o.put("localTone", cfg.localTone)
         o.put("filmGrain", cfg.filmGrain)
         o.put("condenser", cfg.condenser)
         o.put("printer", cfg.printer)
-        o.put("localTone", cfg.localTone)
         return o.toString()
     }
     fun apply(json: String, base: FotufilmCfg): FotufilmCfg = runCatching {
@@ -609,6 +665,7 @@ object FotufilmRecipe {
             expiredYears = o.optDouble("expiredYears", base.expiredYears.toDouble()).toFloat(),
             bleach = o.optDouble("bleach", base.bleach.toDouble()).toFloat(),
             pushStops = o.optDouble("pushStops", base.pushStops.toDouble()).toFloat(),
+            filmStrength = o.optDouble("filmStrength", base.filmStrength.toDouble()).toFloat(),
             grain = o.optDouble("grain", base.grain.toDouble()).toFloat(),
             grainSize = o.optDouble("grainSize", base.grainSize.toDouble()).toFloat(),
             grainColour = o.optDouble("grainColour", base.grainColour.toDouble()).toFloat(),
@@ -623,7 +680,6 @@ object FotufilmRecipe {
             couplerRG = o.optDouble("couplerRG", base.couplerRG.toDouble()).toFloat(),
             couplerGB = o.optDouble("couplerGB", base.couplerGB.toDouble()).toFloat(),
             couplerSelf = o.optDouble("couplerSelf", base.couplerSelf.toDouble()).toFloat(),
-            flare = o.optDouble("flare", base.flare.toDouble()).toFloat(),
             fringe = o.optDouble("fringe", base.fringe.toDouble()).toFloat(),
             fringeRadius = o.optDouble("fringeRadius", base.fringeRadius.toDouble()).toFloat(),
             printerLamp = o.optDouble("printerLamp", base.printerLamp.toDouble()).toFloat(),
@@ -634,7 +690,6 @@ object FotufilmRecipe {
             printerG = o.optDouble("printerG", base.printerG.toDouble()).toFloat(),
             printerB = o.optDouble("printerB", base.printerB.toDouble()).toFloat(),
             printerPreflash = o.optDouble("printerPreflash", base.printerPreflash.toDouble()).toFloat(),
-            filmStrength = o.optDouble("filmStrength", base.filmStrength.toDouble()).toFloat(),
             vTemp = o.optDouble("vTemp", base.vTemp.toDouble()).toFloat(),
             vTint = o.optDouble("vTint", base.vTint.toDouble()).toFloat(),
             vExp = o.optDouble("vExp", base.vExp.toDouble()).toFloat(),
@@ -648,10 +703,10 @@ object FotufilmRecipe {
             vVig = o.optDouble("vVig", base.vVig.toDouble()).toFloat(),
             vSharp = o.optDouble("vSharp", base.vSharp.toDouble()).toFloat(),
             vTex = o.optDouble("vTex", base.vTex.toDouble()).toFloat(),
+            localTone = o.optBoolean("localTone", base.localTone),
             filmGrain = o.optBoolean("filmGrain", base.filmGrain),
             condenser = o.optBoolean("condenser", base.condenser),
             printer = o.optBoolean("printer", base.printer),
-            localTone = o.optBoolean("localTone", base.localTone),
         )
     }.getOrDefault(base)
 }

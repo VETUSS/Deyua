@@ -600,6 +600,10 @@ class MainActivity : ComponentActivity() {
         DvTheme.init(applicationContext)      // 明/夜主题：读取上次选择
         EngineChoice.init(applicationContext) // [r171.9.28] 冲洗引擎：读取上次选择
         FotufilmCatalog.init(applicationContext) // [r171.9.32] 47 支胶片清单（catalog.txt）
+        // [r171.9.37] 参数自测：am start ... --ez fotutest true，结果看 logcat 的 fotutest 行。
+        if (intent?.hasExtra("fotutest") == true) {
+            Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.run(applicationContext) } }.start()
+        }
         setContent {
             // [r171.9.8] 主界面系统栏跟随明/夜主题（原来从没设过，永远是黑色，
             // 明亮主题下顶部那条黑栏和米白界面接不上）。
