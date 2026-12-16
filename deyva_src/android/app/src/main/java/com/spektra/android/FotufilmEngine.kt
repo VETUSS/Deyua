@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import app.spektralab.engine.FotuFilm
 import java.io.File
+import kotlin.math.abs
 
 /**
  * FotoFilm 引擎适配层（r171.9.32）。
@@ -103,6 +104,60 @@ object FotufilmEngine {
      *
      * @param maxEdge 输出长边，0 = 跟源图一致。
      */
+    private fun buildSlots(cfg: FotufilmCfg, root: File, stock: String): String {
+        val p = ArrayList<String>()
+        fun f4(x: Float) = String.format(java.util.Locale.US, "%.4f", x)
+        fun add(k: String, v: String) { p.add("$k$v") }
+        if (abs(cfg.grain - 1f) > 1e-4f) for (i in 0..2) add("mul:${30 + i}=", f4(cfg.grain))
+        val records = File(root, "records-$stock.txt")
+        if (cfg.filmGrain && records.isFile) {
+            add("grain:", records.absolutePath)
+            if (abs(cfg.grainSize - 1f) > 1e-4f) add("grainsize:", f4(cfg.grainSize))
+            if (abs(cfg.grainColour - 1f) > 1e-4f) add("graincolour:", f4(cfg.grainColour))
+            if (abs(cfg.grainSoft - 1f) > 1e-4f) add("grainsoft:", f4(cfg.grainSoft))
+            if (abs(cfg.grainR - 1f) > 1e-4f || abs(cfg.grainG - 1f) > 1e-4f || abs(cfg.grainB - 1f) > 1e-4f)
+                add("grainlayers:", f4(cfg.grainR) + "," + f4(cfg.grainG) + "," + f4(cfg.grainB))
+        } else if (abs(cfg.grainSize - 1f) > 1e-4f) {
+            add("grainscale:", f4(cfg.grainSize))
+        }
+        if (cfg.preflash > 1e-5f) add("18032=", String.format(java.util.Locale.US, "%.5f", cfg.preflash))
+        if (cfg.condenser) add("enl:", "condenser")
+        if (cfg.printLight.isNotEmpty()) add("plt:", cfg.printLight)
+        if (cfg.printer) {
+            add("prn:", "1")
+            if (abs(cfg.printerLamp - 3200f) > 0.5f)
+                add("prl:", String.format(java.util.Locale.US, "%.1f", cfg.printerLamp))
+            if (abs(cfg.printerM - 0.4f) > 1e-4f) add("prm:", f4(cfg.printerM))
+            if (abs(cfg.printerY - 0.5f) > 1e-4f) add("pry:", f4(cfg.printerY))
+            if (abs(cfg.printerEv) > 1e-4f) add("pre:", f4(cfg.printerEv))
+            if (abs(cfg.printerR - 25f) > 1e-4f) add("prr:", String.format(java.util.Locale.US, "%.3f", cfg.printerR))
+            if (abs(cfg.printerG - 25f) > 1e-4f) add("prg:", String.format(java.util.Locale.US, "%.3f", cfg.printerG))
+            if (abs(cfg.printerB - 25f) > 1e-4f) add("prb:", String.format(java.util.Locale.US, "%.3f", cfg.printerB))
+        }
+        if (cfg.mottle > 1e-4f) add("gm:", String.format(java.util.Locale.US, "%.3f", cfg.mottle))
+        if (cfg.fringe > 1e-4f) {
+            add("fr:", f4(cfg.fringe))
+            add("frr:", String.format(java.util.Locale.US, "%.1f", cfg.fringeRadius))
+        }
+        if (abs(cfg.couplerReach - 1f) > 1e-4f) add("cr:", f4(cfg.couplerReach))
+        if (abs(cfg.couplerRG - 1f) > 1e-4f) add("crg:", f4(cfg.couplerRG))
+        if (abs(cfg.couplerGB - 1f) > 1e-4f) add("cgb:", f4(cfg.couplerGB))
+        if (abs(cfg.couplerSelf - 1f) > 1e-4f) add("cs:", f4(cfg.couplerSelf))
+        if (cfg.blackPoint > 1e-4f) add("bp:", f4(cfg.blackPoint))
+        if (cfg.whitePoint < 0.9999f) add("wp:", f4(cfg.whitePoint))
+        if (cfg.printerPreflash > 1e-5f) add("ppf:", String.format(java.util.Locale.US, "%.5f", cfg.printerPreflash))
+        if (abs(cfg.couplers - 1f) > 1e-4f) {
+            val cs = if (cfg.couplers <= 1f) cfg.couplers else 2f - 1f / cfg.couplers
+            add("mul:58=", f4(cs)); add("mul:59=", f4(cs)); add("mulrange:66-449=", f4(cs))
+        }
+        if (cfg.halationColour > 1e-4f) add("hc:", f4(cfg.halationColour))
+        if (abs(cfg.halation - 1f) > 1e-4f) for (i in 0..2) add("physmul:halationSigmaMM_$i=", f4(cfg.halation))
+        if (cfg.shadowDetail > 1e-4f) add("sd:", f4(cfg.shadowDetail))
+        if (cfg.highlightDetail > 1e-4f) add("hd:", f4(cfg.highlightDetail))
+        if (cfg.printCorrection > 1e-4f) add("pc:", f4(cfg.printCorrection))
+        return p.joinToString(";")
+    }
+
     private val lock = Any()
 
     fun render(ctx: Context, src: Bitmap, cfg: FotufilmCfg, maxEdge: Int = 0): Bitmap? = synchronized(lock) {
@@ -130,6 +185,7 @@ object FotufilmEngine {
         }.isSuccess
         if (!wrote) { lastError = "输入写入失败"; return null }
 
+        val slots = buildSlots(cfg, root, stock)
         val t0 = System.currentTimeMillis()
         val code = runCatching {
             FotuFilm.process(
@@ -142,11 +198,11 @@ object FotufilmEngine {
                 stock, FotuFilm.mediumBin(medium), maxEdge, medium == FotuFilm.SCREEN,
                 // saturation 的 1f 是中性（不是 0）—— 上游默认 fotuSaturation = 1f，
                 // 传 0 会把彩色卷整幅洗成黑白。
-                cfg.exposureEv, 0f, 0f, 1f, 0f,
+                cfg.exposureEv, cfg.highlights, cfg.shadows, cfg.saturation, cfg.vibrance,
                 0.95f,                     // quality
-                cfg.warmth, cfg.tint, 0f, 0f, 0f,
+                cfg.warmth, cfg.tint, cfg.flare, cfg.gradeLift, cfg.gradeGain,
                 cfg.expiredYears, cfg.bleach,
-                tableCache, null, cfg.pushStops, "",
+                tableCache, null, cfg.pushStops, slots,
             )
         }.getOrElse { t ->
             lastError = "调用异常：${t.message}"
