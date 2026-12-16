@@ -66,7 +66,9 @@ object FotufilmEngine {
      *
      * @param maxEdge 输出长边，0 = 跟源图一致。
      */
-    fun render(ctx: Context, src: Bitmap, cfg: FotufilmCfg, maxEdge: Int = 0): Bitmap? {
+    private val lock = Any()
+
+    fun render(ctx: Context, src: Bitmap, cfg: FotufilmCfg, maxEdge: Int = 0): Bitmap? = synchronized(lock) {
         val root = runCatching { resources(ctx) }.getOrElse {
             lastError = "资源解包失败：${it.message}"
             return null
@@ -78,9 +80,14 @@ object FotufilmEngine {
             lastError = "缺少骨架 cfg/$stock/$medium"
             return null
         }
+        // 每次调用用独立文件名：预览与导出可能同时在跑，固定 in.jpg/out.jpg 会互相覆盖。
+        // 宿主把表的中间结果缓存在这里（它自己的 App 传的是 cacheDir/fotu-tables）。
+        // 传空串会让它每次都从零构建 —— 这也是返回 2 时第一个要查的参数。
+        val tableCache = File(ctx.cacheDir, "fotu-tables").apply { mkdirs() }.absolutePath
         val cache = File(ctx.cacheDir, "fotu").apply { mkdirs() }
-        val input = File(cache, "in.jpg")
-        val output = File(cache, "out.jpg")
+        val tag = System.nanoTime().toString()
+        val input = File(cache, "in-$tag.jpg")
+        val output = File(cache, "out-$tag.jpg")
         val wrote = runCatching {
             input.outputStream().use { os -> src.compress(Bitmap.CompressFormat.JPEG, 96, os) }
         }.isSuccess
@@ -89,13 +96,18 @@ object FotufilmEngine {
         val t0 = System.currentTimeMillis()
         val code = runCatching {
             FotuFilm.process(
-                root.absolutePath, cfgPrefix.absolutePath, input.absolutePath, output.absolutePath,
-                stock, medium, maxEdge, medium == FotuFilm.SCREEN,
+                // 是"前缀"不是目录：原生侧直接拼 config.f32，结尾少了 / 就成了
+                // crystal-archiveconfig.f32（实测报 missing .../crystal-archiveconfig.f32）。
+                root.absolutePath, cfgPrefix.absolutePath + File.separator,
+                input.absolutePath, output.absolutePath,
+                // paper 要的是"表文件名"（paper_*.bin），不是介质 id；
+                // 传 id 时宿主会去找 <resources>/crystal-archive（实测就是这么报的）。
+                stock, FotuFilm.mediumBin(medium), maxEdge, medium == FotuFilm.SCREEN,
                 cfg.exposureEv, 0f, 0f, 0f, 0f,
                 1f,                        // quality
                 cfg.warmth, cfg.tint, 0f, 0f, 0f,
                 cfg.expiredYears, cfg.bleach,
-                "", "", cfg.pushStops, "",  // tableCache / meterPrefix / pushStops / slots
+                tableCache, "", cfg.pushStops, "",
             )
         }.getOrElse { t ->
             lastError = "调用异常：${t.message}"
@@ -103,12 +115,16 @@ object FotufilmEngine {
             return null
         }
         if (code != 0) {
-            val why = "冲洗失败（返回 $code）" + (FotuFilm.lastLog()?.let { "：$it" } ?: "")
+            val missing = listOf("stocks.bin", "rec2020-reflectance-prior.coeff",
+                FotuFilm.mediumBin(medium)).filterNot { File(root, it).isFile }
+            val why = "冲洗失败（返回 $code）" + (if (missing.isNotEmpty()) " 缺文件=$missing" else "") +
+                (FotuFilm.lastLog()?.let { "：$it" } ?: "")
             lastError = why
             Log.w(TAG, why)
             return null
         }
         val bmp = runCatching { BitmapFactory.decodeFile(output.absolutePath) }.getOrNull()
+        runCatching { input.delete(); output.delete() }
         if (bmp == null) { lastError = "输出读取失败"; return null }
         Log.i(TAG, "冲洗 ${bmp.width}x${bmp.height} 用 ${System.currentTimeMillis() - t0} ms $stock/$medium")
         return bmp

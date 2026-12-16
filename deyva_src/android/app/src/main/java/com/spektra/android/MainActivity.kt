@@ -3146,7 +3146,8 @@ fun SpektraScreen(
             return@LaunchedEffect
         }
         val t0 = System.currentTimeMillis()
-        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, fotuCfg) }
+        // 预览只要长边 1600：宿主直接按 maxEdge 输出，不用把 4000×3000 整帧读进堆再缩。
+        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, fotuCfg, 1600) }
         if (out == null) {
             status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
             Diagnostics.log("fotu", "预览失败：${FotufilmEngine.lastError}")
