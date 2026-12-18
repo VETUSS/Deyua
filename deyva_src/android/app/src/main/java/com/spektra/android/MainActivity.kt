@@ -4028,6 +4028,9 @@ fun SpektraScreen(
                     // 整屏观感都被它抬亮；而折射里的照片结构反而看不清。
                     // 现在厚度交给一处 1dp 亮沿 + 外投影，内容自己读得清。
                     .background(Dv.panel)
+                    // r171.9.50：颗粒底提到主面板容器，头部（片名/片幅/相纸/导出）与内容区
+                    // 共用一张连续噪声，不再有"头平涂、身颗粒"的突兀接缝。
+                    .fpGrainUnder(0.075f, 2.5f, dark = !DvTheme.night.value)
                     .border(1.dp, Dv.Edge.idle, RoundedCornerShape(Dv.rSheet))
                     .clipToBounds()
             ) {
