@@ -357,9 +357,11 @@ fun FotufilmPanel(
     val tabBarScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
-    Column(modifier.fillMaxWidth().fillMaxHeight().fpGrainUnder(0.045f, 3f)) {
+    Column(modifier.fillMaxWidth().fillMaxHeight().fpGrainUnder(0.09f, 2.5f, dark = !DvTheme.night.value)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 12.dp, bottom = 12.dp),
+            Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 12.dp, bottom = 12.dp)
+                .glass(radius = Fp.rMd, fill = if (DvTheme.night.value) Dv.glassRegular else Dv.Surface.sunken, rimTop = 0.42f, topHaze = if (DvTheme.night.value) 0.16f else 0.05f)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {

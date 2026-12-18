@@ -93,6 +93,7 @@ const val FP_GRAIN_SHADER = """
     uniform float2 uSize;
     uniform float uAmount;
     uniform float uScale;
+    uniform vec3 uGrainColor;
     float hash(vec2 p) {
         return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
     }
@@ -102,7 +103,7 @@ const val FP_GRAIN_SHADER = """
         // 双频叠加：细颗粒 + 极淡的团块起伏，像真实片基而不是电视雪花
         float n2 = hash(cell * 0.25 + 17.0) - 0.5;
         float g = (n * 0.75 + n2 * 0.25) * uAmount;
-        return half4(half3(0.94, 0.925, 0.886) * (g + 0.5), abs(g) * 2.0);
+        return half4(uGrainColor * (g + 0.5), abs(g) * 2.0);
     }
 """
 
@@ -141,12 +142,15 @@ fun Modifier.fpEtchedEdge(
 fun Modifier.fpGrainUnder(
     amount: Float = 0.045f,
     scale: Float = 3f,
+    dark: Boolean = false,
 ): Modifier = this.drawWithContent {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && amount > 0f) {
         val shader = RuntimeShader(FP_GRAIN_SHADER).apply {
             setFloatUniform("uSize", size.width, size.height)
             setFloatUniform("uAmount", amount)
             setFloatUniform("uScale", scale)
+            val c = if (dark) floatArrayOf(0.15f, 0.13f, 0.11f) else floatArrayOf(0.94f, 0.925f, 0.886f)
+            setFloatUniform("uGrainColor", c[0], c[1], c[2])
         }
         drawRect(brush = androidx.compose.ui.graphics.ShaderBrush(shader))
     }
@@ -169,6 +173,7 @@ fun Modifier.fpGrain(
         setFloatUniform("uSize", size.width, size.height)
         setFloatUniform("uAmount", amount)
         setFloatUniform("uScale", scale)
+        setFloatUniform("uGrainColor", tint.red, tint.green, tint.blue)
     }
     drawRect(
         brush = androidx.compose.ui.graphics.ShaderBrush(shader),

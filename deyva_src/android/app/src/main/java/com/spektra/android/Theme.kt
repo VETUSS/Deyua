@@ -1177,13 +1177,13 @@ fun UnderlineTabs(
                         Modifier.liquidGlass(
                             source = segSource,
                             radius = glassRadius,
-                            blur = 4.dp,
-                            refractionHeight = 10.dp,
-                            refractionAmount = 22.dp,
-                            dispersion = 0.12f,
-                            tint = Color.White.copy(alpha = 0.10f),
-                            rimTop = 0.22f, rimBottom = 0.04f,
-                            bevel = 0.18f, shine = false,
+                            blur = 6.dp,
+                            refractionHeight = 14.dp,
+                            refractionAmount = 30.dp,
+                            dispersion = 0.18f,
+                            tint = Color.White.copy(alpha = 0.20f),
+                            rimTop = 0.55f, rimBottom = 0.08f,
+                            bevel = 0.40f, shine = true,
                             refractionPad = true,
                         )
                     else Modifier.background(Dv.panelRaised, RoundedCornerShape(glassRadius))
