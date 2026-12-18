@@ -865,13 +865,15 @@ fun SpektraScreen(
         if (engineKind == EngineKind.FOTU && fotuUndoStack.isEmpty())
             fotuUndoStack.add(FotufilmRecipe.snapshot(fotuCfg))
     }
-    // 拖滑杆时一次拖动 = 一步：等 280ms 没有新改动再压栈
-    LaunchedEffect(fotuCfg) {
-        if (engineKind != EngineKind.FOTU) return@LaunchedEffect
-        if (System.currentTimeMillis() < fotuHistSilentUntil[0]) return@LaunchedEffect
-        kotlinx.coroutines.delay(280)
+    // [r171.9.41] 撤销粒度：一次连续拖动 = 一步。
+    // 旧实现用 LaunchedEffect(fotuCfg) + 280ms 去抖，慢速拖动会被切成多步；
+    // 现在由面板在 pointer up（TickerSlider.onValueChangeFinished）和离散控件
+    // 提交时显式调用本函数压栈，280ms 只留给预览节流，不再参与历史栈。
+    fun fotuCommit() {
+        if (engineKind != EngineKind.FOTU) return
+        if (System.currentTimeMillis() < fotuHistSilentUntil[0]) return
         val s = FotufilmRecipe.snapshot(fotuCfg)
-        if (fotuUndoStack.lastOrNull() == s) return@LaunchedEffect
+        if (fotuUndoStack.lastOrNull() == s) return
         fotuUndoStack.add(s)
         if (fotuUndoStack.size > 80) fotuUndoStack.removeAt(0)
         fotuRedoStack.clear()
@@ -4615,6 +4617,7 @@ fun SpektraScreen(
                         onRedo = { fotuRedoOnce() },
                         canUndo = fotuUndoStack.size >= 2,
                         canRedo = fotuRedoStack.isNotEmpty(),
+                        onCommit = { fotuCommit() },
                         modifier = Modifier.weight(1f),
                         scrollState = fotuScroll,
                     )
