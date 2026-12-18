@@ -4618,7 +4618,7 @@ fun SpektraScreen(
                         canUndo = fotuUndoStack.size >= 2,
                         canRedo = fotuRedoStack.isNotEmpty(),
                         onCommit = { fotuCommit() },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                         scrollState = fotuScroll,
                     )
                 }

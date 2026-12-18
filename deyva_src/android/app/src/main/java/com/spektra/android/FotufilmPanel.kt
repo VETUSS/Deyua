@@ -353,6 +353,7 @@ fun FotufilmPanel(
     val tabScrolls = rememberSaveable(saver = scrollSaver) { mutableMapOf<String, ScrollState>() }
     val tabScroll = tabScrolls.getOrPut(tab) { ScrollState(0) }
     val filmListState = rememberLazyListState()
+    val tabBarScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
     Column(modifier.fillMaxWidth().fillMaxHeight()) {
@@ -361,190 +362,246 @@ fun FotufilmPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text(stock?.name ?: "未安装", color = Dv.label1, fontSize = Fp.body.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(FotufilmEngine.mediumLabel(cfg.mediumId) + (stock?.kindMark()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") + " · " + (if (available) "FotoFilm" else "未安装"), color = Dv.label3, fontSize = Fp.micro.sp)
             }
             DvHistButton("撤销", canUndo) { onUndo() }
             DvHistButton("重做", canRedo, mirror = true) { onRedo() }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Fp.groupRule))
         Box(Modifier.size(1.dp).semantics { liveRegion = LiveRegionMode.Polite; contentDescription = "已进入${tabLabel}页" })
-        Column(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "films") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+        Row(Modifier.fillMaxWidth().height(Fp.tabH).padding(horizontal = Fp.gutter)) {
+            Row(Modifier.weight(1f).horizontalScroll(tabBarScroll).fillMaxHeight(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开胶片页" }
                         .iosTap(pressDim = 0.72f) { tab = "films" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("胶片", color = if (tab == "films") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "films") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "films" && "films" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("胶片", color = if (tab == "films") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "films") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "films" && "films" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "films") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "media") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开介质页" }
                         .iosTap(pressDim = 0.72f) { tab = "media" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("介质", color = if (tab == "media") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "media") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "media" && "media" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("介质", color = if (tab == "media") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "media") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "media" && "media" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "media") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "tone") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开影调页" }
                         .iosTap(pressDim = 0.72f) { tab = "tone" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("影调", color = if (tab == "tone") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "tone") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "tone" && "tone" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("影调", color = if (tab == "tone") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "tone") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "tone" && "tone" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "tone") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "colour") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开色彩页" }
                         .iosTap(pressDim = 0.72f) { tab = "colour" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("色彩", color = if (tab == "colour") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "colour") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "colour" && "colour" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("色彩", color = if (tab == "colour") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "colour") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "colour" && "colour" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "colour") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "view") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开观看页" }
                         .iosTap(pressDim = 0.72f) { tab = "view" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("观看", color = if (tab == "view") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "view") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "view" && "view" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("观看", color = if (tab == "view") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "view") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "view" && "view" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "view") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "film") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开冲洗页" }
                         .iosTap(pressDim = 0.72f) { tab = "film" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("冲洗", color = if (tab == "film") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "film") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "film" && "film" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("冲洗", color = if (tab == "film") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "film") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "film" && "film" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "film") Dv.accent else Color.Transparent))
                 }
-            }
-            Spacer(Modifier.height(Fp.tabGap))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "grain") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开颗粒页" }
                         .iosTap(pressDim = 0.72f) { tab = "grain" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("颗粒", color = if (tab == "grain") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "grain") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "grain" && "grain" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("颗粒", color = if (tab == "grain") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "grain") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "grain" && "grain" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "grain") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "halo") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开光晕页" }
                         .iosTap(pressDim = 0.72f) { tab = "halo" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("光晕", color = if (tab == "halo") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "halo") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "halo" && "halo" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("光晕", color = if (tab == "halo") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "halo") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "halo" && "halo" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "halo") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "lens") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开镜头页" }
                         .iosTap(pressDim = 0.72f) { tab = "lens" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("镜头", color = if (tab == "lens") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "lens") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "lens" && "lens" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("镜头", color = if (tab == "lens") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "lens") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "lens" && "lens" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "lens") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "paper") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开相纸页" }
                         .iosTap(pressDim = 0.72f) { tab = "paper" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("相纸", color = if (tab == "paper") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "paper") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "paper" && "paper" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("相纸", color = if (tab == "paper") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "paper") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "paper" && "paper" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "paper") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "frame") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开边框页" }
                         .iosTap(pressDim = 0.72f) { tab = "frame" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("边框", color = if (tab == "frame") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "frame") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "frame" && "frame" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("边框", color = if (tab == "frame") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "frame") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "frame" && "frame" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "frame") Dv.accent else Color.Transparent))
                 }
-                Box(
-                    Modifier.weight(1f).height(Fp.tabH).clip(RoundedCornerShape(Fp.rMd))
-                        .background(if (tab == "sptv") Fp.selectedFill else Dv.root.copy(alpha = 0.5f))
+                Column(
+                    Modifier.height(Fp.tabH).clip(RoundedCornerShape(Fp.rSm))
                         .semantics { contentDescription = "打开水印页" }
                         .iosTap(pressDim = 0.72f) { tab = "sptv" }
-                        .padding(horizontal = 2.dp), contentAlignment = Alignment.Center
+                        .padding(horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
                 ) {
-                    Text("水印", color = if (tab == "sptv") Fp.accentText else Dv.label2,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (tab == "sptv") FontWeight.SemiBold else FontWeight.Normal)
-                    if (tab != "sptv" && "sptv" in dirtyTabs) {
-                        Box(Modifier.align(Alignment.TopEnd).size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("水印", color = if (tab == "sptv") Fp.accentText else Dv.label3,
+                            fontSize = Fp.label.sp,
+                            fontWeight = if (tab == "sptv") FontWeight.SemiBold else FontWeight.Normal)
+                        if (tab != "sptv" && "sptv" in dirtyTabs) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.width(20.dp).height(2.dp).background(if (tab == "sptv") Dv.accent else Color.Transparent))
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Fp.groupRule.copy(alpha = 0.5f)))
         if (!available) {
             Text(unavailableReason ?: "FotoFilm 引擎未安装。", color = Dv.label3, fontSize = Fp.micro.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 8.dp))
@@ -563,17 +620,8 @@ fun FotufilmPanel(
                 "sptv" -> "广电新闻水印整层叠在成片上。"
                 else -> ""
             }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(note, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f))
-                FpAction("复位本页", compact = true) {
-                    setCfg(cfg.resetTab(tab))
-                    note("已复位本页 · 其他页未改动", withUndo = true)
-                }
-            }
+            Text(note, color = Dv.label3, fontSize = Fp.micro.sp,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 10.dp))
         }
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (tab) {
@@ -1024,7 +1072,7 @@ private object Fp {
     val rChip = 100.dp
 
     val gutter = 16.dp
-    val tabH = 36.dp
+    val tabH = 48.dp
     val tabGap = 8.dp
     val groupTop = 24.dp
     val groupBottom = 8.dp
@@ -1060,8 +1108,7 @@ private fun SectionLabel(text: String, count: Int = -1) {
                 Text("$count", color = Dv.label3, fontSize = Fp.micro.sp)
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Box(Modifier.fillMaxWidth(0.4f).height(1.dp).background(Fp.groupRule))
+        Spacer(Modifier.height(4.dp))
     }
 }
 
@@ -1147,27 +1194,24 @@ private fun FpAction(text: String, compact: Boolean = false, enabled: Boolean = 
 @Composable
 private fun FpParamBlock(title: String, value: String, note: String? = null,
                          dirty: Boolean = false, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Row(
             Modifier.fillMaxWidth().height(24.dp).padding(horizontal = Fp.gutter),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(8.dp), contentAlignment = Alignment.CenterStart) {
-                if (dirty) Box(Modifier.size(2.dp, 14.dp).background(Dv.accent))
-            }
-            Spacer(Modifier.width(6.dp))
+            Box(Modifier.size(2.dp, 14.dp).background(if (dirty) Dv.accent else Color.Transparent))
+            Spacer(Modifier.width(10.dp))
             Text(title, color = Dv.label2, fontSize = Fp.body.sp, maxLines = 1)
-            if (!note.isNullOrEmpty()) {
-                Spacer(Modifier.width(6.dp))
-                Text(note, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
             Spacer(Modifier.weight(1f))
             Mono(value, color = Dv.label1, size = Fp.body,
                 modifier = Modifier.widthIn(min = 72.dp).wrapContentWidth(Alignment.End))
         }
-        Spacer(Modifier.height(1.dp))
-        Box(Modifier.padding(horizontal = 6.dp)) { content() }
-        Spacer(Modifier.height(4.dp))
+        if (!note.isNullOrEmpty()) {
+            Text(note, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1,
+                modifier = Modifier.padding(start = Fp.gutter + 12.dp, top = 1.dp))
+        }
+        Spacer(Modifier.height(2.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter)) { content() }
     }
 }
 
@@ -1260,7 +1304,7 @@ private fun FpSectionHead(title: String, count: Int) {
         Spacer(Modifier.width(8.dp))
         Text("$count", color = Dv.label3, fontSize = Fp.micro.sp)
         Spacer(Modifier.weight(1f))
-        Box(Modifier.fillMaxWidth(0.4f).height(1.dp).background(Fp.groupRule))
+        Spacer(Modifier.height(2.dp))
     }
 }
 
@@ -1349,8 +1393,9 @@ private fun FpSearchField(query: String, onChange: (String) -> Unit) {
 private fun FilmsPane(cfg: FotufilmCfg, onPick: (FotufilmCfg) -> Unit,
                       listState: androidx.compose.foundation.lazy.LazyListState) {
     var query by rememberSaveable { mutableStateOf("") }
-    var opened by remember { mutableStateOf<String?>(null) }
-    if (opened == null) {
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    var userToggled by remember { mutableStateOf(false) }
+    if (opened == null && !userToggled) {
         opened = FotufilmCatalog.groups().firstOrNull { g -> g.second.any { f -> f.id == cfg.filmId } }?.first
     }
     val groups = remember(query) {
@@ -1388,7 +1433,7 @@ private fun FilmsPane(cfg: FotufilmCfg, onPick: (FotufilmCfg) -> Unit,
                     Row(
                         Modifier.fillMaxWidth().height(44.dp).background(Dv.root.copy(alpha = 0.5f))
                             .padding(horizontal = Fp.gutter)
-                            .iosTap(pressDim = 0.7f) { opened = if (opened == name) null else name },
+                            .iosTap(pressDim = 0.7f) { userToggled = true; opened = if (opened == name) null else name },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(name, color = Dv.label2, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium,
@@ -1441,7 +1486,7 @@ private fun FilmGroup(name: String, list: List<FotuFilm.Stock>, currentId: Strin
             Spacer(Modifier.width(8.dp))
             Text("${list.size}", color = Dv.label3, fontSize = Fp.micro.sp)
             Spacer(Modifier.weight(1f))
-            Box(Modifier.fillMaxWidth(0.4f).height(1.dp).background(Fp.groupRule))
+            Spacer(Modifier.height(2.dp))
         }
         list.chunked(2).forEach { row ->
             Row(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
