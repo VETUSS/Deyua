@@ -1169,11 +1169,33 @@ fun UnderlineTabs(
                 // 就是它。
                 // 现在只留一层 14% 的琥珀 + 选中字同色：位置靠"颜色块在动"
                 // 交代（没有折射、没有影子、没有边），和滑杆的琥珀游标一致。
-                .background(Dv.panelRaised, RoundedCornerShape(glassRadius))
+                // r171.9.47：启用玻璃折射到滑块底块。它和 segSource 是兄弟节点
+                // （同在 BoxWithConstraints 下），不构成"source 子树引用自己玻璃"的递归。
+                // 参数克制：小折射 + 低 tint + 关高光，维持仪器铭牌语言，不做弹珠。
+                .then(
+                    if (FpMaterials.quality(LocalContext.current).hasRefraction)
+                        Modifier.liquidGlass(
+                            source = segSource,
+                            radius = glassRadius,
+                            blur = 4.dp,
+                            refractionHeight = 10.dp,
+                            refractionAmount = 22.dp,
+                            dispersion = 0.12f,
+                            tint = Color.White.copy(alpha = 0.10f),
+                            rimTop = 0.22f, rimBottom = 0.04f,
+                            bevel = 0.18f, shine = false,
+                            refractionPad = true,
+                        )
+                    else Modifier.background(Dv.panelRaised, RoundedCornerShape(glassRadius))
+                )
         )
         // 文字画在铭牌底块之上（r171.9.45）：底块不透明，若后画会盖住选中格的字，
         // 表现为"拖到哪一格哪一格没字"。先底后字，字永远可见。
-        Row(Modifier.fillMaxWidth().fillMaxHeight().liquidSource(segSource)) {
+        // 果冻透镜：选中格文字做各向异性放大 + 边缘色散（吃自己内容，不引用 source，安全）。
+        // 拖动时透镜全开（0.26），静止时收到极淡（0.05），维持"仪器铭牌"的克制。
+        val lensZoom = if (dragging) 0.26f else 0.05f
+        Row(Modifier.fillMaxWidth().fillMaxHeight().liquidSource(segSource)
+            .fpPillLens(near, n, lensZoom, chroma = if (dragging) 0.7f else 0.25f)) {
             labels.forEachIndexed { i, label ->
                 val sel = i == near
                 val ink by androidx.compose.animation.animateColorAsState(

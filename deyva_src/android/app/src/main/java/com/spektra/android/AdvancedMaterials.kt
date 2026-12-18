@@ -287,6 +287,41 @@ const val FP_PILL_LENS_SHADER = """
 """
 
 /**
+ * 果冻透镜 Modifier：给一排页签的文字挂 PILL_LENS_SHADER，选中格做各向异性放大 + 边缘色散。
+ *
+ * 技术安全性：这支 shader 吃的是**元件自己的内容**（graphicsLayer 的 content 输入），
+ * 不引用 liquidSource，所以不会触发"source 子树引用自己玻璃"的 stack overflow。
+ * uCenter / uHalf / uZoom 在 graphicsLayer 的绘制阶段每帧更新，动画帧不重组。
+ *
+ * @param selectedIndex 当前选中格
+ * @param count 格数
+ * @param zoom 透镜强度，拖动时调大（0.28）、静止时调小（0.04）
+ */
+fun Modifier.fpPillLens(
+    selectedIndex: Int,
+    count: Int,
+    zoom: Float,
+    chroma: Float = 0.5f,
+    enabled: Boolean = true,
+): Modifier = this.graphicsLayer {
+    if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || count <= 0) {
+        renderEffect = null
+        return@graphicsLayer
+    }
+    val idx = selectedIndex.coerceIn(0, count - 1)
+    val cellW = size.width / count
+    val shader = RuntimeShader(FP_PILL_LENS_SHADER).apply {
+        setFloatUniform("uCenter", cellW * (idx + 0.5f), size.height / 2f)
+        setFloatUniform("uHalf", cellW * 0.46f, size.height * 0.42f)
+        setFloatUniform("uZoom", zoom)
+        setFloatUniform("uChroma", chroma)
+    }
+    renderEffect = android.graphics.RenderEffect
+        .createRuntimeShaderEffect(shader, "content")
+        .asComposeRenderEffect()
+}
+
+/**
  * 果冻弹簧参数（移植自 kizaki-R 的 LiquidSegmented）：
  * 前缘快（damping 0.68 / stiffness 900）、后缘慢（0.85 / 380），拖到一半拉伸、松手回弹。
  * 这是纯 Kotlin 数值，跟 Compose 版本无关。
