@@ -84,12 +84,19 @@ data class FotufilmCfg(
     val pfMargin: Float = 3.0f,
     val pfFx: Float = 0.0f,
     val pfFy: Float = 0.0f,
+    val rebateFog: Float = 0.0f,
+    val rebateLeaks: Float = 0.0f,
+    val rebateFrameNo: Float = 0.0f,
+    val rebateFNum: Float = 0.0f,
+    val rebateCamSeed: Float = 1.0f,
+    val rebateFrameSeed: Float = 1.0f,
     val pushStops: Float = 0f,
     val localTone: Boolean = true,
     val filmGrain: Boolean = false,
     val condenser: Boolean = false,
     val printer: Boolean = false,
     val edgeText: Boolean = true,
+    val rebateOn: Boolean = false,
     val printLight: String = "",
     val digitalRef: String = "",
     val printFrame: String = "none",
@@ -97,6 +104,9 @@ data class FotufilmCfg(
     val gradeEncoded: Boolean = false,
     val pfCamera: String = "panoramic",
     val gaugeMm: Float = 0f,
+    val rebateFormat: String = "135",
+    val rebateHoles: String = "white",
+    val rebateCarrier: String = "none",
 )
 
 object FotufilmCatalog {
@@ -122,7 +132,7 @@ fun FotufilmCfg.resetTab(tab: String): FotufilmCfg = when (tab) {
     "lens" -> copy(fringe = 0.0f, fringeRadius = 100.0f, condenser = false)
     "paper" -> copy(printer = false, printerLamp = 3200.0f, printerM = 0.4f, printerY = 0.5f, printerEv = 0.0f, printerR = 25.0f, printerG = 25.0f, printerB = 25.0f, printerPreflash = 0.0f, printLight = "", digitalRef = "")
     "view" -> copy(vTemp = 0.0f, vTint = 0.0f, vExp = 0.0f, vCon = 0.0f, vBri = 0.0f, vSat = 0.0f, vHi = 0.0f, vSh = 0.0f, vBlk = 0.0f, vWht = 0.0f, vVig = 0.0f, vSharp = 0.0f, vTex = 0.0f)
-    "frame" -> copy(printFrame = "none", printFrameGate = "super35", gaugeMm = 0f, pfCamera = "panoramic", pfFrames = 1.0f, pfMargin = 3.0f, pfFx = 0.0f, pfFy = 0.0f, edgeText = true)
+    "frame" -> copy(printFrame = "none", printFrameGate = "super35", gaugeMm = 0f, pfCamera = "panoramic", pfFrames = 1.0f, pfMargin = 3.0f, pfFx = 0.0f, pfFy = 0.0f, edgeText = true, rebateOn = false, rebateFormat = "135", rebateHoles = "white", rebateCarrier = "none", rebateFog = 0.0f, rebateLeaks = 0.0f, rebateFrameNo = 0.0f, rebateFNum = 0.0f, rebateCamSeed = 1.0f, rebateFrameSeed = 1.0f)
     else -> this
 }
 
@@ -150,33 +160,120 @@ fun FotufilmPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text(stock?.name ?: "未安装", color = Dv.label1, fontSize = Dv.Type.title.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(FotufilmEngine.mediumLabel(cfg.mediumId) + (stock?.kindMark()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""), color = Dv.label3, fontSize = 11.sp)
+                Text(stock?.name ?: "未安装", color = Dv.label1, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(FotufilmEngine.mediumLabel(cfg.mediumId) + (stock?.kindMark()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") + " · " + (if (available) "FotoFilm" else "未安装"), color = Dv.label3, fontSize = 10.5.sp)
             }
             DvHistButton("撤销", canUndo) { onUndo() }
             DvHistButton("重做", canRedo, mirror = true) { onRedo() }
-            Text(if (available) "FotoFilm" else "未安装", color = if (available) Dv.green else Dv.red, fontSize = 11.sp, letterSpacing = 0.4.sp)
         }
         Hairline(alpha = 0.06f)
 
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            let { listOf("films" to "胶片", "media" to "介质", "tone" to "影调", "colour" to "色彩", "film" to "冲洗", "grain" to "颗粒", "halo" to "光晕", "lens" to "镜头", "paper" to "相纸", "view" to "光学", "frame" to "边框") }.forEach { (key, label) ->
-                val on = tab == key
-                val shape = RoundedCornerShape(8.dp)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(
-                    Modifier.clip(shape)
-                        .background(if (on) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
-                        .iosTap(pressDim = 0.72f) { tab = key }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "films") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "films" }
+                        .padding(vertical = 7.dp)
                 ) {
-                    Text(label, color = if (on) Dv.accent else Dv.label3, fontSize = 12.sp,
-                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                    Text("胶片", color = if (tab == "films") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "films") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "media") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "media" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("介质", color = if (tab == "media") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "media") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "tone") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "tone" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("影调", color = if (tab == "tone") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "tone") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "colour") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "colour" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("色彩", color = if (tab == "colour") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "colour") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "film") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "film" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("冲洗", color = if (tab == "film") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "film") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "grain") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "grain" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("颗粒", color = if (tab == "grain") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "grain") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
                 }
             }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "halo") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "halo" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("光晕", color = if (tab == "halo") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "halo") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "lens") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "lens" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("镜头", color = if (tab == "lens") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "lens") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "paper") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "paper" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("相纸", color = if (tab == "paper") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "paper") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "view") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "view" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("光学", color = if (tab == "view") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "view") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "frame") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "frame" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("边框", color = if (tab == "frame") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "frame") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
+            }
+            Spacer(Modifier.height(4.dp))
         }
         Hairline(alpha = 0.04f)
 
@@ -195,18 +292,15 @@ fun FotufilmPanel(
                 "lens" -> "色边发生在镜头与胶片之间；聚光/漫射是放大机的光源类型。"
                 "paper" -> "光学印片机打开后灯温、滤镜与三色光合才参与成像；数字参考样式只在「数字参考」介质下生效。"
                 "view" -> "冲印之后的观看调整（上游 view 槽），不改底片密度。"
-                "frame" -> "边框走 print_frame（胶片边 / 相纸 / 留白等 14 种）；尺度决定颗粒与光晕按多大片幅缩放。"
+                "frame" -> "135 / 120 的片边走「引擎一材料」（rebate）；Super35 / 16mm / Instax 的胶片边与相纸 / 留白走「印刷边框」（print_frame）。两者只生效一层。"
                 else -> ""
             }
-            Row(
-                Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = 12.dp, top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(note, color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
-                    modifier = Modifier.weight(1f))
-                Text("复位本页", color = Dv.accent.copy(alpha = 0.85f), fontSize = 10.5.sp,
-                    modifier = Modifier.iosTap(pressDim = 0.7f) { onCfg(cfg.resetTab(tab)) }
-                        .padding(start = 8.dp, top = 4.dp, bottom = 4.dp))
+            Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                Text(note, color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp)
+                Box(Modifier.clip(RoundedCornerShape(6.dp)).background(Dv.root.copy(alpha = 0.7f))
+                    .iosTap(pressDim = 0.7f) { onCfg(cfg.resetTab(tab)) }.padding(horizontal = 9.dp, vertical = 4.dp)) {
+                    Text("复位本页", color = Dv.accent.copy(alpha = 0.85f), fontSize = 10.5.sp)
+                }
             }
         }
 
@@ -464,10 +558,39 @@ fun FotufilmPanel(
                 }
             }
             "frame" -> Column(Modifier.fillMaxWidth()) {
-                SectionLabel("片边 · 印刷边框")
-                ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
-                SectionLabel("片框规格（胶片边用）")
-                ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("片边（引擎一材料）", "135 / 120 的十个片门走这条；和下面的「印刷边框」二选一", cfg.rebateOn, { onCfg(cfg.copy(rebateOn = it)) })
+                }
+                SectionLabel("片边 · 引擎一材料")
+                if (cfg.rebateOn) {
+                    ParamBlock("片基雾", "%.2f".format(cfg.rebateFog), note = "片基本身的灰雾；0 透明，越大越脏") {
+                        TickerSlider(cfg.rebateFog, { onCfg(cfg.copy(rebateFog = it)) }, {}, 0.0f..4.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
+                    }
+                    ParamBlock("漏光", "%.2f".format(cfg.rebateLeaks), note = "卷轴漏进来的光，从片边渗向画面") {
+                        TickerSlider(cfg.rebateLeaks, { onCfg(cfg.copy(rebateLeaks = it)) }, {}, 0.0f..4.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
+                    }
+                    ParamBlock("片边张数", "%.0f".format(cfg.rebateFrameNo), note = "0 = 按帧种子随机") {
+                        TickerSlider(cfg.rebateFrameNo, { onCfg(cfg.copy(rebateFrameNo = it)) }, {}, 0.0f..99.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                    }
+                    ParamBlock("光圈值", "%.1f".format(cfg.rebateFNum), note = "0 = 不印光圈") {
+                        TickerSlider(cfg.rebateFNum, { onCfg(cfg.copy(rebateFNum = it)) }, {}, 0.0f..22.0f, 0.1f, 1.0f, reduceMotion, 0.0f)
+                    }
+                    ParamBlock("片边种子", "%.0f".format(cfg.rebateCamSeed), note = "同一卷的片边文字") {
+                        TickerSlider(cfg.rebateCamSeed, { onCfg(cfg.copy(rebateCamSeed = it)) }, {}, 1.0f..999.0f, 1.0f, 10.0f, reduceMotion, 1.0f)
+                    }
+                    ParamBlock("帧种子", "%.0f".format(cfg.rebateFrameSeed), note = "张数 / 漏光的随机源") {
+                        TickerSlider(cfg.rebateFrameSeed, { onCfg(cfg.copy(rebateFrameSeed = it)) }, {}, 1.0f..999.0f, 1.0f, 10.0f, reduceMotion, 1.0f)
+                    }
+                }
+                if (cfg.rebateOn) {
+                    ChoiceRow("片门格式", listOf("135" to "135 · 36×24", "135_half" to "135 半格", "135_xpan" to "135 · XPan", "120_645" to "120 · 6×4.5", "120_6x6" to "120 · 6×6", "120_6x7" to "120 · 6×7", "120_6x8" to "120 · 6×8", "120_6x9" to "120 · 6×9", "120_6x12" to "120 · 6×12", "120_6x17" to "120 · 6×17"), cfg.rebateFormat) { onCfg(cfg.copy(rebateFormat = it)) }
+                    ChoiceRow("齿孔", listOf("white" to "白齿孔 · 扫描", "black" to "黑齿孔 · 暗房"), cfg.rebateHoles) { onCfg(cfg.copy(rebateHoles = it)) }
+                    ChoiceRow("片夹", listOf("none" to "无片夹", "black" to "黑色片夹", "open" to "开放"), cfg.rebateCarrier) { onCfg(cfg.copy(rebateCarrier = it)) }
+                }
+                SectionLabel("印刷边框")
+                ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame, 2) { onCfg(cfg.copy(printFrame = it)) }
+                SectionLabel("片框规格（印刷胶片边用）")
+                ChoiceRow("", listOf("super35" to "Super 35", "16mm" to "16 mm", "super8" to "Super 8", "4x5" to "4×5", "instax-mini" to "Instax Mini", "instax-square" to "Instax Square", "instax-wide" to "Instax Wide"), cfg.printFrameGate) { onCfg(cfg.copy(printFrameGate = it)) }
                 SectionLabel("相机与帧数")
                 ChoiceRow("相机", listOf("panoramic" to "135 / 全景相机", "mediumFormatBack" to "中画幅后背"), cfg.pfCamera) { onCfg(cfg.copy(pfCamera = it)) }
                 ParamBlock("帧数", "%.0f 格".format(cfg.pfFrames), note = "胶片边占几格") {
@@ -505,18 +628,18 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun ChoiceRow(title: String, options: List<Pair<String, String>>, current: String, onPick: (String) -> Unit) {
+private fun ChoiceRow(title: String, options: List<Pair<String, String>>, current: String, columns: Int = 3, onPick: (String) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
         if (title.isNotEmpty()) {
             Text(title, color = Dv.label2, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(4.dp))
         }
-        options.chunked(3).forEach { row ->
+        options.chunked(columns).forEach { row ->
             Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 row.forEach { (k, l) ->
                     Box(Modifier.weight(1f)) { DvChip(l, current == k, { onPick(k) }, size = 11) }
                 }
-                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
@@ -619,6 +742,7 @@ object FotufilmRecipe {
         o.put("printFrameGate", cfg.printFrameGate); o.put("gaugeMm", cfg.gaugeMm.toDouble())
         o.put("gradeEncoded", cfg.gradeEncoded); o.put("pfCamera", cfg.pfCamera)
         o.put("pushStops", cfg.pushStops.toDouble())
+        o.put("rebateFormat", cfg.rebateFormat); o.put("rebateHoles", cfg.rebateHoles); o.put("rebateCarrier", cfg.rebateCarrier)
 
         o.put("exposureEv", cfg.exposureEv.toDouble())
         o.put("highlights", cfg.highlights.toDouble())
@@ -680,11 +804,18 @@ object FotufilmRecipe {
         o.put("pfMargin", cfg.pfMargin.toDouble())
         o.put("pfFx", cfg.pfFx.toDouble())
         o.put("pfFy", cfg.pfFy.toDouble())
+        o.put("rebateFog", cfg.rebateFog.toDouble())
+        o.put("rebateLeaks", cfg.rebateLeaks.toDouble())
+        o.put("rebateFrameNo", cfg.rebateFrameNo.toDouble())
+        o.put("rebateFNum", cfg.rebateFNum.toDouble())
+        o.put("rebateCamSeed", cfg.rebateCamSeed.toDouble())
+        o.put("rebateFrameSeed", cfg.rebateFrameSeed.toDouble())
         o.put("localTone", cfg.localTone)
         o.put("filmGrain", cfg.filmGrain)
         o.put("condenser", cfg.condenser)
         o.put("printer", cfg.printer)
         o.put("edgeText", cfg.edgeText)
+        o.put("rebateOn", cfg.rebateOn)
         return o.toString()
     }
     fun apply(json: String, base: FotufilmCfg): FotufilmCfg = runCatching {
@@ -700,6 +831,9 @@ object FotufilmRecipe {
             gradeEncoded = o.optBoolean("gradeEncoded", base.gradeEncoded),
             pfCamera = o.optString("pfCamera", base.pfCamera),
             pushStops = o.optDouble("pushStops", base.pushStops.toDouble()).toFloat(),
+            rebateFormat = o.optString("rebateFormat", base.rebateFormat),
+            rebateHoles = o.optString("rebateHoles", base.rebateHoles),
+            rebateCarrier = o.optString("rebateCarrier", base.rebateCarrier),
             exposureEv = o.optDouble("exposureEv", base.exposureEv.toDouble()).toFloat(),
             highlights = o.optDouble("highlights", base.highlights.toDouble()).toFloat(),
             shadows = o.optDouble("shadows", base.shadows.toDouble()).toFloat(),
@@ -760,11 +894,18 @@ object FotufilmRecipe {
             pfMargin = o.optDouble("pfMargin", base.pfMargin.toDouble()).toFloat(),
             pfFx = o.optDouble("pfFx", base.pfFx.toDouble()).toFloat(),
             pfFy = o.optDouble("pfFy", base.pfFy.toDouble()).toFloat(),
+            rebateFog = o.optDouble("rebateFog", base.rebateFog.toDouble()).toFloat(),
+            rebateLeaks = o.optDouble("rebateLeaks", base.rebateLeaks.toDouble()).toFloat(),
+            rebateFrameNo = o.optDouble("rebateFrameNo", base.rebateFrameNo.toDouble()).toFloat(),
+            rebateFNum = o.optDouble("rebateFNum", base.rebateFNum.toDouble()).toFloat(),
+            rebateCamSeed = o.optDouble("rebateCamSeed", base.rebateCamSeed.toDouble()).toFloat(),
+            rebateFrameSeed = o.optDouble("rebateFrameSeed", base.rebateFrameSeed.toDouble()).toFloat(),
             localTone = o.optBoolean("localTone", base.localTone),
             filmGrain = o.optBoolean("filmGrain", base.filmGrain),
             condenser = o.optBoolean("condenser", base.condenser),
             printer = o.optBoolean("printer", base.printer),
             edgeText = o.optBoolean("edgeText", base.edgeText),
+            rebateOn = o.optBoolean("rebateOn", base.rebateOn),
         )
     }.getOrDefault(base)
 }

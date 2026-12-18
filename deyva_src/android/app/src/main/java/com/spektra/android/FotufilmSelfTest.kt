@@ -171,6 +171,17 @@ object FotufilmSelfTest {
         probe("sd@vision", cineCfg) { it.copy(shadowDetail = 1f) }
         probe("hd@screen", screenCfg) { it.copy(highlightDetail = 1f) }
         probe("sd@noTone", base.copy(localTone = false)) { it.copy(shadowDetail = 1f) }
+        // ---- r171.9.39: 引擎一片边（rebate）接进第二引擎 ----
+        val rb = base.copy(rebateOn = true)
+        probe("rebateOn@135", base) { it.copy(rebateOn = true) }
+        probe("rebateFog", rb) { it.copy(rebateFog = 2f) }
+        probe("rebateLeaks", rb) { it.copy(rebateLeaks = 2f) }
+        probe("rebateFrameNo", rb) { it.copy(rebateFrameNo = 17f) }
+        probe("rebateFNum", rb) { it.copy(rebateFNum = 5.6f) }
+        probe("rebateHoles", rb) { it.copy(rebateHoles = "black") }
+        probe("rebateCarrier", rb) { it.copy(rebateCarrier = "black") }
+        probe("rebateFormat@6x7", rb) { it.copy(rebateFormat = "120_6x7") }
+        probe("rebateSeed", rb) { it.copy(rebateCamSeed = 9f, rebateFrameSeed = 7f) }
         // ---- r171.9.38 新增/修复项 ----
         probe("gradeEncoded", base.copy(gradeLift = 0.4f, gradeGain = 0.4f)) { it.copy(gradeEncoded = true) }
         val filmB = base.copy(printFrame = "film")

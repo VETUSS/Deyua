@@ -48,6 +48,50 @@ object FotufilmEngine {
         FotuFilm.pushStops(resources(ctx).absolutePath, stock)?.toList() ?: emptyList()
     }.getOrDefault(emptyList())
 
+    /**
+     * 上游 rebateDraw / pfDraw 的互斥判定：两套片边不能叠在一张图上。
+     * 印刷边框显式选中时它接管，否则「片边（引擎一材料）」开关走 rebate。
+     */
+    private fun usesRebate(cfg: FotufilmCfg): Boolean {
+        val pfFilmGates = setOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide")
+        val pfMaterial = cfg.printFrame.isNotEmpty() && cfg.printFrame != "none"
+        val pfFilmKind = cfg.printFrame in setOf("film", "film-positive", "emulsion")
+        val pfDraw = pfMaterial && (!pfFilmKind || cfg.printFrameGate in pfFilmGates) && !cfg.rebateOn
+        return cfg.rebateOn && !pfDraw
+    }
+
+    /** 上游 osBaseCrop：送进宿主的画面必须先裁成 gate 的比例，否则 rebate 被拒（返回 2）。 */
+    private fun cropToGate(src: Bitmap, format: String): Bitmap {
+        val w = src.width.toDouble(); val h = src.height.toDouble()
+        if (w <= 0 || h <= 0) return src
+        val gate = osGateRatio(format)
+        val cur = maxOf(w, h) / minOf(w, h)
+        if (abs(cur / gate - 1.0) <= 0.05) return src
+        val (cw, ch) = if (cur > gate) {
+            val tl = minOf(w, h) * gate
+            if (w >= h) tl / w to 1.0 else 1.0 to tl / h
+        } else {
+            val ts = maxOf(w, h) / gate
+            if (w >= h) 1.0 to ts / h else ts / w to 1.0
+        }
+        val pw = maxOf(1, (w * cw).toInt()); val ph = maxOf(1, (h * ch).toInt())
+        if (pw == src.width && ph == src.height) return src
+        val left = ((src.width - pw) / 2).coerceAtLeast(0)
+        val top = ((src.height - ph) / 2).coerceAtLeast(0)
+        return Bitmap.createBitmap(src, left, top, minOf(pw, src.width - left), minOf(ph, src.height - top))
+    }
+
+    /** 上游 EDGE_MM / EDGE_RATIOS：片门的短边（mm），跟 rebate 的 rgate 一起发。 */
+    private fun rebateShortMm(gate: String): Float {
+        val widths = floatArrayOf(36f, 24f, 65f, 56f, 56f, 69.5f, 76f, 84f, 112f, 168f)
+        val ratios = doubleArrayOf(36.25 / 24.3, 24.0 / 18.0, 65.0 / 24.0, 56.0 / 41.5,
+            1.0, 69.5 / 56.0, 76.0 / 56.0, 84.0 / 56.0, 112.0 / 56.0, 168.0 / 56.0)
+        val ids = arrayOf("135", "135_half", "135_xpan", "120_645", "120_6x6",
+            "120_6x7", "120_6x8", "120_6x9", "120_6x12", "120_6x17")
+        val i = ids.indexOf(gate)
+        return if (i < 0) 0f else (widths[i] / ratios[i]).toFloat()
+    }
+
     /** 介质按"印相到哪一步"分组：相纸 / 电影印片 / Ilfochrome 直印 / 不印相。 */
     fun mediumGroups(available: List<String>): List<Triple<String, String, List<String>>> {
         val defs = listOf(
@@ -166,15 +210,35 @@ object FotufilmEngine {
         if (!cfg.localTone) p.add("lct:0")
         if (cfg.gradeEncoded) add("gsc:", "1")
         if (cfg.digitalRef.isNotEmpty() && cfg.digitalRef != "auto-levels") add("dsr:", cfg.digitalRef)
-        if (cfg.printFrame.isNotEmpty() && cfg.printFrame != "none") {
+        // 上游 fotuSlots 里两套片边是互斥的（sl_main.java 的 rebateDraw / pfDraw）：
+        //  · rebate: 引擎一那条 overscan.cpp 编译进宿主，135/120 十个片门走它；
+        //  · pf:      FotoFilm 的印刷画框，七个电影/一次成像片门的胶片边与纸边走它。
+        // 两套一起发会在一张图上叠两层片边，所以这里按同一条规则二选一。
+        val rebateDraw = usesRebate(cfg)
+        val pfDraw = cfg.printFrame.isNotEmpty() && cfg.printFrame != "none" && !rebateDraw
+        if (rebateDraw) {
+            val gate = cfg.rebateFormat.ifEmpty { "135" }
+            add("rebate:", "1")
+            add("rgate:", gate)
+            add("rfog:", String.format(java.util.Locale.US, "%.2f", cfg.rebateFog))
+            add("rleaks:", String.format(java.util.Locale.US, "%.2f", cfg.rebateLeaks))
+            if (cfg.rebateFrameNo > 0.5f) add("rnum:", cfg.rebateFrameNo.toInt().toString())
+            if (cfg.rebateFNum > 0.5f) add("rfn:", String.format(java.util.Locale.US, "%.1f", cfg.rebateFNum))
+            if (cfg.rebateCarrier != "none") add("rcar:", cfg.rebateCarrier)
+            if (cfg.rebateHoles == "black") add("rholes:", "black")
+            add("rcam:", cfg.rebateCamSeed.toInt().toString())
+            add("rfr:", cfg.rebateFrameSeed.toInt().toString())
+            if (cfg.edgeText) add("etext:", "1")
+        } else if (pfDraw) {
             // print_frame：上游 fotuSlots 的同一组键。
             add("pf:", cfg.printFrame)
             val filmKind = cfg.printFrame == "film" || cfg.printFrame == "film-positive"
             if (filmKind) {
                 add("pfg:", cfg.printFrameGate)
+                //  upstream 连 1 也发：宿主把 pfframes 留在文件级全局，漏发会让
+                // 从 2 格改回 1 格变成空操作。
                 add("pffr:", cfg.pfFrames.toInt().toString())
                 add("pfcam:", cfg.pfCamera)
-                // 厂印文字：上游默认发；缺了它片边就只剩光板片基（看起来像手画。
                 if (cfg.edgeText) add("etext:", "1")
             }
             if (cfg.printFrame.startsWith("paper-"))
@@ -182,7 +246,9 @@ object FotufilmEngine {
             if (abs(cfg.pfFx) > 1e-4f) add("pffx:", String.format(java.util.Locale.US, "%.3f", cfg.pfFx))
             if (abs(cfg.pfFy) > 1e-4f) add("pffy:", String.format(java.util.Locale.US, "%.3f", cfg.pfFy))
         }
-        if (cfg.gaugeMm > 0f) add("mm:", String.format(java.util.Locale.US, "%.2f", cfg.gaugeMm))
+        // mm: 在上游跟着片门走；没手选时按 rebate 片门的短边算出来。
+        val mm = if (cfg.gaugeMm > 0f) cfg.gaugeMm else if (rebateDraw) rebateShortMm(cfg.rebateFormat) else 0f
+        if (mm > 0f) add("mm:", String.format(java.util.Locale.US, "%.2f", mm))
         val v = DoubleArray(66)
         v[0] = cfg.vTemp.toDouble(); v[1] = cfg.vTint.toDouble(); v[2] = cfg.vExp.toDouble()
         v[3] = cfg.vCon.toDouble(); v[4] = cfg.vBri.toDouble(); v[5] = cfg.vSat.toDouble()
@@ -248,14 +314,22 @@ object FotufilmEngine {
         val tag = System.nanoTime().toString()
         val input = File(cache, "in-$tag.jpg")
         val output = File(cache, "out-$tag.jpg")
+        // rebate 要求画面与片门同形（宿主对 >4.5% 的偏差直接返回 2）。
+        // 引擎一是在构图层做 osBaseCrop；这里对送进宿主的那一份做同样的裁切。
+        val hostSrc = if (usesRebate(cfg)) cropToGate(src, cfg.rebateFormat) else src
         val wrote = runCatching {
-            input.outputStream().use { os -> src.compress(Bitmap.CompressFormat.JPEG, 96, os) }
+            input.outputStream().use { os -> hostSrc.compress(Bitmap.CompressFormat.JPEG, 96, os) }
         }.isSuccess
         if (!wrote) { lastError = "输入写入失败"; return null }
 
         val slots = buildSlots(cfg, root, stock)
         if (slots.isNotEmpty()) Log.i(TAG, "slots=$slots")
         val t0 = System.currentTimeMillis()
+        // 上游在每种带 rebate 的冲洗前都把宿主画布上限设到至少 84 MP：
+        // 宿主默认不认 rebate 画布，不设就直接返回 2（sl_main.java 的
+        // SPK_MAX_CANVAS_PIXELS 段落）。这是进程级环境变量，渲染串行所以安全。
+        val envPrev = runCatching { android.system.Os.getenv("SPK_MAX_CANVAS_PIXELS") }.getOrNull()
+        runCatching { android.system.Os.setenv("SPK_MAX_CANVAS_PIXELS", "84000000", true) }
         val code = runCatching {
             FotuFilm.process(
                 // 是"前缀"不是目录：原生侧直接拼 config.f32，结尾少了 / 就成了
@@ -276,8 +350,10 @@ object FotufilmEngine {
         }.getOrElse { t ->
             lastError = "调用异常：${t.message}"
             Log.w(TAG, "process 抛出", t)
+            runCatching { android.system.Os.setenv("SPK_MAX_CANVAS_PIXELS", envPrev ?: "0", true) }
             return null
         }
+        runCatching { android.system.Os.setenv("SPK_MAX_CANVAS_PIXELS", envPrev ?: "0", true) }
         if (code != 0) {
             val missing = listOf("stocks.bin", "rec2020-reflectance-prior.coeff",
                 FotuFilm.mediumBin(medium)).filterNot { File(root, it).isFile }

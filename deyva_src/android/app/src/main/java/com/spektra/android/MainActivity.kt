@@ -4775,10 +4775,13 @@ fun SpektraScreen(
                     status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
                     return@launch
                 }
+                // [r171.9.39] 对齐上游 fotufilm 的写出能力：JPEG（Display P3，q98）
+                // 与 16 位 TIFF。上游没有 PNG 写路径，分辨率固定按原图、色域由格式决定。
                 val fmt = when (fotuFmt) {
-                    1 -> ExportFormat.PNG
+                    1 -> ExportFormat.TIFF
                     else -> ExportFormat.JPEG
                 }
+                val colorSpace = if (fotuFmt == 0) "Display P3" else "sRGB"
                 val filmName = FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                     .format(java.util.Date())
@@ -4786,7 +4789,7 @@ fun SpektraScreen(
                 val meta = "引擎: FotoFilm · 胶片: $filmName · 介质: " +
                     FotufilmEngine.mediumLabel(fotuCfg.mediumId)
                 val (ok, ext) = withContext(Dispatchers.IO) {
-                    Exporter.encodeAndSave(ctx, out, fmt, "sRGB", 95, true, name, meta)
+                    Exporter.encodeAndSave(ctx, out, fmt, colorSpace, 98, true, name, meta)
                 }
                 fotuExporting = false
                 showFotuExport = false
@@ -4797,7 +4800,7 @@ fun SpektraScreen(
         DvSheet("导出 · FotoFilm", meta = (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId),
             liquid = navSrc, onDismiss = { if (!fotuExporting) showFotuExport = false }) {
             Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 8.dp)) {
-                listOf("JPEG", "PNG").forEachIndexed { i, t ->
+                listOf("JPEG · P3", "TIFF 16 位").forEachIndexed { i, t ->
                     DvChip(t, fotuFmt == i, { fotuFmt = i }, size = 11)
                     Spacer(Modifier.width(6.dp))
                 }
@@ -4808,7 +4811,7 @@ fun SpektraScreen(
                 "胶片 ${(FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)} · 介质 " +
                     FotufilmEngine.mediumLabel(fotuCfg.mediumId) +
                     (if (fotuCfg.exposureEv != 0f) " · ${"%+.2f".format(fotuCfg.exposureEv)} 档" else "") +
-                    "\n输出尺寸跟随源图；要缩到固定长边请用 Deyva 引擎那条导出。",
+                    "\n上游 fotufilm 只按源图尺寸出片；色域随格式（JPEG 内嵌 Display P3），没有分辨率 / 色域选项。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
             )
