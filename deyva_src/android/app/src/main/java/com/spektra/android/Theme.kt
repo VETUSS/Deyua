@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -246,13 +248,13 @@ object Dv {
     // 完全相反 —— 玻璃是**一块白色的、半透的、有厚度的东西压在纸上**，
     // 投影、白边、折射三样同时成立，这才是 iOS 26 在浅色下的样子。
     // ==================================================================
-    val stage: Color get() = if (DvTheme.night.value) Color(0xFF0D0D0F) else Color(0xFFEDE8DF)         // 舞台纸：照片像一张相纸压在米白纸上
-    val root: Color get() = if (DvTheme.night.value) Color(0xFF111114) else Color(0xFFF5F1E8)          // app 底：米白
-    val panel: Color get() = if (DvTheme.night.value) Color(0xFF17171B) else Color(0xFFFFFFFF)         // 面板 / 表：暖白
-    val panelRaised: Color get() = if (DvTheme.night.value) Color(0xFF1F1F24) else Color(0xFFFFFFFF)   // 抬起一级：纯白
-    val raisedHigh: Color get() = if (DvTheme.night.value) Color(0xFF29292F) else Color(0xFFEAE4D9)    // 抬起两级
-    val separator: Color get() = if (DvTheme.night.value) Color(0xFF2E2E35) else Color(0xFFD8D1C4)
-    val label4: Color get() = if (DvTheme.night.value) Color(0xFF7E7E88) else Color(0xFF9A9488)        // 只用于图形，永远不要用它写字
+    val stage: Color get() = if (DvTheme.night.value) Color(0xFF0B0A08) else Color(0xFFF7F4EC)         // 舞台纸：照片像一张相纸压在米白纸上
+    val root: Color get() = if (DvTheme.night.value) Color(0xFF0B0A08) else Color(0xFFF7F4EC)          // app 底：米白
+    val panel: Color get() = if (DvTheme.night.value) Color(0xFF181612) else Color(0xFFFFFFFF)         // 面板 / 表：暖白
+    val panelRaised: Color get() = if (DvTheme.night.value) Color(0xFF24211B) else Color(0xFFFFFFFF)   // 抬起一级：纯白
+    val raisedHigh: Color get() = if (DvTheme.night.value) Color(0xFF2E2A23) else Color(0xFFEAE4D9)    // 抬起两级
+    val separator: Color get() = if (DvTheme.night.value) Color(0xFF35312A) else Color(0xFFDDD6C9)
+    val label4: Color get() = if (DvTheme.night.value) Color(0xFF7D766B) else Color(0xFF9A9488)        // 只用于图形，永远不要用它写字
 
     // ---- 玻璃层：叠在纸上的半透明白 ----
     //
@@ -302,23 +304,33 @@ object Dv {
     }
 
     // ---- 文字：近黑 → 三级暖灰（亮底语义）----
-    val label1: Color get() = if (DvTheme.night.value) Color(0xFFF1EFE9) else Color(0xFF1A1815)
-    val label2: Color get() = if (DvTheme.night.value) Color(0xFFB7B4AC) else Color(0xFF4A463F)
-    val label3: Color get() = if (DvTheme.night.value) Color(0xFFA8A49B) else Color(0xFF6E695F)  // r167：从中性暖灰系取，不再偏紫
-    val paper: Color get() = if (DvTheme.night.value) Color(0xFF17171B) else Color(0xFFFFFFFF)
+    val label1: Color get() = if (DvTheme.night.value) Color(0xFFF4F1E9) else Color(0xFF1C1916)
+    val label2: Color get() = if (DvTheme.night.value) Color(0xFFC4BEB2) else Color(0xFF4A463F)
+    val label3: Color get() = if (DvTheme.night.value) Color(0xFFADA79C) else Color(0xFF6B6459)  // r167：从中性暖灰系取，不再偏紫
+    val paper: Color get() = if (DvTheme.night.value) Color(0xFF181612) else Color(0xFFFFFFFF)
 
     // ---- 信号：一个暖琥珀，只标"当前 / 主操作" ----
     //
     // 亮底上琥珀要压深一档：原来的 #FFB43D 在米白上偏"贴纸黄"，
     // #EE9412 才读得出"一块上过釉的橙色"。
-    val accent: Color get() = if (DvTheme.night.value) Color(0xFFF0A53B) else Color(0xFFC77A10)
+    val accent: Color get() = if (DvTheme.night.value) Color(0xFFF2B544) else Color(0xFF9A5F08)
     val accentInk: Color get() = if (DvTheme.night.value) Color(0xFF17120A) else Color(0xFFFFFFFF)     // 琥珀实心上的字：白（深褐在亮底上发闷）
     val accentSoft: Color get() = accent.copy(alpha = 0.20f)
     val accentDim: Color get() = accent.copy(alpha = 0.10f)
-    val orangeLight: Color get() = if (DvTheme.night.value) Color(0xFFD8D3C8) else Color(0xFF6E695F)   // 遗留：中性读数
-    val blue: Color get() = if (DvTheme.night.value) Color(0xFF7FA9F5) else Color(0xFF2D5FBF)          // 链接 / 次级动作
-    val green: Color get() = if (DvTheme.night.value) Color(0xFF57C98A) else Color(0xFF1E8A52)
+    val orangeLight: Color get() = if (DvTheme.night.value) Color(0xFFD98A63) else Color(0xFFA85B36)  // 铜橙：第三层强调   // 遗留：中性读数
+    val blue: Color get() = if (DvTheme.night.value) Color(0xFF8FB8B3) else Color(0xFF356B67)        // 雾青：次级信息          // 链接 / 次级动作
+    val green: Color get() = if (DvTheme.night.value) Color(0xFF7BC99A) else Color(0xFF1A7D49)
     val red: Color get() = if (DvTheme.night.value) Color(0xFFFF7466) else Color(0xFFC5382B)           // 失败 / 破坏性
+
+    // ---- r172 新色板语义别名（DESIGN.md 2026-12-18）----
+    /** 次级信息：冷调雾青，平衡暖石墨底 */
+    val secondary: Color get() = blue
+    /** 第三层强调：铜橙 */
+    val tertiary: Color get() = orangeLight
+    /** 亮色文字专用琥珀：实色 accent 在白底只有 1.8:1，禁止写字 */
+    val accentText: Color get() = if (DvTheme.night.value) Color(0xFFF2B544) else Color(0xFF9A5F08)
+    /** 铭牌衬线：片名/卷名专用 */
+    val nameSerif get() = serif
 
     // ---- 圆角：五档，按层级，不按心情 ----
     val rSheet = 28.dp    // 底部表 / 浮层面板
@@ -1133,7 +1145,7 @@ fun UnderlineTabs(
             labels.forEachIndexed { i, label ->
                 val sel = i == near
                 val ink by androidx.compose.animation.animateColorAsState(
-                    if (sel) Dv.label1 else Dv.label2,
+                    if (sel) Dv.accentText else Dv.label2,
                     if (reduceMotion) snap() else spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
                     label = "segInk$i")
                 Box(
@@ -1193,7 +1205,7 @@ fun UnderlineTabs(
                 // 就是它。
                 // 现在只留一层 14% 的琥珀 + 选中字同色：位置靠"颜色块在动"
                 // 交代（没有折射、没有影子、没有边），和滑杆的琥珀游标一致。
-                .background(Dv.accent.copy(alpha = 0.14f), RoundedCornerShape(glassRadius))
+                .background(Dv.panelRaised, RoundedCornerShape(glassRadius))
         )
     }
 }
@@ -1559,23 +1571,26 @@ fun Section(
 fun ParamRow(title: String, value: String, modifier: Modifier = Modifier, note: String? = null) {
     Row(modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Dv.label2, fontSize = Dv.Type.body.sp, letterSpacing = 0.sp)
+        Text(title, color = Dv.label1, fontSize = Dv.Type.body.sp, letterSpacing = 0.sp)
         if (note != null) {
-            Spacer(Modifier.width(6.dp))
-            Label(note, color = Dv.label3, size = 11f)
+            Spacer(Modifier.width(8.dp))
+            Text(note, color = Dv.secondary, fontSize = Dv.Type.micro.sp,
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        } else {
+            Spacer(Modifier.weight(1f))
         }
-        Spacer(Modifier.weight(1f))
-        Mono(value, color = Dv.label1, size = Dv.Type.body)
+        Mono(value, color = Dv.accentText, size = Dv.Type.body,
+            modifier = Modifier.widthIn(min = 80.dp).wrapContentWidth(Alignment.End))
     }
 }
 
-/** 参数块：一行读数 + 紧贴的一条滑杆。 */
+/** 参数块：一行读数 + 紧贴的一条滑杆（铭牌式栅格，与引擎二同构）。 */
 @Composable
 fun ParamBlock(title: String, value: String, note: String? = null, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         ParamRow(title, value, note = note)
-        Spacer(Modifier.height(1.dp))
-        Box(Modifier.padding(start = Dv.Space.gutter - 10.dp, end = Dv.Space.gutter - 10.dp)) { content() }
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)) { content() }
         Spacer(Modifier.height(4.dp))
     }
 }

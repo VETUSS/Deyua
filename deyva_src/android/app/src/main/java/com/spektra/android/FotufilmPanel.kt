@@ -1081,11 +1081,11 @@ private object Fp {
 
     // groupRule：更正值。夜 hi(0.10f)=White@10%（比底亮 24 级），
     // 亮 lo(0.10f)=Black@10%；原 separator@40% 在暗底只亮 12 级，比旧实现还淡。
-    val groupRule: Color get() = if (DvTheme.night.value) hi(0.10f) else lo(0.10f)
+    val groupRule: Color get() = Dv.separator
     val track: Color get() = Dv.separator
 
     // accent=图形块；accentText=选中/激活态文字（亮色 #96590A ≈5.5:1 达 AA）
-    val accentText: Color get() = if (DvTheme.night.value) Color(0xFFF0A53B) else Color(0xFF96590A)
+    val accentText: Color get() = Dv.accentText
     val selectedFill: Color get() = if (DvTheme.night.value) Dv.accent.copy(0.15f) else Dv.accent.copy(0.12f)
     val selectedEdge: Color get() = if (DvTheme.night.value) Dv.accent.copy(0.55f) else Dv.accent.copy(0.65f)
     val idleEdge: Color get() = if (DvTheme.night.value) Dv.label3.copy(0.16f) else Dv.label3.copy(0.22f)
@@ -1099,16 +1099,16 @@ private object Fp {
 
 @Composable
 private fun SectionLabel(text: String, count: Int = -1) {
-    Column(Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = Fp.groupTop, bottom = Fp.groupBottom)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(text.uppercase(), color = Dv.label3, fontSize = Fp.micro.sp, letterSpacing = 0.6.sp,
-                fontWeight = FontWeight.Medium)
-            if (count > 0) {
-                Spacer(Modifier.width(8.dp))
-                Text("$count", color = Dv.label3, fontSize = Fp.micro.sp)
-            }
-        }
-        Spacer(Modifier.height(4.dp))
+    Row(
+        Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = Fp.groupTop, bottom = Fp.groupBottom),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(3.dp).height(16.dp).background(Dv.tertiary))
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = Dv.label1, fontSize = Fp.label.sp,
+            fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal)
+        Spacer(Modifier.weight(1f))
+        if (count > 0) Text("$count", color = Dv.secondary, fontSize = Fp.micro.sp)
     }
 }
 
@@ -1194,23 +1194,25 @@ private fun FpAction(text: String, compact: Boolean = false, enabled: Boolean = 
 @Composable
 private fun FpParamBlock(title: String, value: String, note: String? = null,
                          dirty: Boolean = false, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Row(
             Modifier.fillMaxWidth().height(24.dp).padding(horizontal = Fp.gutter),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(2.dp, 14.dp).background(if (dirty) Dv.accent else Color.Transparent))
             Spacer(Modifier.width(10.dp))
-            Text(title, color = Dv.label2, fontSize = Fp.body.sp, maxLines = 1)
-            Spacer(Modifier.weight(1f))
-            Mono(value, color = Dv.label1, size = Fp.body,
-                modifier = Modifier.widthIn(min = 72.dp).wrapContentWidth(Alignment.End))
+            Text(title, color = Dv.label1, fontSize = Fp.body.sp, maxLines = 1)
+            if (!note.isNullOrEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Text(note, color = Dv.secondary, fontSize = Fp.micro.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            Mono(value, color = Dv.accentText, size = Fp.body,
+                modifier = Modifier.widthIn(min = 80.dp).wrapContentWidth(Alignment.End))
         }
-        if (!note.isNullOrEmpty()) {
-            Text(note, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1,
-                modifier = Modifier.padding(start = Fp.gutter + 12.dp, top = 1.dp))
-        }
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(6.dp))
         Box(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter)) { content() }
     }
 }

@@ -119,44 +119,44 @@ class CamLook(
 /** 纸：米白、暖灰、发丝边、浅投影。 */
 val CamLight = CamLook(
     dark = false,
-    page = Color(0xFFEDEBE4),
-    card = Color(0xFFF8F7F2),
-    sunken = Color(0xFFDCD8CE),
-    edge = Color(0x14000000),
-    ink = Color(0xFF1B1B1A),
-    ink2 = Color(0xFF5E5B55),
-    ink3 = Color(0xFF9D988E),
-    amber = Color(0xFFC2851F),
-    glass = Color(0xE8EBE8E0),
+    page = Color(0xFFF7F4EC),      // 米白相纸
+    card = Color(0xFFFFFFFF),
+    sunken = Color(0xFFDDD6C9),    // 雾青灰槽
+    edge = Color(0x1A000000),
+    ink = Color(0xFF1C1916),       // 近黑暖调
+    ink2 = Color(0xFF6B6459),
+    ink3 = Color(0xFF9A9488),
+    amber = Color(0xFF9A5F08),     // 深琥珀（AA 4.76:1）
+    glass = Color(0xE8F7F4EC),
     glassEdge = Color(0x66FFFFFF),
-    glassInk = Color(0xFF23231F),
-    glassInk2 = Color(0xFF615D56),
-    histogramWell = Color(0xFF807D77),
-    histInk = Color(0xFFFFFFFF),
+    glassInk = Color(0xFF1C1916),
+    glassInk2 = Color(0xFF6B6459),
+    histogramWell = Color(0xFFDDD6C9),
+    histInk = Color(0xFF1C1916),
     shadowTint = Color(0x3D2B2118),
-    hud = Color(0xA6F3F1EA),
+    hud = Color(0xA6F7F4EC),
     hudEdge = Color(0x59FFFFFF),
 )
 
 /** 机背：近黑、白 8% 描边、弱发光。 */
 val CamDark = CamLook(
     dark = true,
-    page = Color(0xFF070708),
-    card = Color(0xFF1B1B1D),
-    sunken = Color(0xFF121214),
+    page = Color(0xFF0B0A08),      // 暖黑片基
+    card = Color(0xFF181612),      // 暖石墨
+    sunken = Color(0xFF12100D),
     edge = Color(0x1FFFFFFF),
-    ink = Color(0xFFF3F2EE),
-    ink2 = Color(0xFF9E9C96),
-    ink3 = Color(0xFF9E9B95),
-    amber = Color(0xFFE0A13A),
-    glass = Color(0x8C0A0A0B),
+    ink = Color(0xFFF4F1E9),       // 暖白
+    ink2 = Color(0xFFADA79C),
+    ink3 = Color(0xFF8D867B),
+    amber = Color(0xFFF2B544),     // 新琥珀
+    glass = Color(0x8C0B0A08),
     glassEdge = Color(0x24FFFFFF),
-    glassInk = Color(0xFFF4F3EF),
-    glassInk2 = Color(0xB0F4F3EF),
+    glassInk = Color(0xFFF4F1E9),
+    glassInk2 = Color(0xB0F4F1E9),
     histogramWell = Color(0x40000000),
     histInk = Color(0xFFFFFFFF),
     shadowTint = Color(0xE6000000),
-    hud = Color(0x5E08080A),
+    hud = Color(0x5E0B0A08),
     hudEdge = Color(0x1FFFFFFF),
 )
 
