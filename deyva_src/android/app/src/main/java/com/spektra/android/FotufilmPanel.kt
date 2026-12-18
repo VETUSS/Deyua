@@ -90,6 +90,12 @@ data class FotufilmCfg(
     val rebateFNum: Float = 0.0f,
     val rebateCamSeed: Float = 1.0f,
     val rebateFrameSeed: Float = 1.0f,
+    val dateSize: Float = 1.0f,
+    val dateEv: Float = 5.5f,
+    val dateInsetX: Float = 3.0f,
+    val dateInsetY: Float = 2.4f,
+    val sptvAlpha: Float = 0.93f,
+    val sptvScale: Float = 1.0f,
     val pushStops: Float = 0f,
     val localTone: Boolean = true,
     val filmGrain: Boolean = false,
@@ -97,6 +103,12 @@ data class FotufilmCfg(
     val printer: Boolean = false,
     val edgeText: Boolean = true,
     val rebateOn: Boolean = false,
+    val dateOn: Boolean = false,
+    val sptvOn: Boolean = false,
+    val sptvBroadcast: Boolean = true,
+    val sptvBug: Boolean = true,
+    val sptvLive: Boolean = true,
+    val sptvBar: Boolean = true,
     val printLight: String = "",
     val digitalRef: String = "",
     val printFrame: String = "none",
@@ -107,6 +119,24 @@ data class FotufilmCfg(
     val rebateFormat: String = "135",
     val rebateHoles: String = "white",
     val rebateCarrier: String = "none",
+    val dateText: String = "",
+    val dateInk: String = "amber",
+    val datePlacement: String = "frame",
+    val dateCorner: String = "br",
+    val dateStyle: String = "lcd",
+    val sptvPreset: String = "classic",
+    val sptvStyle: String = "classic",
+    val sptvWall: String = "standard",
+    val sptvChannel: String = "13",
+    val sptvSub: String = "新闻",
+    val sptvLiveText: String = "直播",
+    val sptvTime: String = "星期五  20:03",
+    val sptvCat: String = "各地新貌·城市发展",
+    val sptvHeadline: String = "文旅融合激发新活力 传统文化焕发新魅力",
+    val sptvTicker: String = "今年以来，我国经济运行总体平稳，高质量发展扎实推进。",
+    val sptvMore: String = "更多资讯，敬请关注",
+    val sptvProgZh: String = "新闻联播",
+    val sptvProgEn: String = "XINWEN LIANBO",
 )
 
 object FotufilmCatalog {
@@ -132,7 +162,8 @@ fun FotufilmCfg.resetTab(tab: String): FotufilmCfg = when (tab) {
     "lens" -> copy(fringe = 0.0f, fringeRadius = 100.0f, condenser = false)
     "paper" -> copy(printer = false, printerLamp = 3200.0f, printerM = 0.4f, printerY = 0.5f, printerEv = 0.0f, printerR = 25.0f, printerG = 25.0f, printerB = 25.0f, printerPreflash = 0.0f, printLight = "", digitalRef = "")
     "view" -> copy(vTemp = 0.0f, vTint = 0.0f, vExp = 0.0f, vCon = 0.0f, vBri = 0.0f, vSat = 0.0f, vHi = 0.0f, vSh = 0.0f, vBlk = 0.0f, vWht = 0.0f, vVig = 0.0f, vSharp = 0.0f, vTex = 0.0f)
-    "frame" -> copy(printFrame = "none", printFrameGate = "super35", gaugeMm = 0f, pfCamera = "panoramic", pfFrames = 1.0f, pfMargin = 3.0f, pfFx = 0.0f, pfFy = 0.0f, edgeText = true, rebateOn = false, rebateFormat = "135", rebateHoles = "white", rebateCarrier = "none", rebateFog = 0.0f, rebateLeaks = 0.0f, rebateFrameNo = 0.0f, rebateFNum = 0.0f, rebateCamSeed = 1.0f, rebateFrameSeed = 1.0f)
+    "frame" -> copy(printFrame = "none", printFrameGate = "super35", gaugeMm = 0f, pfCamera = "panoramic", pfFrames = 1.0f, pfMargin = 3.0f, pfFx = 0.0f, pfFy = 0.0f, edgeText = true, rebateOn = false, rebateFormat = "135", rebateHoles = "white", rebateCarrier = "none", rebateFog = 0.0f, rebateLeaks = 0.0f, rebateFrameNo = 0.0f, rebateFNum = 0.0f, rebateCamSeed = 1.0f, rebateFrameSeed = 1.0f, dateOn = false, dateText = "", dateInk = "amber", datePlacement = "frame", dateCorner = "br", dateStyle = "lcd", dateSize = 1.0f, dateEv = 5.5f, dateInsetX = 3.0f, dateInsetY = 2.4f)
+    "sptv" -> copy(sptvOn = false, sptvPreset = "classic", sptvStyle = "classic", sptvWall = "standard", sptvAlpha = 0.93f, sptvScale = 1.0f, sptvBroadcast = true, sptvBug = true, sptvLive = true, sptvBar = true, sptvChannel = "13", sptvSub = "新闻", sptvLiveText = "直播", sptvTime = "星期五  20:03", sptvCat = "各地新貌·城市发展", sptvHeadline = "文旅融合激发新活力 传统文化焕发新魅力", sptvTicker = "今年以来，我国经济运行总体平稳，高质量发展扎实推进。", sptvMore = "更多资讯，敬请关注", sptvProgZh = "新闻联播", sptvProgEn = "XINWEN LIANBO")
     else -> this
 }
 
@@ -272,6 +303,15 @@ fun FotufilmPanel(
                     Text("边框", color = if (tab == "frame") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         fontWeight = if (tab == "frame") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
                 }
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
+                        .background(if (tab == "sptv") Dv.accent.copy(alpha = 0.14f) else Dv.root.copy(alpha = 0.5f))
+                        .iosTap(pressDim = 0.72f) { tab = "sptv" }
+                        .padding(vertical = 7.dp)
+                ) {
+                    Text("水印", color = if (tab == "sptv") Dv.accent else Dv.label3, fontSize = 11.5.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        fontWeight = if (tab == "sptv") FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.fillMaxWidth())
+                }
             }
             Spacer(Modifier.height(4.dp))
         }
@@ -292,7 +332,8 @@ fun FotufilmPanel(
                 "lens" -> "色边发生在镜头与胶片之间；聚光/漫射是放大机的光源类型。"
                 "paper" -> "光学印片机打开后灯温、滤镜与三色光合才参与成像；数字参考样式只在「数字参考」介质下生效。"
                 "view" -> "冲印之后的观看调整（上游 view 槽），不改底片密度。"
-                "frame" -> "135 / 120 的片边走「引擎一材料」（rebate）；Super35 / 16mm / Instax 的胶片边与相纸 / 留白走「印刷边框」（print_frame）。两者只生效一层。"
+                "frame" -> "135 / 120 的片边走「引擎一材料」（rebate）；Super35 / 16mm / Instax 的胶片边与相纸 / 留白走「印刷边框」（print_frame）。两者只生效一层。rfn（光圈）/ rholes（黑白齿孔）经多组真机条件复测宿主均为 diff=0，当前宿主版本忽略，故不放在面板上。日期水印按上游 DATE BACK 发 rdate / place / corner / style / size / insets 槽，有片边印在片上、无片边印在画面角上；当前宿主版本不支持上游新加的亮度与颜色槽，故面板不提供这两项。"
+                "sptv" -> "上游 SPTV 趣味新闻水印：手绘矢量台标 + 频道胶囊 + 直播角标 + 底部新闻条，整层叠在成片上；预览与导出走同一段绘制。"
                 else -> ""
             }
             Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
@@ -572,9 +613,6 @@ fun FotufilmPanel(
                     ParamBlock("片边张数", "%.0f".format(cfg.rebateFrameNo), note = "0 = 按帧种子随机") {
                         TickerSlider(cfg.rebateFrameNo, { onCfg(cfg.copy(rebateFrameNo = it)) }, {}, 0.0f..99.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
                     }
-                    ParamBlock("光圈值", "%.1f".format(cfg.rebateFNum), note = "0 = 不印光圈") {
-                        TickerSlider(cfg.rebateFNum, { onCfg(cfg.copy(rebateFNum = it)) }, {}, 0.0f..22.0f, 0.1f, 1.0f, reduceMotion, 0.0f)
-                    }
                     ParamBlock("片边种子", "%.0f".format(cfg.rebateCamSeed), note = "同一卷的片边文字") {
                         TickerSlider(cfg.rebateCamSeed, { onCfg(cfg.copy(rebateCamSeed = it)) }, {}, 1.0f..999.0f, 1.0f, 10.0f, reduceMotion, 1.0f)
                     }
@@ -584,7 +622,6 @@ fun FotufilmPanel(
                 }
                 if (cfg.rebateOn) {
                     ChoiceRow("片门格式", listOf("135" to "135 · 36×24", "135_half" to "135 半格", "135_xpan" to "135 · XPan", "120_645" to "120 · 6×4.5", "120_6x6" to "120 · 6×6", "120_6x7" to "120 · 6×7", "120_6x8" to "120 · 6×8", "120_6x9" to "120 · 6×9", "120_6x12" to "120 · 6×12", "120_6x17" to "120 · 6×17"), cfg.rebateFormat) { onCfg(cfg.copy(rebateFormat = it)) }
-                    ChoiceRow("齿孔", listOf("white" to "白齿孔 · 扫描", "black" to "黑齿孔 · 暗房"), cfg.rebateHoles) { onCfg(cfg.copy(rebateHoles = it)) }
                     ChoiceRow("片夹", listOf("none" to "无片夹", "black" to "黑色片夹", "open" to "开放"), cfg.rebateCarrier) { onCfg(cfg.copy(rebateCarrier = it)) }
                 }
                 SectionLabel("印刷边框")
@@ -611,6 +648,68 @@ fun FotufilmPanel(
                 Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
                     ToggleRow("厂印文字", "片边上的卷名 / 张数（官方表里有的才画）", cfg.edgeText, { onCfg(cfg.copy(edgeText = it)) })
                 }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("日期水印", "上游 DATE BACK：有片边时印在片上，无片边时印在画面角上", cfg.dateOn, { onCfg(cfg.copy(dateOn = it)) })
+                }
+                SectionLabel("日期水印 · 文字与版式")
+                if (cfg.dateOn) {
+                    ChoiceRow("日期位置", listOf("frame" to "画面内", "rebate" to "片边"), cfg.datePlacement) { onCfg(cfg.copy(datePlacement = it)) }
+                    ChoiceRow("日期角位", listOf("br" to "右下", "bl" to "左下", "tr" to "右上", "tl" to "左上"), cfg.dateCorner) { onCfg(cfg.copy(dateCorner = it)) }
+                    ChoiceRow("日期样式", listOf("lcd" to "LCD 七段", "dots" to "点阵 dots", "data" to "拍摄数据 data"), cfg.dateStyle) { onCfg(cfg.copy(dateStyle = it)) }
+                    DvTextRow("日期文字", cfg.dateText, "留空 = 自动取拍摄日或今天") { onCfg(cfg.copy(dateText = it)) }
+                }
+                SectionLabel("日期水印 · 字高与内边距")
+                if (cfg.dateOn) {
+                    ParamBlock("日期大小", "%.2f".format(cfg.dateSize), note = "相对该样式字高，1 是标准") {
+                        TickerSlider(cfg.dateSize, { onCfg(cfg.copy(dateSize = it)) }, {}, 0.4f..8.0f, 0.1f, 0.5f, reduceMotion, 1.0f)
+                    }
+                    ParamBlock("左右内边距", "%.1f mm".format(cfg.dateInsetX), note = "字到片门左右边的距离") {
+                        TickerSlider(cfg.dateInsetX, { onCfg(cfg.copy(dateInsetX = it)) }, {}, 0.0f..200.0f, 1.0f, 10.0f, reduceMotion, 3.0f)
+                    }
+                    ParamBlock("上下内边距", "%.1f mm".format(cfg.dateInsetY), note = "字到片门上下边的距离") {
+                        TickerSlider(cfg.dateInsetY, { onCfg(cfg.copy(dateInsetY = it)) }, {}, 0.0f..200.0f, 1.0f, 10.0f, reduceMotion, 2.4f)
+                    }
+                }
+            }
+            "sptv" -> Column(Modifier.fillMaxWidth()) {
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("SPTV 趣味水印", "上游广电新闻水印整层；叠在成片上，不改画面与边框", cfg.sptvOn, { onCfg(cfg.copy(sptvOn = it)) })
+                }
+                SectionLabel("01 一键文案预设")
+                ChoiceRow("", listOf("classic" to "经典联播", "spektralab" to "SpektraLab", "citywalk" to "城市漫游"), cfg.sptvPreset) { onCfg(cfg.applySptvPreset(it)) }
+                SectionLabel("02 矢量台标")
+                ParamBlock("水印不透明度", "%.2f".format(cfg.sptvAlpha), note = "整层叠在成片上的透明度") {
+                    TickerSlider(cfg.sptvAlpha, { onCfg(cfg.copy(sptvAlpha = it)) }, {}, 0.5f..1.0f, 0.01f, 0.05f, reduceMotion, 0.93f)
+                }
+                ParamBlock("水印大小", "%.2f".format(cfg.sptvScale), note = "按画面宽度归一的整体缩放") {
+                    TickerSlider(cfg.sptvScale, { onCfg(cfg.copy(sptvScale = it)) }, {}, 0.75f..1.3f, 0.01f, 0.05f, reduceMotion, 1.0f)
+                }
+                ChoiceRow("台标风格", listOf("classic" to "经典双线", "hd" to "高清透亮", "redp" to "实心红P"), cfg.sptvStyle) { onCfg(cfg.copy(sptvStyle = it)) }
+                ChoiceRow("双线壁厚", listOf("thin" to "纤细", "standard" to "标准", "bold" to "加粗"), cfg.sptvWall) { onCfg(cfg.copy(sptvWall = it)) }
+                SectionLabel("03 水印模块")
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)) {
+                    ToggleRow("台标 SPTV", "左上角手绘双线台标 + 频道胶囊 + 栏目", cfg.sptvBug, { onCfg(cfg.copy(sptvBug = it)) })
+                }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)) {
+                    ToggleRow("直播角标", "右上角蓝红直播胶囊", cfg.sptvLive, { onCfg(cfg.copy(sptvLive = it)) })
+                }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)) {
+                    ToggleRow("底部新闻条", "栏目 / 标题 / 跑马灯", cfg.sptvBar, { onCfg(cfg.copy(sptvBar = it)) })
+                }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)) {
+                    ToggleRow("广电质感融合", "底栏做轻微 1080p 柔化", cfg.sptvBroadcast, { onCfg(cfg.copy(sptvBroadcast = it)) })
+                }
+                SectionLabel("04 文案内容")
+                DvTextRow("频道号", cfg.sptvChannel, "胶囊里的数字，如 13") { onCfg(cfg.copy(sptvChannel = it)) }
+                DvTextRow("栏目", cfg.sptvSub, "台标下方的短词") { onCfg(cfg.copy(sptvSub = it)) }
+                DvTextRow("直播角标", cfg.sptvLiveText, "右上角，留空 = 不画") { onCfg(cfg.copy(sptvLiveText = it)) }
+                DvTextRow("时间", cfg.sptvTime, "底栏红色块") { onCfg(cfg.copy(sptvTime = it)) }
+                DvTextRow("分类", cfg.sptvCat, "底栏紫色导航条") { onCfg(cfg.copy(sptvCat = it)) }
+                DvTextRow("主标题", cfg.sptvHeadline, "底栏白色标题") { onCfg(cfg.copy(sptvHeadline = it)) }
+                DvTextRow("跑马灯", cfg.sptvTicker, "底栏深蓝滚动文字") { onCfg(cfg.copy(sptvTicker = it)) }
+                DvTextRow("右下辅助文字", cfg.sptvMore, "跑马灯右侧") { onCfg(cfg.copy(sptvMore = it)) }
+                DvTextRow("节目中文", cfg.sptvProgZh, "地球模块") { onCfg(cfg.copy(sptvProgZh = it)) }
+                DvTextRow("节目英文", cfg.sptvProgEn, "地球模块第二行") { onCfg(cfg.copy(sptvProgEn = it)) }
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -664,6 +763,56 @@ private fun ToggleRow(label: String, note: String, on: Boolean, onChange: (Boole
             Text(if (on) "开" else "关", color = if (on) Dv.accent else Dv.label3, fontSize = 11.sp)
         }
     }
+}
+
+@Composable
+private fun DvTextRow(label: String, value: String, placeholder: String, onChange: (String) -> Unit) {
+    var editing by remember { mutableStateOf(false) }
+    var draft by remember(value) { mutableStateOf(value) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+        Text(label, color = Dv.label2, fontSize = 12.sp)
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Dv.root.copy(alpha = 0.7f))
+            .border(0.8.dp, Dv.label3.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+            .iosTap { editing = !editing }.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Text(if (value.isEmpty()) placeholder else value, color = if (value.isEmpty()) Dv.label3 else Dv.label1,
+                fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (editing) {
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(Dv.root.copy(alpha = 0.9f))
+                .border(0.8.dp, Dv.accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp)) {
+                androidx.compose.foundation.text.BasicTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    textStyle = androidx.compose.ui.text.TextStyle(color = Dv.label1, fontSize = 12.sp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
+                DvHistButton("取消", true) { editing = false }
+                Spacer(Modifier.width(8.dp))
+                DvHistButton("确定", true) { onChange(draft.trim()); editing = false }
+            }
+        }
+    }
+}
+
+fun FotufilmCfg.applySptvPreset(key: String): FotufilmCfg = when (key) {
+    "spektralab" -> copy(sptvPreset = "spektralab", sptvChannel = "01", sptvSub = "胶片", sptvLiveText = "显影",
+        sptvProgZh = "胶片联播", sptvProgEn = "SPEKTRALAB", sptvTime = "星期五 22:01",
+        sptvCat = "胶卷档案·显影实录", sptvHeadline = "银盐颗粒激发新活力 经典胶片焕发新魅力",
+        sptvTicker = "35mm · f/2.0 · 1/125s · ISO 800 · CineStill 800T 实时光谱渲染完成。", sptvMore = "更多配方，敬请关注")
+    "citywalk" -> copy(sptvPreset = "citywalk", sptvChannel = "05", sptvSub = "纪实", sptvLiveText = "实拍",
+        sptvProgZh = "光影联播", sptvProgEn = "CITY ARCHIVE", sptvTime = "星期五 18:24",
+        sptvCat = "城市观察·落日实拍", sptvHeadline = "晚霞天际线刷新颜值 街头光影定格城市瞬间",
+        sptvTicker = "今日光照条件良好，建议携带 35mm 镜头出门扫街拍摄。", sptvMore = "更多样片，敬请关注")
+    else -> copy(sptvPreset = "classic", sptvChannel = "13", sptvSub = "新闻", sptvLiveText = "直播",
+        sptvProgZh = "新闻联播", sptvProgEn = "XINWEN LIANBO", sptvTime = "星期五  20:03",
+        sptvCat = "各地新貌·城市发展", sptvHeadline = "文旅融合激发新活力 传统文化焕发新魅力",
+        sptvTicker = "今年以来，我国经济运行总体平稳，高质量发展扎实推进。", sptvMore = "更多资讯，敬请关注")
 }
 
 @Composable
@@ -743,6 +892,13 @@ object FotufilmRecipe {
         o.put("gradeEncoded", cfg.gradeEncoded); o.put("pfCamera", cfg.pfCamera)
         o.put("pushStops", cfg.pushStops.toDouble())
         o.put("rebateFormat", cfg.rebateFormat); o.put("rebateHoles", cfg.rebateHoles); o.put("rebateCarrier", cfg.rebateCarrier)
+    o.put("dateText", cfg.dateText); o.put("dateInk", cfg.dateInk); o.put("datePlacement", cfg.datePlacement)
+    o.put("dateCorner", cfg.dateCorner); o.put("dateStyle", cfg.dateStyle)
+    o.put("sptvPreset", cfg.sptvPreset); o.put("sptvStyle", cfg.sptvStyle); o.put("sptvWall", cfg.sptvWall)
+    o.put("sptvChannel", cfg.sptvChannel); o.put("sptvSub", cfg.sptvSub); o.put("sptvLiveText", cfg.sptvLiveText)
+    o.put("sptvTime", cfg.sptvTime); o.put("sptvCat", cfg.sptvCat); o.put("sptvHeadline", cfg.sptvHeadline)
+    o.put("sptvTicker", cfg.sptvTicker); o.put("sptvMore", cfg.sptvMore)
+    o.put("sptvProgZh", cfg.sptvProgZh); o.put("sptvProgEn", cfg.sptvProgEn)
 
         o.put("exposureEv", cfg.exposureEv.toDouble())
         o.put("highlights", cfg.highlights.toDouble())
@@ -810,12 +966,24 @@ object FotufilmRecipe {
         o.put("rebateFNum", cfg.rebateFNum.toDouble())
         o.put("rebateCamSeed", cfg.rebateCamSeed.toDouble())
         o.put("rebateFrameSeed", cfg.rebateFrameSeed.toDouble())
+        o.put("dateSize", cfg.dateSize.toDouble())
+        o.put("dateEv", cfg.dateEv.toDouble())
+        o.put("dateInsetX", cfg.dateInsetX.toDouble())
+        o.put("dateInsetY", cfg.dateInsetY.toDouble())
+        o.put("sptvAlpha", cfg.sptvAlpha.toDouble())
+        o.put("sptvScale", cfg.sptvScale.toDouble())
         o.put("localTone", cfg.localTone)
         o.put("filmGrain", cfg.filmGrain)
         o.put("condenser", cfg.condenser)
         o.put("printer", cfg.printer)
         o.put("edgeText", cfg.edgeText)
         o.put("rebateOn", cfg.rebateOn)
+        o.put("dateOn", cfg.dateOn)
+        o.put("sptvOn", cfg.sptvOn)
+        o.put("sptvBroadcast", cfg.sptvBroadcast)
+        o.put("sptvBug", cfg.sptvBug)
+        o.put("sptvLive", cfg.sptvLive)
+        o.put("sptvBar", cfg.sptvBar)
         return o.toString()
     }
     fun apply(json: String, base: FotufilmCfg): FotufilmCfg = runCatching {
@@ -834,6 +1002,24 @@ object FotufilmRecipe {
             rebateFormat = o.optString("rebateFormat", base.rebateFormat),
             rebateHoles = o.optString("rebateHoles", base.rebateHoles),
             rebateCarrier = o.optString("rebateCarrier", base.rebateCarrier),
+            dateText = o.optString("dateText", base.dateText),
+            dateInk = o.optString("dateInk", base.dateInk),
+            datePlacement = o.optString("datePlacement", base.datePlacement),
+            dateCorner = o.optString("dateCorner", base.dateCorner),
+            dateStyle = o.optString("dateStyle", base.dateStyle),
+            sptvPreset = o.optString("sptvPreset", base.sptvPreset),
+            sptvStyle = o.optString("sptvStyle", base.sptvStyle),
+            sptvWall = o.optString("sptvWall", base.sptvWall),
+            sptvChannel = o.optString("sptvChannel", base.sptvChannel),
+            sptvSub = o.optString("sptvSub", base.sptvSub),
+            sptvLiveText = o.optString("sptvLiveText", base.sptvLiveText),
+            sptvTime = o.optString("sptvTime", base.sptvTime),
+            sptvCat = o.optString("sptvCat", base.sptvCat),
+            sptvHeadline = o.optString("sptvHeadline", base.sptvHeadline),
+            sptvTicker = o.optString("sptvTicker", base.sptvTicker),
+            sptvMore = o.optString("sptvMore", base.sptvMore),
+            sptvProgZh = o.optString("sptvProgZh", base.sptvProgZh),
+            sptvProgEn = o.optString("sptvProgEn", base.sptvProgEn),
             exposureEv = o.optDouble("exposureEv", base.exposureEv.toDouble()).toFloat(),
             highlights = o.optDouble("highlights", base.highlights.toDouble()).toFloat(),
             shadows = o.optDouble("shadows", base.shadows.toDouble()).toFloat(),
@@ -900,12 +1086,24 @@ object FotufilmRecipe {
             rebateFNum = o.optDouble("rebateFNum", base.rebateFNum.toDouble()).toFloat(),
             rebateCamSeed = o.optDouble("rebateCamSeed", base.rebateCamSeed.toDouble()).toFloat(),
             rebateFrameSeed = o.optDouble("rebateFrameSeed", base.rebateFrameSeed.toDouble()).toFloat(),
+            dateSize = o.optDouble("dateSize", base.dateSize.toDouble()).toFloat(),
+            dateEv = o.optDouble("dateEv", base.dateEv.toDouble()).toFloat(),
+            dateInsetX = o.optDouble("dateInsetX", base.dateInsetX.toDouble()).toFloat(),
+            dateInsetY = o.optDouble("dateInsetY", base.dateInsetY.toDouble()).toFloat(),
+            sptvAlpha = o.optDouble("sptvAlpha", base.sptvAlpha.toDouble()).toFloat(),
+            sptvScale = o.optDouble("sptvScale", base.sptvScale.toDouble()).toFloat(),
             localTone = o.optBoolean("localTone", base.localTone),
             filmGrain = o.optBoolean("filmGrain", base.filmGrain),
             condenser = o.optBoolean("condenser", base.condenser),
             printer = o.optBoolean("printer", base.printer),
             edgeText = o.optBoolean("edgeText", base.edgeText),
             rebateOn = o.optBoolean("rebateOn", base.rebateOn),
+            dateOn = o.optBoolean("dateOn", base.dateOn),
+            sptvOn = o.optBoolean("sptvOn", base.sptvOn),
+            sptvBroadcast = o.optBoolean("sptvBroadcast", base.sptvBroadcast),
+            sptvBug = o.optBoolean("sptvBug", base.sptvBug),
+            sptvLive = o.optBoolean("sptvLive", base.sptvLive),
+            sptvBar = o.optBoolean("sptvBar", base.sptvBar),
         )
     }.getOrDefault(base)
 }

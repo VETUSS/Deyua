@@ -764,9 +764,45 @@ object Exporter {
         return if (max >= v) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)
     }
 
-    // JPEG 嵌 ICC：APP2 "ICC_PROFILE" 段，插在 SOI(FFD8) 之后
-    private fun embedIccJpeg(jpeg: ByteArray, icc: ByteArray): ByteArray {
+    /**
+     * 去掉 JPEG 里已有的 ICC_PROFILE APP2 段（可能有多段）。
+     *
+     * r171.9.40：FotoFilm 的宿主输出自带一份 P3 profile，BitmapFactory 解码后
+     * Bitmap.compress 又按 colorSpace 写了一份（实测 2524 B），随后 embedIccJpeg
+     * 再插我们自己的 520 B —— 两段 APP2 都是 seq=1/count=1，PIL 直接读不到
+     * icc_profile。上游只保留一段 display-P3.icc，所以这里先清干净再嵌目标 profile。
+     */
+    private fun stripIccJpeg(jpeg: ByteArray): ByteArray {
         if (jpeg.size < 4 || (jpeg[0].toInt() and 0xFF) != 0xFF || (jpeg[1].toInt() and 0xFF) != 0xD8) return jpeg
+        val out = ByteArrayOutputStream()
+        out.write(jpeg, 0, 2)  // SOI
+        var i = 2
+        while (i + 3 < jpeg.size) {
+            if ((jpeg[i].toInt() and 0xFF) != 0xFF) { out.write(jpeg, i, jpeg.size - i); break }
+            var j = i + 1
+            while (j < jpeg.size && (jpeg[j].toInt() and 0xFF) == 0xFF) j++
+            if (j >= jpeg.size) break
+            val marker = jpeg[j].toInt() and 0xFF
+            if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 || marker in 0xD0..0xD7) {
+                out.write(jpeg, i, j - i + 1); i = j + 1; continue
+            }
+            if (j + 2 >= jpeg.size) break
+            val len = ((jpeg[j + 1].toInt() and 0xFF) shl 8) or (jpeg[j + 2].toInt() and 0xFF)
+            if (len < 2 || j + 1 + len > jpeg.size) { out.write(jpeg, i, jpeg.size - i); break }
+            val end = j + 1 + len
+            val isIcc = marker == 0xE2 && end - (j + 3) >= 12 &&
+                String(jpeg, j + 3, 11, Charsets.ISO_8859_1) == "ICC_PROFILE"
+            if (!isIcc) out.write(jpeg, i, end - i)
+            i = end
+            if (marker == 0xDA) { if (i < jpeg.size) out.write(jpeg, i, jpeg.size - i); break }
+        }
+        return out.toByteArray()
+    }
+
+    // JPEG 嵌 ICC：APP2 "ICC_PROFILE" 段，插在 SOI(FFD8) 之后；先清掉宿主/压缩带入的旧段
+    private fun embedIccJpeg(jpeg: ByteArray, icc: ByteArray): ByteArray {
+        val clean = stripIccJpeg(jpeg)
+        if (clean.size < 4 || (clean[0].toInt() and 0xFF) != 0xFF || (clean[1].toInt() and 0xFF) != 0xD8) return jpeg
         val payloadLen = 12 + 2 + icc.size   // "ICC_PROFILE\0" + seq + count
         val seg = ByteArrayOutputStream()
         seg.write(0xFF); seg.write(0xE2)
@@ -775,9 +811,9 @@ object Exporter {
         seg.write(1); seg.write(1)            // seq, count
         seg.write(icc)
         return ByteArrayOutputStream().apply {
-            write(jpeg, 0, 2)
+            write(clean, 0, 2)
             seg.writeTo(this)
-            write(jpeg, 2, jpeg.size - 2)
+            write(clean, 2, clean.size - 2)
         }.toByteArray()
     }
 

@@ -81,6 +81,25 @@ object FotufilmEngine {
         return Bitmap.createBitmap(src, left, top, minOf(pw, src.width - left), minOf(ph, src.height - top))
     }
 
+    /**
+     * 上游 imprintDate()：用户没写日期时用照片 EXIF 的拍摄日，读不到就用今天。
+     * 引擎侧拿不到源 Uri（宿主只接文件），所以这里退回当天，格式与上游一致：
+     * 'YY M D（两位世纪年 + 无前导零的月日）。
+     */
+    internal fun autoDateText(): String {
+        val c = java.util.Calendar.getInstance()
+        return "'" + (c.get(java.util.Calendar.YEAR) % 100) + " " +
+            (c.get(java.util.Calendar.MONTH) + 1) + " " + c.get(java.util.Calendar.DAY_OF_MONTH)
+    }
+
+    /** 上游 dateInkRGB()：日期背三通道滤色片；蓝色不存在（黄滤层挡住蓝感光层）。 */
+    private fun dateInkRgb(ink: String): FloatArray = when (ink) {
+        "white" -> floatArrayOf(1f, 1f, 1f)
+        "red" -> floatArrayOf(1f, 0.10f, 0f)
+        "green" -> floatArrayOf(0.02f, 1f, 0.03f)
+        else -> floatArrayOf(1f, 1f, 0f)   // amber：钨丝灯 + 橙滤镜，上游默认
+    }
+
     /** 上游 EDGE_MM / EDGE_RATIOS：片门的短边（mm），跟 rebate 的 rgate 一起发。 */
     private fun rebateShortMm(gate: String): Float {
         val widths = floatArrayOf(36f, 24f, 65f, 56f, 56f, 69.5f, 76f, 84f, 112f, 168f)
@@ -246,6 +265,24 @@ object FotufilmEngine {
             if (abs(cfg.pfFx) > 1e-4f) add("pffx:", String.format(java.util.Locale.US, "%.3f", cfg.pfFx))
             if (abs(cfg.pfFy) > 1e-4f) add("pffy:", String.format(java.util.Locale.US, "%.3f", cfg.pfFy))
         }
+        // 日期水印：上游 fotuSlots 的 appendDateSlots 在两套边框**之后**，不属于 rebate。
+        // 有片边时宿主把日期印在片上；没有片边时走宿主的 date-only 路径，落在裸画面角上。
+        // r171.9.39 之前它写在 rebateDraw 里，所以关掉片边后整个开关无效。
+        if (cfg.dateOn) {
+            val dt = cfg.dateText.ifBlank { autoDateText() }.replace(';', ' ').replace('|', ' ')
+            if (dt.isNotBlank()) {
+                add("rdate:", dt)
+                add("rplace:", cfg.datePlacement)
+                add("rcorner:", cfg.dateCorner)
+                add("rstyle:", cfg.dateStyle)
+                add("rsize:", String.format(java.util.Locale.US, "%.2f", cfg.dateSize))
+                add("rinsx:", String.format(java.util.Locale.US, "%.2f", cfg.dateInsetX))
+                add("rinsy:", String.format(java.util.Locale.US, "%.2f", cfg.dateInsetY))
+                // 上游新版还有 `rev:` / `rdateink:` 两槽；本工程 libfotufilmhost.so
+                // 是上一版（strings 里没有这两个键），发过去会被直接拒绝
+                // （--slot wants N=value，返回 2）。字段保留给配方兼容，暂不发。
+            }
+        }
         // mm: 在上游跟着片门走；没手选时按 rebate 片门的短边算出来。
         val mm = if (cfg.gaugeMm > 0f) cfg.gaugeMm else if (rebateDraw) rebateShortMm(cfg.rebateFormat) else 0f
         if (mm > 0f) add("mm:", String.format(java.util.Locale.US, "%.2f", mm))
@@ -368,8 +405,22 @@ object FotufilmEngine {
         runCatching { input.delete(); output.delete() }
         if (bmp == null) { lastError = "输出读取失败"; return null }
         val outBmp = if (cfg.filmStrength < 0.999f) blendWithSource(bmp, src, cfg.filmStrength) else bmp
-        Log.i(TAG, "冲洗 ${outBmp.width}x${outBmp.height} 用 ${System.currentTimeMillis() - t0} ms $stock/$medium" +
-            " strength=${cfg.filmStrength}")
-        return outBmp
+        // SPTV 是上游的客户端叠层（SptvWatermark.drawInto），不是宿主 slot；
+        // 预览和导出都走 render()，所以在这里画一次就两边一致。
+        val dated = if (cfg.dateOn && !usesRebate(cfg)) DateImprint.draw(outBmp, cfg) else outBmp
+        val finalBmp = if (cfg.sptvOn) {
+            SptvWatermark.drawInto(dated, SptvWatermark.Config(
+                on = true, preset = cfg.sptvPreset, style = cfg.sptvStyle, wall = cfg.sptvWall,
+                alpha = cfg.sptvAlpha, scale = cfg.sptvScale, broadcast = cfg.sptvBroadcast,
+                bug = cfg.sptvBug, live = cfg.sptvLive, bar = cfg.sptvBar,
+                channel = cfg.sptvChannel, sub = cfg.sptvSub, liveText = cfg.sptvLiveText,
+                time = cfg.sptvTime, cat = cfg.sptvCat, headline = cfg.sptvHeadline,
+                ticker = cfg.sptvTicker, more = cfg.sptvMore,
+                progZh = cfg.sptvProgZh, progEn = cfg.sptvProgEn,
+            ))
+        } else dated
+        Log.i(TAG, "冲洗 ${finalBmp.width}x${finalBmp.height} 用 ${System.currentTimeMillis() - t0} ms $stock/$medium" +
+            " strength=${cfg.filmStrength}" + (if (cfg.sptvOn) " sptv=on" else ""))
+        return finalBmp
     }
 }

@@ -604,6 +604,10 @@ class MainActivity : ComponentActivity() {
         if (intent?.hasExtra("fotutest") == true) {
             Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.run(applicationContext) } }.start()
         }
+        // [r171.9.40] 只跑本轮新增项的快测（完整自测约 10 分钟，定位问题太慢）
+        if (intent?.hasExtra("fotufocus") == true) {
+            Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.runFocus(applicationContext) } }.start()
+        }
         setContent {
             // [r171.9.8] 主界面系统栏跟随明/夜主题（原来从没设过，永远是黑色，
             // 明亮主题下顶部那条黑栏和米白界面接不上）。

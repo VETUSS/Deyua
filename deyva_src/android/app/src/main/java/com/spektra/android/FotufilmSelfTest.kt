@@ -49,11 +49,10 @@ object FotufilmSelfTest {
         return b
     }
 
-    private fun diff(a: Bitmap, b: Bitmap): Float {
+    private fun diff(a: Bitmap, b: Bitmap, step: Int = 11): Float {
         if (a.width != b.width || a.height != b.height) return -1f
-        // 采样比较（步长 11，跳开 1 像素，避免只比到边缘）
+        // 采样比较；片边文字/日期只占几个像素，probe 用 step=1 全采样
         var sum = 0L; var n = 0
-        val step = 11
         var y = 0
         while (y < a.height) {
             var x = 0
@@ -70,15 +69,88 @@ object FotufilmSelfTest {
         return if (n == 0) 0f else sum.toFloat() / (n * 3)
     }
 
+    /** 只跑 r171.9.40 新增项：日期水印 / SPTV / rfn+rholes 生效条件 / ICC 段数。 */
+    fun runFocus(ctx: Context) {
+        val src = sampleBitmap()
+        val base = FotufilmCfg()
+        val t0 = System.currentTimeMillis()
+        fun probe(name: String, pre: FotufilmCfg = base, step: Int = 1, change: (FotufilmCfg) -> FotufilmCfg) {
+            val a = FotufilmEngine.render(ctx, src, pre, 640) ?: return log(name, "RENDER_FAIL", FotufilmEngine.lastError)
+            val b = FotufilmEngine.render(ctx, src, change(pre), 640) ?: return log(name, "RENDER_FAIL", FotufilmEngine.lastError)
+            val d = diff(a, b, step)
+            val size = if (b.width != a.width || b.height != a.height) "${b.width}x${b.height}" else ""
+            log(name, if (d < 0f) "SIZE_CHANGED $size" else "diff=%.3f".format(d) + (if (size.isNotEmpty()) " $size" else ""), "")
+            a.recycle(); b.recycle()
+        }
+        val rb = base.copy(rebateOn = true)
+        val rbNum = base.copy(rebateOn = true, rebateFrameNo = 17f)
+        probe("rebateFrameNo", base) { it.copy(rebateOn = true, rebateFrameNo = 17f) }
+        probe("rebateFNum", rb) { it.copy(rebateFNum = 5.6f) }
+        probe("rfn@frameNo17", rbNum) { it.copy(rebateFNum = 5.6f) }
+        probe("rebateHoles", rb) { it.copy(rebateHoles = "black") }
+        probe("rholes@frameNo17", rbNum) { it.copy(rebateHoles = "black") }
+        val rbNumCar = rbNum.copy(rebateCarrier = "black")
+        probe("rfn@num+car", rbNumCar) { it.copy(rebateFNum = 5.6f) }
+        probe("rholes@num+car", rbNumCar) { it.copy(rebateHoles = "black") }
+        probe("rfn@6x7", base.copy(rebateOn = true, rebateFormat = "120_6x7", rebateFrameNo = 17f)) { it.copy(rebateFNum = 5.6f) }
+        probe("rholes@6x7", base.copy(rebateOn = true, rebateFormat = "120_6x7", rebateFrameNo = 17f)) { it.copy(rebateHoles = "black") }
+        val dateCfg = base.copy(dateOn = true, dateText = "26 12 18")
+        val dateRb = rb.copy(dateOn = true, dateText = "26 12 18")
+        probe("dateOn@bare", base) { it.copy(dateOn = true, dateText = "26 12 18") }
+        probe("dateText@bare", dateCfg) { it.copy(dateText = "99 01 02") }
+        probe("dateInk@bare", dateCfg) { it.copy(dateInk = "red") }
+        probe("dateEv@bare", dateCfg) { it.copy(dateEv = 1f) }
+        probe("dateText@rebate", dateRb) { it.copy(dateText = "99 01 02") }
+        probe("dateSize@rebate", dateRb) { it.copy(dateSize = 3f) }
+        probe("dateCorner@rebate", dateRb) { it.copy(dateCorner = "tl") }
+        probe("dateStyle@rebate", dateRb) { it.copy(dateStyle = "dots") }
+        probe("datePlace@rebate", dateRb) { it.copy(datePlacement = "rebate") }
+        probe("dateInsetX@rebate", dateRb) { it.copy(dateInsetX = 40f) }
+        probe("dateOn@rebate", rb) { it.copy(dateOn = true, dateText = "26 12 18") }
+        probe("sptvOn", base) { it.copy(sptvOn = true) }
+        val sv = base.copy(sptvOn = true)
+        probe("sptvPreset", sv) { it.applySptvPreset("citywalk") }
+        probe("sptvAlpha", sv) { it.copy(sptvAlpha = 0.4f) }
+        probe("sptvScale", sv) { it.copy(sptvScale = 1.3f) }
+        probe("sptvStyle", sv) { it.copy(sptvStyle = "redp") }
+        probe("sptvNoBar", sv) { it.copy(sptvBar = false) }
+        iccProbe(ctx, src, base)
+        Log.i(TAG, "fotutest FOCUS_DONE ${System.currentTimeMillis() - t0} ms")
+    }
+
+    private fun iccProbe(ctx: Context, src: Bitmap, base: FotufilmCfg) {
+        val iccBmp = FotufilmEngine.render(ctx, src, base, 640)
+        if (iccBmp == null) return log("iccProbe", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+        val jpeg = Exporter.encodeBytes(iccBmp, ExportFormat.JPEG, "Display P3", 98, "icc-probe", emptyMap())
+        if (jpeg == null) return log("iccProbe", "ENCODE_FAIL", "")
+        var segs = 0
+        var q = 2
+        while (q + 3 < jpeg.size) {
+            if ((jpeg[q].toInt() and 0xFF) != 0xFF) break
+            var m = q + 1
+            while (m < jpeg.size && (jpeg[m].toInt() and 0xFF) == 0xFF) m++
+            if (m >= jpeg.size) break
+            val marker = jpeg[m].toInt() and 0xFF
+            if (marker == 0xDA || marker == 0xD9) break
+            val len = ((jpeg[m + 1].toInt() and 0xFF) shl 8) or (jpeg[m + 2].toInt() and 0xFF)
+            if (len < 2 || m + 1 + len > jpeg.size) break
+            if (marker == 0xE2 && String(jpeg, m + 3, minOf(12, jpeg.size - m - 3), Charsets.ISO_8859_1).startsWith("ICC_PROFILE")) segs++
+            q = m + 1 + len
+        }
+        val f = java.io.File(ctx.getExternalFilesDir(null), "fotu_icc_probe.jpg")
+        val ok = runCatching { f.outputStream().use { it.write(jpeg) } }.isSuccess
+        log("iccProbe", "iccSegments=$segs jpegBytes=${jpeg.size} saved=$ok", f.absolutePath)
+    }
+
     fun run(ctx: Context) {
         val src = sampleBitmap()
         val base = FotufilmCfg()
         val t0 = System.currentTimeMillis()
 
-        fun probe(name: String, pre: FotufilmCfg = base, change: (FotufilmCfg) -> FotufilmCfg) {
+        fun probe(name: String, pre: FotufilmCfg = base, step: Int = 11, change: (FotufilmCfg) -> FotufilmCfg) {
             val a = FotufilmEngine.render(ctx, src, pre, 640) ?: return log(name, "RENDER_FAIL", FotufilmEngine.lastError)
             val b = FotufilmEngine.render(ctx, src, change(pre), 640) ?: return log(name, "RENDER_FAIL", FotufilmEngine.lastError)
-            val d = diff(a, b)
+            val d = diff(a, b, step)
             val size = if (b.width != a.width || b.height != a.height) "${b.width}x${b.height}" else ""
             log(name, if (d < 0f) "SIZE_CHANGED $size" else "diff=%.3f".format(d) + (if (size.isNotEmpty()) " $size" else ""), "")
             a.recycle(); b.recycle()
@@ -182,6 +254,32 @@ object FotufilmSelfTest {
         probe("rebateCarrier", rb) { it.copy(rebateCarrier = "black") }
         probe("rebateFormat@6x7", rb) { it.copy(rebateFormat = "120_6x7") }
         probe("rebateSeed", rb) { it.copy(rebateCamSeed = 9f, rebateFrameSeed = 7f) }
+        // ---- r171.9.40：rfn / rholes 生效条件复测（上一轮 step=11 漏采片边小字，这里全采样）----
+        probe("rebateFNum@full", rb, 1) { it.copy(rebateFNum = 5.6f) }
+        probe("rebateHoles@full", rb, 1) { it.copy(rebateHoles = "black") }
+        val rbNum = base.copy(rebateOn = true, rebateFrameNo = 17f)
+        probe("rfn@frameNo17", rbNum, 1) { it.copy(rebateFNum = 5.6f) }
+        probe("rholes@frameNo17", rbNum, 1) { it.copy(rebateHoles = "black") }
+        val rb67 = base.copy(rebateOn = true, rebateFormat = "120_6x7")
+        probe("rebateHoles@6x7", rb67, 1) { it.copy(rebateHoles = "black") }
+        probe("rebateFNum@6x7", rb67, 1) { it.copy(rebateFNum = 5.6f) }
+        // ---- r171.9.40：日期水印（上游 appendDateSlots）----
+        val dateCfg = base.copy(dateOn = true, dateText = "26 12 18", dateStyle = "lcd")
+        probe("dateOn@bare", base, 1) { it.copy(dateOn = true, dateText = "26 12 18") }
+        probe("dateText", dateCfg, 1) { it.copy(dateText = "99 01 02") }
+        probe("dateSize", dateCfg, 1) { it.copy(dateSize = 3f) }
+        probe("dateCorner", dateCfg, 1) { it.copy(dateCorner = "tl") }
+        probe("dateStyle", dateCfg, 1) { it.copy(dateStyle = "dots") }
+        probe("datePlace", dateCfg, 1) { it.copy(datePlacement = "rebate") }
+        probe("dateOn@rebate", rb, 1) { it.copy(dateOn = true, dateText = "26 12 18") }
+        // ---- r171.9.40：SPTV 整层叠层 ----
+        probe("sptvOn", base, 1) { it.copy(sptvOn = true) }
+        val sv = base.copy(sptvOn = true)
+        probe("sptvPreset", sv, 1) { it.applySptvPreset("citywalk") }
+        probe("sptvAlpha", sv, 1) { it.copy(sptvAlpha = 0.4f) }
+        probe("sptvScale", sv, 1) { it.copy(sptvScale = 1.3f) }
+        probe("sptvStyle", sv, 1) { it.copy(sptvStyle = "redp") }
+        probe("sptvNoBar", sv, 1) { it.copy(sptvBar = false) }
         // ---- r171.9.38 新增/修复项 ----
         probe("gradeEncoded", base.copy(gradeLift = 0.4f, gradeGain = 0.4f)) { it.copy(gradeEncoded = true) }
         val filmB = base.copy(printFrame = "film")
@@ -204,6 +302,34 @@ object FotufilmSelfTest {
             "social-square", "social-portrait", "social-story")
         for (k in kinds) {
             probe("pf:$k") { it.copy(printFrame = k) }
+        }
+        // ---- r171.9.40：ICC 段验证（导出字节落盘，adb pull 后用 PIL 解析）----
+        val iccBmp = FotufilmEngine.render(ctx, src, base, 640)
+        if (iccBmp == null) {
+            log("iccProbe", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+        } else {
+            val jpeg = Exporter.encodeBytes(iccBmp, ExportFormat.JPEG, "Display P3", 98, "icc-probe", emptyMap())
+            if (jpeg == null) {
+                log("iccProbe", "ENCODE_FAIL", "")
+            } else {
+                var segs = 0
+                var q = 2
+                while (q + 3 < jpeg.size) {
+                    if ((jpeg[q].toInt() and 0xFF) != 0xFF) break
+                    var m = q + 1
+                    while (m < jpeg.size && (jpeg[m].toInt() and 0xFF) == 0xFF) m++
+                    if (m >= jpeg.size) break
+                    val marker = jpeg[m].toInt() and 0xFF
+                    if (marker == 0xDA || marker == 0xD9) break
+                    val len = ((jpeg[m + 1].toInt() and 0xFF) shl 8) or (jpeg[m + 2].toInt() and 0xFF)
+                    if (len < 2 || m + 1 + len > jpeg.size) break
+                    if (marker == 0xE2 && String(jpeg, m + 3, minOf(12, jpeg.size - m - 3), Charsets.ISO_8859_1).startsWith("ICC_PROFILE")) segs++
+                    q = m + 1 + len
+                }
+                val f = java.io.File(ctx.getExternalFilesDir(null), "fotu_icc_probe.jpg")
+                val ok = runCatching { f.outputStream().use { it.write(jpeg) } }.isSuccess
+                log("iccProbe", "iccSegments=$segs jpegBytes=${jpeg.size} saved=$ok", f.absolutePath)
+            }
         }
         Log.i(TAG, "fotutest DONE ${System.currentTimeMillis() - t0} ms")
     }
