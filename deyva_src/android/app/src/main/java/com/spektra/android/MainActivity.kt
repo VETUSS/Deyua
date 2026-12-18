@@ -836,6 +836,42 @@ fun SpektraScreen(
     // 存配方、套配方、buildDelta 三处同时出错。
     val engineKind = EngineChoice.current
     var fotuCfg by remember { mutableStateOf(FotufilmCfg()) }
+    // [r171.9.38] FotoFilm 的撤销 / 重做。Deyva 的 undoStack 存的是 76 项表快照，
+    // 和这边的设置完全是两套；之前只有 Deyva 有撤销按钮，FotoFilm 没有。
+    val fotuUndoStack = remember { mutableStateListOf<String>() }
+    val fotuRedoStack = remember { mutableStateListOf<String>() }
+    val fotuHistSilentUntil = remember { longArrayOf(0L) }
+    fun fotuUndoOnce(): Boolean {
+        if (fotuUndoStack.size < 2) return false
+        fotuRedoStack.add(fotuUndoStack.removeAt(fotuUndoStack.lastIndex))
+        fotuHistSilentUntil[0] = System.currentTimeMillis() + 700
+        fotuCfg = FotufilmRecipe.apply(fotuUndoStack.last(), fotuCfg)
+        return true
+    }
+    fun fotuRedoOnce(): Boolean {
+        val s = fotuRedoStack.lastOrNull() ?: return false
+        fotuRedoStack.removeAt(fotuRedoStack.lastIndex)
+        fotuUndoStack.add(s)
+        fotuHistSilentUntil[0] = System.currentTimeMillis() + 700
+        fotuCfg = FotufilmRecipe.apply(s, fotuCfg)
+        return true
+    }
+    // 基线：进入 FotoFilm 时先记一份当前状态，第一次改动才能撤回来
+    LaunchedEffect(engineKind) {
+        if (engineKind == EngineKind.FOTU && fotuUndoStack.isEmpty())
+            fotuUndoStack.add(FotufilmRecipe.snapshot(fotuCfg))
+    }
+    // 拖滑杆时一次拖动 = 一步：等 280ms 没有新改动再压栈
+    LaunchedEffect(fotuCfg) {
+        if (engineKind != EngineKind.FOTU) return@LaunchedEffect
+        if (System.currentTimeMillis() < fotuHistSilentUntil[0]) return@LaunchedEffect
+        kotlinx.coroutines.delay(280)
+        val s = FotufilmRecipe.snapshot(fotuCfg)
+        if (fotuUndoStack.lastOrNull() == s) return@LaunchedEffect
+        fotuUndoStack.add(s)
+        if (fotuUndoStack.size > 80) fotuUndoStack.removeAt(0)
+        fotuRedoStack.clear()
+    }
     val fotuScroll = remember { androidx.compose.foundation.ScrollState(0) }
     // 引擎是否可用只在切引擎时重算：档案是文件，不会在第 60 帧变出来。
     val fotuReady = remember(engineKind) { FotufilmEngine.available }
@@ -1789,6 +1825,10 @@ fun SpektraScreen(
         tone = Layer2.Cfg()
         colorHintMute[0] = true
         forceNoOverscan = false; forceNoEdgeText = false
+        // [r171.9.38] 恢复默认参数要连 FotoFilm 一起清（之前漏了它，界面上看就是"没用"）。
+        // 胶片与介质跟 Deyva 一样保留 —— 那是"看哪一卷"，不是"怎么调"。
+        val fk = fotuCfg.filmId; val fm = fotuCfg.mediumId
+        fotuCfg = FotufilmCfg(filmId = fk, mediumId = fm)
         animScope.launch { scaleAnim.snapTo(1f); panAnim.snapTo(Offset.Zero) }
         // [r171.9.24] commit=false 用于"导入新照片"：紧接着那次导入自己会出图，
         // 这里再推一格只会让引擎拿旧会话白跑一帧。
@@ -2827,6 +2867,9 @@ fun SpektraScreen(
                     // [r94] 换了一张底片 = 新的一卷：撤销栈不能跨片。跨片的"撤销"会把
                     // 上一张的裁剪、片边、配方整套套到这一张上，用户根本没想做这件事。
                     undoStack.clear(); redoStack.clear(); pushHistory()
+                    // FotoFilm 也换了一张：它自己的撤销栈同样不能跨片
+                    fotuUndoStack.clear(); fotuRedoStack.clear()
+                    fotuUndoStack.add(FotufilmRecipe.snapshot(fotuCfg))
                     status = if (b != null) "冲洗完成" else if (renderWedged) "引擎异常，正在重建…" else "冲洗未完成，点'诊断'"
                 } catch (t: Throwable) {
                     // 导入中途失败（下采样 OOM / 缩略图 / EXIF）：RAW 会话如果还没被
@@ -4564,6 +4607,10 @@ fun SpektraScreen(
                         available = fotuReady,
                         unavailableReason = fotuUnavailableReason,
                         reduceMotion = reduceMotion,
+                        onUndo = { fotuUndoOnce() },
+                        onRedo = { fotuRedoOnce() },
+                        canUndo = fotuUndoStack.size >= 2,
+                        canRedo = fotuRedoStack.isNotEmpty(),
                         modifier = Modifier.weight(1f),
                         scrollState = fotuScroll,
                     )
@@ -4841,7 +4888,11 @@ fun SpektraScreen(
     if (showResetConfirm) {
         DvSheet("恢复默认参数", meta = shortLabelOf(filmVariant), liquid = navSrc,
             onDismiss = { showResetConfirm = false }) {
-            Text("会清空：曝光与影调 · 裁剪/拉直/转向/翻转 · 片边与日期后背 · 暗房滤片与预闪 · 相机 · 色彩模式。\n胶片与相纸的选择保留。",
+            val resetDesc = if (engineKind == EngineKind.FOTU)
+                "会清空：FotoFilm 全部参数（曝光/影调/色彩/冲洗/颗粒/光晕/镜头/相纸/光学/边框）。\n胶片与介质保留。"
+            else
+                "会清空：曝光与影调 · 裁剪/拉直/转向/翻转 · 片边与日期后背 · 暗房滤片与预闪 · 相机 · 色彩模式。\n胶片与相纸的选择保留。"
+            Text(resetDesc,
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp))
             Spacer(Modifier.height(8.dp))

@@ -42,7 +42,6 @@ data class FotufilmCfg(
     val preflash: Float = 0.0f,
     val expiredYears: Float = 0.0f,
     val bleach: Float = 0.0f,
-    val pushStops: Float = 0.0f,
     val filmStrength: Float = 1.0f,
     val grain: Float = 1.0f,
     val grainSize: Float = 1.0f,
@@ -81,14 +80,22 @@ data class FotufilmCfg(
     val vVig: Float = 0.0f,
     val vSharp: Float = 0.0f,
     val vTex: Float = 0.0f,
+    val pfFrames: Float = 1.0f,
+    val pfMargin: Float = 3.0f,
+    val pfFx: Float = 0.0f,
+    val pfFy: Float = 0.0f,
+    val pushStops: Float = 0f,
     val localTone: Boolean = true,
     val filmGrain: Boolean = false,
     val condenser: Boolean = false,
     val printer: Boolean = false,
+    val edgeText: Boolean = true,
     val printLight: String = "",
     val digitalRef: String = "",
     val printFrame: String = "none",
-    val printFrameGate: String = "135",
+    val printFrameGate: String = "super35",
+    val gradeEncoded: Boolean = false,
+    val pfCamera: String = "panoramic",
     val gaugeMm: Float = 0f,
 )
 
@@ -107,15 +114,15 @@ object FotufilmCatalog {
 }
 
 fun FotufilmCfg.resetTab(tab: String): FotufilmCfg = when (tab) {
-    "tone" -> copy(exposureEv = 0.0f, highlights = 0.0f, shadows = 0.0f, shadowDetail = 0.0f, highlightDetail = 0.0f, printCorrection = 0.0f, blackPoint = 0.0f, whitePoint = 1.0f)
-    "colour" -> copy(saturation = 1.0f, vibrance = 0.0f, warmth = 0.0f, tint = 0.0f, couplers = 1.0f, gradeLift = 0.0f, gradeGain = 0.0f)
-    "film" -> copy(preflash = 0.0f, expiredYears = 0.0f, bleach = 0.0f, pushStops = 0.0f, filmStrength = 1.0f, localTone = true)
+    "tone" -> copy(exposureEv = 0.0f, highlights = 0.0f, shadows = 0.0f, shadowDetail = 0.0f, highlightDetail = 0.0f, printCorrection = 0.0f, blackPoint = 0.0f, whitePoint = 1.0f, filmStrength = 1.0f, digitalRef = "")
+    "colour" -> copy(saturation = 1.0f, vibrance = 0.0f, warmth = 0.0f, tint = 0.0f, couplers = 1.0f, gradeLift = 0.0f, gradeGain = 0.0f, gradeEncoded = false)
+    "film" -> copy(pushStops = 0f, preflash = 0.0f, expiredYears = 0.0f, bleach = 0.0f, localTone = true)
     "grain" -> copy(grain = 1.0f, grainSize = 1.0f, filmGrain = false, grainColour = 1.0f, grainSoft = 1.0f, grainR = 1.0f, grainG = 1.0f, grainB = 1.0f, mottle = 0.0f)
     "halo" -> copy(halation = 1.0f, halationColour = 0.0f, couplerReach = 1.0f, couplerRG = 1.0f, couplerGB = 1.0f, couplerSelf = 1.0f)
     "lens" -> copy(fringe = 0.0f, fringeRadius = 100.0f, condenser = false)
     "paper" -> copy(printer = false, printerLamp = 3200.0f, printerM = 0.4f, printerY = 0.5f, printerEv = 0.0f, printerR = 25.0f, printerG = 25.0f, printerB = 25.0f, printerPreflash = 0.0f, printLight = "", digitalRef = "")
     "view" -> copy(vTemp = 0.0f, vTint = 0.0f, vExp = 0.0f, vCon = 0.0f, vBri = 0.0f, vSat = 0.0f, vHi = 0.0f, vSh = 0.0f, vBlk = 0.0f, vWht = 0.0f, vVig = 0.0f, vSharp = 0.0f, vTex = 0.0f)
-    "frame" -> copy(printFrame = "none", printFrameGate = "135", gaugeMm = 0f)
+    "frame" -> copy(printFrame = "none", printFrameGate = "super35", gaugeMm = 0f, pfCamera = "panoramic", pfFrames = 1.0f, pfMargin = 3.0f, pfFx = 0.0f, pfFy = 0.0f, edgeText = true)
     else -> this
 }
 
@@ -126,6 +133,10 @@ fun FotufilmPanel(
     available: Boolean,
     unavailableReason: String?,
     reduceMotion: Boolean,
+    onUndo: () -> Unit = {},
+    onRedo: () -> Unit = {},
+    canUndo: Boolean = false,
+    canRedo: Boolean = false,
     modifier: Modifier = Modifier,
     scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
 ) {
@@ -142,6 +153,8 @@ fun FotufilmPanel(
                 Text(stock?.name ?: "未安装", color = Dv.label1, fontSize = Dv.Type.title.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(FotufilmEngine.mediumLabel(cfg.mediumId) + (stock?.kindMark()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""), color = Dv.label3, fontSize = 11.sp)
             }
+            DvHistButton("撤销", canUndo) { onUndo() }
+            DvHistButton("重做", canRedo, mirror = true) { onRedo() }
             Text(if (available) "FotoFilm" else "未安装", color = if (available) Dv.green else Dv.red, fontSize = 11.sp, letterSpacing = 0.4.sp)
         }
         Hairline(alpha = 0.06f)
@@ -176,7 +189,7 @@ fun FotufilmPanel(
             val note = when (tab) {
                 "tone" -> "高光/阴影是印相曲线两端；提暗部·收高光·印相校正作用在更细的层次上。"
                 "colour" -> "饱和度 1 是原样；层间抑制是乳剂层之间的化学串扰；分级是印片的提升/增益。"
-                "film" -> "相机预闪 / 过期 / 漂白 / 推冲都发生在冲洗之前或冲洗中；胶片强度是结果与原片的混合。"
+                "film" -> "相机预闪 / 过期 / 漂白 / 推拉显影都发生在冲洗之前或冲洗中。"
                 "grain" -> "颗粒总量与大小；开了「真胶片颗粒」后，彩色颗粒/扫描柔度/三层分量才生效。"
                 "halo" -> "光晕是强光在片基里回弹；层间扩散与边缘对比决定相邻乳剂层互相影响。"
                 "lens" -> "色边发生在镜头与胶片之间；聚光/漫射是放大机的光源类型。"
@@ -213,6 +226,10 @@ fun FotufilmPanel(
                     color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 10.dp))
             }
             "tone" -> Column(Modifier.fillMaxWidth()) {
+                SectionLabel("胶片强度")
+                ParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note = "1 = 纯胶片，0 = 原片") {
+                    TickerSlider(cfg.filmStrength, { onCfg(cfg.copy(filmStrength = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
+                }
                 SectionLabel("曲线")
                 ParamBlock("曝光", "%+.2f 档".format(cfg.exposureEv), note = "底片受光量") {
                     TickerSlider(cfg.exposureEv, { onCfg(cfg.copy(exposureEv = it)) }, {}, -2.0f..2.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
@@ -238,6 +255,9 @@ fun FotufilmPanel(
                 }
                 ParamBlock("白点", "%.2f".format(cfg.whitePoint), note = "把白压暗，留高光余量") {
                     TickerSlider(cfg.whitePoint, { onCfg(cfg.copy(whitePoint = it)) }, {}, 0.5f..1.0f, 0.01f, 0.1f, reduceMotion, 1.0f)
+                }
+                if (cfg.mediumId == "screen") {
+                    ChoiceRow("数字参考风格", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { onCfg(cfg.copy(digitalRef = it)) }
                 }
             }
             "colour" -> Column(Modifier.fillMaxWidth()) {
@@ -265,8 +285,25 @@ fun FotufilmPanel(
                 ParamBlock("分级 · 增益", "%+.2f".format(cfg.gradeGain), note = "高光染色") {
                     TickerSlider(cfg.gradeGain, { onCfg(cfg.copy(gradeGain = it)) }, {}, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                 }
+                ChoiceRow("分级作用域", listOf("light" to "线性光", "encoded" to "编码信号"), if (cfg.gradeEncoded) "encoded" else "light") { onCfg(cfg.copy(gradeEncoded = it == "encoded")) }
             }
             "film" -> Column(Modifier.fillMaxWidth()) {
+                SectionLabel("推拉显影")
+                val fctx = androidx.compose.ui.platform.LocalContext.current
+                val pushOpts = remember(cfg.filmId) {
+                    val l = ArrayList<Pair<String, String>>()
+                    l.add("0" to "不推拉")
+                    FotufilmEngine.pushStops(fctx, cfg.filmId).forEach { v ->
+                        if (kotlin.math.abs(v) > 1e-4f) {
+                            val s = String.format(java.util.Locale.US, "%.4g", v)
+                            val lbl = (if (kotlin.math.abs(v - kotlin.math.round(v)) < 1e-4f) String.format(java.util.Locale.US, "%+.0f", v) else String.format(java.util.Locale.US, "%+.1f", v)) + " 档"
+                            l.add(s to lbl)
+                        }
+                    }
+                    l
+                }
+                val pushCur = pushOpts.firstOrNull { kotlin.math.abs(it.first.toFloat() - cfg.pushStops) < 1e-3f }?.first ?: "0"
+                ChoiceRow("", pushOpts, pushCur) { onCfg(cfg.copy(pushStops = it.toFloat())) }
                 SectionLabel("时间与老化")
                 ParamBlock("相机预闪", "%.3f".format(cfg.preflash), note = "拍时的预闪，抬暗部") {
                     TickerSlider(cfg.preflash, { onCfg(cfg.copy(preflash = it)) }, {}, 0.0f..0.25f, 0.005f, 0.05f, reduceMotion, 0.0f)
@@ -276,14 +313,6 @@ fun FotufilmPanel(
                 }
                 ParamBlock("漂白", "%.2f".format(cfg.bleach), note = "留银：反差更高，颜色更淡") {
                     TickerSlider(cfg.bleach, { onCfg(cfg.copy(bleach = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
-                }
-                SectionLabel("显影")
-                ParamBlock("推冲", "%+.1f 档".format(cfg.pushStops), note = "推拉显影") {
-                    TickerSlider(cfg.pushStops, { onCfg(cfg.copy(pushStops = it)) }, {}, 0.0f..2.0f, 0.1f, 0.5f, reduceMotion, 0.0f)
-                }
-                SectionLabel("与原片混合")
-                ParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note = "1 = 纯胶片，0 = 原片") {
-                    TickerSlider(cfg.filmStrength, { onCfg(cfg.copy(filmStrength = it)) }, {}, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                 }
                 Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
                     ToggleRow("目标色调", "按区域分配影调；关掉改为逐像素", cfg.localTone, { onCfg(cfg.copy(localTone = it)) })
@@ -388,8 +417,6 @@ fun FotufilmPanel(
                 SectionLabel("观察光源")
                 Spacer(Modifier.height(2.dp))
                 ChoiceRow("" , listOf("" to "参考（D50）", "d65" to "日光", "tungsten" to "钨丝"), cfg.printLight) { onCfg(cfg.copy(printLight = it)) }
-                SectionLabel("数字参考")
-                ChoiceRow("", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { onCfg(cfg.copy(digitalRef = it)) }
             }
             "view" -> Column(Modifier.fillMaxWidth()) {
                 SectionLabel("白平衡")
@@ -441,8 +468,26 @@ fun FotufilmPanel(
                 ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
                 SectionLabel("片框规格（胶片边用）")
                 ChoiceRow("", listOf("none" to "不印边框", "film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "slide-mount" to "幻灯卡纸 2×2", "paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "carrier" to "片夹边 · 暗房", "emulsion" to "乳剂边 · 片门外", "white-mount" to "白色留白", "black-mount" to "黑色留白", "social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame) { onCfg(cfg.copy(printFrame = it)) }
+                SectionLabel("相机与帧数")
+                ChoiceRow("相机", listOf("panoramic" to "135 / 全景相机", "mediumFormatBack" to "中画幅后背"), cfg.pfCamera) { onCfg(cfg.copy(pfCamera = it)) }
+                ParamBlock("帧数", "%.0f 格".format(cfg.pfFrames), note = "胶片边占几格") {
+                    TickerSlider(cfg.pfFrames, { onCfg(cfg.copy(pfFrames = it)) }, {}, 1f..4f, 1f, 1f, reduceMotion, 1f)
+                }
+                SectionLabel("纸边与取景")
+                ParamBlock("纸边宽", "%.1f mm".format(cfg.pfMargin), note = "相纸 / 片夹留白（毫米）") {
+                    TickerSlider(cfg.pfMargin, { onCfg(cfg.copy(pfMargin = it)) }, {}, 0.5f..20.0f, 0.5f, 2.0f, reduceMotion, 3.0f)
+                }
+                ParamBlock("取景 左右", "%+.2f".format(cfg.pfFx), note = "画面在片门里左右挪") {
+                    TickerSlider(cfg.pfFx, { onCfg(cfg.copy(pfFx = it)) }, {}, -1.0f..1.0f, 0.01f, 0.1f, reduceMotion, 0.0f)
+                }
+                ParamBlock("取景 上下", "%+.2f".format(cfg.pfFy), note = "画面在片门里上下挪") {
+                    TickerSlider(cfg.pfFy, { onCfg(cfg.copy(pfFy = it)) }, {}, -1.0f..1.0f, 0.01f, 0.1f, reduceMotion, 0.0f)
+                }
                 SectionLabel("片幅尺度")
                 ChoiceRow("", listOf("0" to "不指定", "24.13" to "135 · 24.1 mm", "56" to "120 · 56 mm", "120" to "4×5 · 120 mm"), if (cfg.gaugeMm <= 0f) "0" else "%.2f".format(cfg.gaugeMm)) { onCfg(cfg.copy(gaugeMm = it.toFloat())) }
+                Box(Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp)) {
+                    ToggleRow("厂印文字", "片边上的卷名 / 张数（官方表里有的才画）", cfg.edgeText, { onCfg(cfg.copy(edgeText = it)) })
+                }
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -572,6 +617,8 @@ object FotufilmRecipe {
         o.put("filmId", cfg.filmId); o.put("mediumId", cfg.mediumId); o.put("printLight", cfg.printLight)
         o.put("digitalRef", cfg.digitalRef); o.put("printFrame", cfg.printFrame)
         o.put("printFrameGate", cfg.printFrameGate); o.put("gaugeMm", cfg.gaugeMm.toDouble())
+        o.put("gradeEncoded", cfg.gradeEncoded); o.put("pfCamera", cfg.pfCamera)
+        o.put("pushStops", cfg.pushStops.toDouble())
 
         o.put("exposureEv", cfg.exposureEv.toDouble())
         o.put("highlights", cfg.highlights.toDouble())
@@ -591,7 +638,6 @@ object FotufilmRecipe {
         o.put("preflash", cfg.preflash.toDouble())
         o.put("expiredYears", cfg.expiredYears.toDouble())
         o.put("bleach", cfg.bleach.toDouble())
-        o.put("pushStops", cfg.pushStops.toDouble())
         o.put("filmStrength", cfg.filmStrength.toDouble())
         o.put("grain", cfg.grain.toDouble())
         o.put("grainSize", cfg.grainSize.toDouble())
@@ -630,10 +676,15 @@ object FotufilmRecipe {
         o.put("vVig", cfg.vVig.toDouble())
         o.put("vSharp", cfg.vSharp.toDouble())
         o.put("vTex", cfg.vTex.toDouble())
+        o.put("pfFrames", cfg.pfFrames.toDouble())
+        o.put("pfMargin", cfg.pfMargin.toDouble())
+        o.put("pfFx", cfg.pfFx.toDouble())
+        o.put("pfFy", cfg.pfFy.toDouble())
         o.put("localTone", cfg.localTone)
         o.put("filmGrain", cfg.filmGrain)
         o.put("condenser", cfg.condenser)
         o.put("printer", cfg.printer)
+        o.put("edgeText", cfg.edgeText)
         return o.toString()
     }
     fun apply(json: String, base: FotufilmCfg): FotufilmCfg = runCatching {
@@ -646,6 +697,9 @@ object FotufilmRecipe {
             printFrame = o.optString("printFrame", base.printFrame),
             printFrameGate = o.optString("printFrameGate", base.printFrameGate),
             gaugeMm = o.optDouble("gaugeMm", base.gaugeMm.toDouble()).toFloat(),
+            gradeEncoded = o.optBoolean("gradeEncoded", base.gradeEncoded),
+            pfCamera = o.optString("pfCamera", base.pfCamera),
+            pushStops = o.optDouble("pushStops", base.pushStops.toDouble()).toFloat(),
             exposureEv = o.optDouble("exposureEv", base.exposureEv.toDouble()).toFloat(),
             highlights = o.optDouble("highlights", base.highlights.toDouble()).toFloat(),
             shadows = o.optDouble("shadows", base.shadows.toDouble()).toFloat(),
@@ -664,7 +718,6 @@ object FotufilmRecipe {
             preflash = o.optDouble("preflash", base.preflash.toDouble()).toFloat(),
             expiredYears = o.optDouble("expiredYears", base.expiredYears.toDouble()).toFloat(),
             bleach = o.optDouble("bleach", base.bleach.toDouble()).toFloat(),
-            pushStops = o.optDouble("pushStops", base.pushStops.toDouble()).toFloat(),
             filmStrength = o.optDouble("filmStrength", base.filmStrength.toDouble()).toFloat(),
             grain = o.optDouble("grain", base.grain.toDouble()).toFloat(),
             grainSize = o.optDouble("grainSize", base.grainSize.toDouble()).toFloat(),
@@ -703,10 +756,15 @@ object FotufilmRecipe {
             vVig = o.optDouble("vVig", base.vVig.toDouble()).toFloat(),
             vSharp = o.optDouble("vSharp", base.vSharp.toDouble()).toFloat(),
             vTex = o.optDouble("vTex", base.vTex.toDouble()).toFloat(),
+            pfFrames = o.optDouble("pfFrames", base.pfFrames.toDouble()).toFloat(),
+            pfMargin = o.optDouble("pfMargin", base.pfMargin.toDouble()).toFloat(),
+            pfFx = o.optDouble("pfFx", base.pfFx.toDouble()).toFloat(),
+            pfFy = o.optDouble("pfFy", base.pfFy.toDouble()).toFloat(),
             localTone = o.optBoolean("localTone", base.localTone),
             filmGrain = o.optBoolean("filmGrain", base.filmGrain),
             condenser = o.optBoolean("condenser", base.condenser),
             printer = o.optBoolean("printer", base.printer),
+            edgeText = o.optBoolean("edgeText", base.edgeText),
         )
     }.getOrDefault(base)
 }

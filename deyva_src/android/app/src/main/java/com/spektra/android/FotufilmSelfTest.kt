@@ -171,6 +171,19 @@ object FotufilmSelfTest {
         probe("sd@vision", cineCfg) { it.copy(shadowDetail = 1f) }
         probe("hd@screen", screenCfg) { it.copy(highlightDetail = 1f) }
         probe("sd@noTone", base.copy(localTone = false)) { it.copy(shadowDetail = 1f) }
+        // ---- r171.9.38 新增/修复项 ----
+        probe("gradeEncoded", base.copy(gradeLift = 0.4f, gradeGain = 0.4f)) { it.copy(gradeEncoded = true) }
+        val filmB = base.copy(printFrame = "film")
+        probe("edgeText", filmB) { it.copy(edgeText = false) }
+        probe("pfFrames", filmB) { it.copy(pfFrames = 2f) }
+        probe("pfCamera", filmB) { it.copy(pfCamera = "mediumFormatBack") }
+        probe("pfMargin", base.copy(printFrame = "paper-4x6")) { it.copy(pfMargin = 8f) }
+        probe("pfFx", filmB) { it.copy(pfFx = 0.3f) }
+        probe("pfFy", filmB) { it.copy(pfFy = 0.3f) }
+        val allowedPush = FotufilmEngine.pushStops(ctx, "portra400")
+        Log.i(TAG, "fotutest pushAllowed=" + allowedPush.joinToString(", "))
+        val pv = allowedPush.firstOrNull { kotlin.math.abs(it) > 1e-4f }
+        if (pv != null) probe("pushStops(valid)", base) { it.copy(pushStops = pv) }
         // ---- 局部色调 / 尺度 ----
         probe("localTone") { it.copy(localTone = false) }
         probe("gaugeMm") { it.copy(gaugeMm = 56f) }

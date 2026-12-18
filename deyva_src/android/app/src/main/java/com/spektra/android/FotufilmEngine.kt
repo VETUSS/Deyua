@@ -40,6 +40,14 @@ object FotufilmEngine {
 
     fun defaultMedium(id: String): String = FotuFilm.defaultMedium(id)
 
+    /**
+     * 这支胶卷档案里列出的推拉显影档位（ascending）。空 = 没有可推的档。
+     * 上游的「推拉显影」是选择器而不是滑杆 —— 任意小数会被宿主拒绝（导出失败）。
+     */
+    fun pushStops(ctx: Context, stock: String): List<Float> = runCatching {
+        FotuFilm.pushStops(resources(ctx).absolutePath, stock)?.toList() ?: emptyList()
+    }.getOrDefault(emptyList())
+
     /** 介质按"印相到哪一步"分组：相纸 / 电影印片 / Ilfochrome 直印 / 不印相。 */
     fun mediumGroups(available: List<String>): List<Triple<String, String, List<String>>> {
         val defs = listOf(
@@ -156,14 +164,23 @@ object FotufilmEngine {
         if (cfg.highlightDetail > 1e-4f) add("hd:", f4(cfg.highlightDetail))
         if (cfg.printCorrection > 1e-4f) add("pc:", f4(cfg.printCorrection))
         if (!cfg.localTone) p.add("lct:0")
+        if (cfg.gradeEncoded) add("gsc:", "1")
         if (cfg.digitalRef.isNotEmpty() && cfg.digitalRef != "auto-levels") add("dsr:", cfg.digitalRef)
         if (cfg.printFrame.isNotEmpty() && cfg.printFrame != "none") {
+            // print_frame：上游 fotuSlots 的同一组键。
             add("pf:", cfg.printFrame)
-            if (cfg.printFrame == "film" || cfg.printFrame == "film-positive") {
+            val filmKind = cfg.printFrame == "film" || cfg.printFrame == "film-positive"
+            if (filmKind) {
                 add("pfg:", cfg.printFrameGate)
-                add("pffr:", "1")
-                add("pfcam:", "panoramic")
+                add("pffr:", cfg.pfFrames.toInt().toString())
+                add("pfcam:", cfg.pfCamera)
+                // 厂印文字：上游默认发；缺了它片边就只剩光板片基（看起来像手画。
+                if (cfg.edgeText) add("etext:", "1")
             }
+            if (cfg.printFrame.startsWith("paper-"))
+                add("pfm:", String.format(java.util.Locale.US, "%.2f", cfg.pfMargin))
+            if (abs(cfg.pfFx) > 1e-4f) add("pffx:", String.format(java.util.Locale.US, "%.3f", cfg.pfFx))
+            if (abs(cfg.pfFy) > 1e-4f) add("pffy:", String.format(java.util.Locale.US, "%.3f", cfg.pfFy))
         }
         if (cfg.gaugeMm > 0f) add("mm:", String.format(java.util.Locale.US, "%.2f", cfg.gaugeMm))
         val v = DoubleArray(66)
