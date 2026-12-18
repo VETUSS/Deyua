@@ -44,9 +44,20 @@ object FotufilmEngine {
      * 这支胶卷档案里列出的推拉显影档位（ascending）。空 = 没有可推的档。
      * 上游的「推拉显影」是选择器而不是滑杆 —— 任意小数会被宿主拒绝（导出失败）。
      */
-    fun pushStops(ctx: Context, stock: String): List<Float> = runCatching {
-        FotuFilm.pushStops(resources(ctx).absolutePath, stock)?.toList() ?: emptyList()
-    }.getOrDefault(emptyList())
+    /**
+     * 推拉档位：每支胶卷的合法档位写死在资源里，一套版本里不会变。
+     * r171.9.53：加静态缓存——之前它被放在冲洗页的条件组合里，切走再切回会
+     * 重新调用 resources()（触发 FotuFilm.unpack 全量解包），这就是"只有切冲洗卡一下"的真因。
+     * 缓存按 stock 索引，进程内恒有效；应用升级时进程重启自然失效。
+     */
+    private val pushStopsCache = java.util.concurrent.ConcurrentHashMap<String, List<Float>>()
+
+    fun pushStops(ctx: Context, stock: String): List<Float> =
+        pushStopsCache.getOrPut(stock) {
+            runCatching {
+                FotuFilm.pushStops(resources(ctx).absolutePath, stock)?.toList() ?: emptyList()
+            }.getOrDefault(emptyList())
+        }
 
     /**
      * 上游 rebateDraw / pfDraw 的互斥判定：两套片边不能叠在一张图上。

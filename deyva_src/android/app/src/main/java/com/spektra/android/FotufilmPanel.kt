@@ -359,6 +359,19 @@ fun FotufilmPanel(
     val tabScroll = tabScrolls.getOrPut(tab) { ScrollState(0) }
     val filmListState = rememberLazyListState()
     val tabBarScroll = rememberScrollState()
+    val panelCtx = androidx.compose.ui.platform.LocalContext.current
+    val pushOpts = remember(cfg.filmId) {
+        val l = ArrayList<Pair<String, String>>()
+        l.add("0" to "不推拉")
+        FotufilmEngine.pushStops(panelCtx, cfg.filmId).forEach { v ->
+            if (kotlin.math.abs(v) > 1e-4f) {
+                val s = String.format(java.util.Locale.US, "%.4g", v)
+                val lbl = (if (kotlin.math.abs(v - kotlin.math.round(v)) < 1e-4f) String.format(java.util.Locale.US, "%+.0f", v) else String.format(java.util.Locale.US, "%+.1f", v)) + " 档"
+                l.add(s to lbl)
+            }
+        }
+        l
+    }
     val scope = rememberCoroutineScope()
     val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
     Column(modifier.fillMaxWidth().fillMaxHeight()) {
@@ -727,19 +740,6 @@ fun FotufilmPanel(
                 }
             if (tab == "film") {
                         SectionLabel("推拉显影", 3)
-                        val fctx = androidx.compose.ui.platform.LocalContext.current
-                        val pushOpts = remember(cfg.filmId) {
-                            val l = ArrayList<Pair<String, String>>()
-                            l.add("0" to "不推拉")
-                            FotufilmEngine.pushStops(fctx, cfg.filmId).forEach { v ->
-                                if (kotlin.math.abs(v) > 1e-4f) {
-                                    val s = String.format(java.util.Locale.US, "%.4g", v)
-                                    val lbl = (if (kotlin.math.abs(v - kotlin.math.round(v)) < 1e-4f) String.format(java.util.Locale.US, "%+.0f", v) else String.format(java.util.Locale.US, "%+.1f", v)) + " 档"
-                                    l.add(s to lbl)
-                                }
-                            }
-                            l
-                        }
                         val pushCur = pushOpts.firstOrNull { kotlin.math.abs(it.first.toFloat() - cfg.pushStops) < 1e-3f }?.first ?: "0"
                         FpChoiceGroup("推拉", pushOpts, pushCur) { setCfg(cfg.copy(pushStops = it.toFloat())) }
                         SectionLabel("时间与老化", 3)
