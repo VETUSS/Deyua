@@ -3106,6 +3106,10 @@ fun SpektraScreen(
     var showMore by remember { mutableStateOf(false) }
     // [r171.9.28] 引擎选择表：这是"使用习惯"，和照片/配方都无关，放「更多」第一格。
     var showEngine by remember { mutableStateOf(false) }
+    // [r171.9.52] 捐赠：更新后首次进入弹一次（按 versionCode），更多表里常驻入口。
+    val ctxHere = LocalContext.current
+    var showDonate by remember { mutableStateOf(shouldShowDonate(ctxHere)) }
+    var showDonateSheet by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     val sheetFrac = remember { Animatable(0.58f) }
     // [r123] **布局档位**：和 sheetFrac 分开。
@@ -4647,7 +4651,10 @@ fun SpektraScreen(
                                 showMore = false
                                 showEngine = true
                             }
-                            EmptyCell()
+                            ActionCell("捐赠", "支持开发者 · 微信 / 支付宝") {
+                                showMore = false
+                                showDonateSheet = true
+                            }
                         }
                         SheetGroup("输出", 1)
                         Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
@@ -4879,6 +4886,34 @@ fun SpektraScreen(
             )
             Spacer(Modifier.height(4.dp))
             ActionRow("关闭") { showEngine = false }
+        }
+    }
+
+    // ===== 捐赠（r171.9.52）=====
+    // 首次进入的版本提示：只弹一次，关闭即落盘；更多页入口随时可再看。
+    if (showDonate) {
+        DvSheet(DonateCopy.TITLE, meta = "支持开发者", liquid = navSrc,
+            onDismiss = { showDonate = false; markDonateShown(ctxHere) }) {
+            DonateIntro()
+            Spacer(Modifier.height(8.dp))
+            ActionRow(DonateCopy.ACTION) {
+                showDonate = false
+                markDonateShown(ctxHere)
+                showDonateSheet = true
+            }
+            ActionRow(DonateCopy.DISMISS) {
+                showDonate = false
+                markDonateShown(ctxHere)
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+    if (showDonateSheet) {
+        DvSheet("捐赠 · 支持开发者", meta = "自愿", liquid = navSrc,
+            onDismiss = { showDonateSheet = false }) {
+            DonateContent()
+            Spacer(Modifier.height(8.dp))
+            ActionRow("关闭") { showDonateSheet = false }
         }
     }
 
