@@ -363,103 +363,27 @@ fun FotufilmPanel(
     val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
     Column(modifier.fillMaxWidth().fillMaxHeight()) {
         Row(
-            Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 12.dp, bottom = 12.dp)
-                .glass(radius = Fp.rMd, fill = if (DvTheme.night.value) Dv.glassRegular else Dv.Surface.sunken, rimTop = 0.42f, topHaze = if (DvTheme.night.value) 0.16f else 0.05f)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text(FotufilmEngine.mediumLabel(cfg.mediumId) + (stock?.kindMark()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") + " · " + (if (available) "FotoFilm" else "未安装"), color = Dv.label3, fontSize = Fp.micro.sp)
+                Text(FotufilmEngine.mediumLabel(cfg.mediumId) + (stock?.kindMark()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") + " · " + (if (available) "FotoFilm" else "未安装"), color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             DvHistButton("撤销", canUndo) { onUndo() }
             DvHistButton("重做", canRedo, mirror = true) { onRedo() }
         }
         Box(Modifier.size(1.dp).semantics { liveRegion = LiveRegionMode.Polite; contentDescription = "已进入${tabLabel}页" })
-        Row(Modifier.fillMaxWidth().height(Fp.tabH).padding(horizontal = Fp.gutter)) {
-            Box(
-                Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(Fp.rSm))
-                    .background(if (group == 0) Dv.panelRaised else Color.Transparent)
-                    .semantics { contentDescription = "打开胶片分类" }
-                    .iosTap(pressDim = 0.72f) {
-                        group = 0
-                        if (tab !in listOf("films", "media")) tab = "films"
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("胶片", color = if (group == 0) Fp.accentText else Dv.label3,
-                        fontFamily = if (group == 0) Dv.nameSerif else FontFamily.Default,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (group == 0) FontWeight.SemiBold else FontWeight.Normal)
-                    if (group != 0 && ("films" in dirtyTabs || "media" in dirtyTabs)) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
-                    }
-                }
-            }
-            Box(
-                Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(Fp.rSm))
-                    .background(if (group == 1) Dv.panelRaised else Color.Transparent)
-                    .semantics { contentDescription = "打开调色分类" }
-                    .iosTap(pressDim = 0.72f) {
-                        group = 1
-                        if (tab !in listOf("tone", "colour", "view")) tab = "tone"
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("调色", color = if (group == 1) Fp.accentText else Dv.label3,
-                        fontFamily = if (group == 1) Dv.nameSerif else FontFamily.Default,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (group == 1) FontWeight.SemiBold else FontWeight.Normal)
-                    if (group != 1 && ("tone" in dirtyTabs || "colour" in dirtyTabs || "view" in dirtyTabs)) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
-                    }
-                }
-            }
-            Box(
-                Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(Fp.rSm))
-                    .background(if (group == 2) Dv.panelRaised else Color.Transparent)
-                    .semantics { contentDescription = "打开冲洗分类" }
-                    .iosTap(pressDim = 0.72f) {
-                        group = 2
-                        if (tab !in listOf("film", "grain", "halo", "lens")) tab = "film"
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("冲洗", color = if (group == 2) Fp.accentText else Dv.label3,
-                        fontFamily = if (group == 2) Dv.nameSerif else FontFamily.Default,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (group == 2) FontWeight.SemiBold else FontWeight.Normal)
-                    if (group != 2 && ("film" in dirtyTabs || "grain" in dirtyTabs || "halo" in dirtyTabs || "lens" in dirtyTabs)) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
-                    }
-                }
-            }
-            Box(
-                Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(Fp.rSm))
-                    .background(if (group == 3) Dv.panelRaised else Color.Transparent)
-                    .semantics { contentDescription = "打开出片分类" }
-                    .iosTap(pressDim = 0.72f) {
-                        group = 3
-                        if (tab !in listOf("paper", "frame", "sptv")) tab = "paper"
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("出片", color = if (group == 3) Fp.accentText else Dv.label3,
-                        fontFamily = if (group == 3) Dv.nameSerif else FontFamily.Default,
-                        fontSize = Fp.label.sp,
-                        fontWeight = if (group == 3) FontWeight.SemiBold else FontWeight.Normal)
-                    if (group != 3 && ("paper" in dirtyTabs || "frame" in dirtyTabs || "sptv" in dirtyTabs)) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
-                    }
-                }
-            }
+        Box(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter)) {
+            UnderlineTabs(
+                labels = listOf("胶片", "调色", "冲洗", "出片"),
+                index = group,
+                onSelect = { gi ->
+                    group = gi
+                    val keys = FP_GROUPS[gi].second.map { it.first }
+                    if (tab !in keys) tab = keys.first()
+                },
+                reduceMotion = reduceMotion, numbered = false,
+            )
         }
         Row(Modifier.fillMaxWidth().height(36.dp).padding(horizontal = Fp.gutter),
             verticalAlignment = Alignment.CenterVertically,
