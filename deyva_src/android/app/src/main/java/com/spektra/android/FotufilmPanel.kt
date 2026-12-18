@@ -357,7 +357,7 @@ fun FotufilmPanel(
     val tabBarScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
-    Column(modifier.fillMaxWidth().fillMaxHeight()) {
+    Column(modifier.fillMaxWidth().fillMaxHeight().fpGrainUnder(0.045f, 3f)) {
         Row(
             Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1533,6 +1533,7 @@ private fun FilmCard(f: FotuFilm.Stock, selected: Boolean, modifier: Modifier = 
     Column(modifier.clip(shape)
         .background(if (selected) Fp.raisedCard else Dv.panel)
         .border(ring, ringColor, shape)
+        .fpEtchedEdge(selected, with(androidx.compose.ui.platform.LocalDensity.current) { Fp.rMd.toPx() })
         .iosTap(pressDim = 0.72f) { onClick() }
         .padding(8.dp)) {
         FilmPackageArt(filmKitId(f), Modifier.fillMaxWidth().aspectRatio(1.35f), showSpeed = true)

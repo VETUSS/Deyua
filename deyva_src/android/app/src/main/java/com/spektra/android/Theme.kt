@@ -1110,8 +1110,7 @@ fun UnderlineTabs(
                                 onSelectNow(target)   // 剩下的吸附交给 LaunchedEffect(index)
                             } else {
                                 pos.animateTo(target.toFloat(),
-                                    if (noMotion) snap()
-                                    else spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow))
+                                    if (noMotion) snap() else FpJelly.settle)
                             }
                         }
                         // 松手的回弹：阻尼压到 0.42，晃两下才停 —— 液体的余振。
