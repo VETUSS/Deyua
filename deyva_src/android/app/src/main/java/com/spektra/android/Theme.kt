@@ -1385,6 +1385,9 @@ fun DvPickerBar(
 fun DvChip(
     label: String, selected: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier, size: Int = 12, dense: Boolean = false,
+    /** 选中态字色。默认仍是 Dv.accent，不改动其他调用点；FotoFilm 面板传 Fp.accentText
+     *  以在亮色皮肤下满足 5.5:1 AA（Dv.accent 亮色 #C77A10 对白底只有 3.3:1）。 */
+    ink: Color = Dv.accent,
     // [r132] 短标签清晰模式：曲线通道切换 RGB/R/G/B 只有 11sp，玻璃折射会把
     // 笔画拧弯冲淡、看起来像一块空玻璃（用户说的"色相按钮不见了"）。crisp 时
     // 收掉强折射与色散，并在玻璃之上补一层与采样源完全重合的清晰字 —— 玻璃
@@ -1392,7 +1395,7 @@ fun DvChip(
     crisp: Boolean = false,
 ) {
     val fg by androidx.compose.animation.animateColorAsState(
-        if (selected) Dv.accent else Dv.label2, fluidSpec(false), label = "chipFg")
+        if (selected) ink else Dv.label2, fluidSpec(false), label = "chipFg")
     // [r131] 和分段滑块**同款**的真凸透镜玻璃：每个 chip 自带一个采样源，
     // 把自己的暖白底 + 文字录进去，再盖一层 lens 玻璃采样 —— 字在玻璃里被
     // 轻轻放大、边缘弯折。之前用的 glassBead 是不透明的四层绘制，字画在玻璃

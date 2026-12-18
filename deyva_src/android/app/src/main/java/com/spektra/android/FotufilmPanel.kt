@@ -882,19 +882,19 @@ fun FotufilmPanel(
                             FpChoiceGroup("片夹", listOf("none" to "无片夹", "black" to "黑色片夹", "open" to "开放"), cfg.rebateCarrier) { setCfg(cfg.copy(rebateCarrier = it)) }
                         }
                         SectionLabel("印刷边框", 0)
-                        FpPrintFrameGroup("不印边框", listOf("none" to "不印边框"), cfg.printFrame, cfg.printFrameGate, false) { k ->
+                        FpPrintFrameGroup("不印边框", listOf("none" to "不印边框"), cfg.printFrame, cfg.printFrameGate in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide"), false) { k ->
                             if (k in listOf("film", "film-positive", "emulsion") && cfg.printFrameGate !in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide")) note("需印刷片门 · Super35 / 16mm / Super8 / 4×5 / Instax Mini / Instax Square / Instax Wide", goSetting = true)
                             else setCfg(cfg.copy(printFrame = k))
                         }
-                        FpPrintFrameGroup("胶片 / 乳剂边", listOf("film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "emulsion" to "乳剂边 · 片门外", "slide-mount" to "幻灯卡纸 2×2"), cfg.printFrame, cfg.printFrameGate, true) { k ->
+                        FpPrintFrameGroup("胶片 / 乳剂边", listOf("film" to "胶片边 · 底片", "film-positive" to "胶片边 · 正像", "emulsion" to "乳剂边 · 片门外", "slide-mount" to "幻灯卡纸 2×2"), cfg.printFrame, cfg.printFrameGate in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide"), true) { k ->
                             if (k in listOf("film", "film-positive", "emulsion") && cfg.printFrameGate !in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide")) note("需印刷片门 · Super35 / 16mm / Super8 / 4×5 / Instax Mini / Instax Square / Instax Wide", goSetting = true)
                             else setCfg(cfg.copy(printFrame = k))
                         }
-                        FpPrintFrameGroup("相纸与留白", listOf("paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "white-mount" to "白色留白", "black-mount" to "黑色留白", "carrier" to "片夹边 · 暗房"), cfg.printFrame, cfg.printFrameGate, false) { k ->
+                        FpPrintFrameGroup("相纸与留白", listOf("paper-4x6" to "相纸 4×6", "paper-5x7" to "相纸 5×7", "paper-8x10" to "相纸 8×10", "paper-5x5" to "相纸 5×5", "white-mount" to "白色留白", "black-mount" to "黑色留白", "carrier" to "片夹边 · 暗房"), cfg.printFrame, cfg.printFrameGate in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide"), false) { k ->
                             if (k in listOf("film", "film-positive", "emulsion") && cfg.printFrameGate !in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide")) note("需印刷片门 · Super35 / 16mm / Super8 / 4×5 / Instax Mini / Instax Square / Instax Wide", goSetting = true)
                             else setCfg(cfg.copy(printFrame = k))
                         }
-                        FpPrintFrameGroup("社交画布", listOf("social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame, cfg.printFrameGate, false) { k ->
+                        FpPrintFrameGroup("社交画布", listOf("social-square" to "方形画布 1:1", "social-portrait" to "竖版 4:5", "social-story" to "故事 9:16"), cfg.printFrame, cfg.printFrameGate in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide"), false) { k ->
                             if (k in listOf("film", "film-positive", "emulsion") && cfg.printFrameGate !in listOf("super35", "16mm", "super8", "4x5", "instax-mini", "instax-square", "instax-wide")) note("需印刷片门 · Super35 / 16mm / Super8 / 4×5 / Instax Mini / Instax Square / Instax Wide", goSetting = true)
                             else setCfg(cfg.copy(printFrame = k))
                         }
@@ -1075,7 +1075,7 @@ private fun ChoiceRow(title: String, options: List<Pair<String, String>>, curren
         options.chunked(columns).forEach { row ->
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
                 row.forEach { (k, l) ->
-                    Box(Modifier.weight(1f)) { DvChip(l, current == k, { onPick(k) }, size = 11) }
+                    Box(Modifier.weight(1f)) { DvChip(l, current == k, { onPick(k) }, size = 11, ink = Fp.accentText) }
                 }
                 repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
@@ -1278,7 +1278,8 @@ private fun FpChoiceGroup(title: String, options: List<Pair<String, String>>, cu
                 row.forEach { (k, l) ->
                     Box(Modifier.weight(1f)) {
                         DvChip(l, current == k, { onPick(k) },
-                            modifier = Modifier.heightIn(min = 44.dp), size = 11)
+                            modifier = Modifier.heightIn(min = 44.dp), size = 11,
+                            ink = Fp.accentText)
                     }
                 }
                 repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
@@ -1289,7 +1290,7 @@ private fun FpChoiceGroup(title: String, options: List<Pair<String, String>>, cu
 
 @Composable
 private fun FpPrintFrameGroup(title: String, options: List<Pair<String, String>>, current: String,
-                              gate: String, gated: Boolean, onPick: (String) -> Unit) {
+                              gateOk: Boolean, gated: Boolean, onPick: (String) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)) {
         if (title.isNotEmpty()) {
             Text(title, color = Dv.label2, fontSize = Fp.label.sp, fontWeight = FontWeight.Medium)
@@ -1299,13 +1300,15 @@ private fun FpPrintFrameGroup(title: String, options: List<Pair<String, String>>
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
                 row.forEach { (k, l) ->
-                    val needsGate = gated && (k == "film" || k == "film-positive" || k == "emulsion")
+                    // 仅当当前 printFrameGate 不属于七大印刷片门时才显示短标；
+                    // 条件已满足（默认 super35）时不给矛盾提示。
+                    val needsGate = gated && !gateOk && (k == "film" || k == "film-positive" || k == "emulsion")
                     Column(Modifier.weight(1f)) {
                         DvChip(l, current == k, { onPick(k) },
-                            modifier = Modifier.heightIn(min = 44.dp), size = 11)
+                            modifier = Modifier.heightIn(min = 44.dp), size = 11,
+                            ink = Fp.accentText)
                         if (needsGate) {
-                            Text("需印刷片门", color = if (gate.isEmpty()) Fp.disabledInk else Dv.label3,
-                                fontSize = Fp.micro.sp)
+                            Text("需印刷片门", color = Fp.disabledInk, fontSize = Fp.micro.sp)
                         }
                     }
                 }
