@@ -1223,14 +1223,15 @@ private fun FpAdvSection(title: String, count: Int, expanded: Boolean,
                          onToggle: () -> Unit, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)) {
         Row(
-            Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(Fp.rSm))
-                .background(Dv.root.copy(alpha = 0.5f))
+            Modifier.fillMaxWidth().height(44.dp)
                 .iosTap(pressDim = 0.72f) { onToggle() }
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = Fp.gutter),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Box(Modifier.width(3.dp).height(14.dp).background(Dv.tertiary))
+            Spacer(Modifier.width(10.dp))
             Text("$title · 进阶 · $count 项 ${if (expanded) "⌃" else "⌄"}",
-                color = Dv.label3, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium,
+                color = Dv.label2, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f))
             Text(if (expanded) "收起" else "展开", color = Fp.accentText, fontSize = Fp.micro.sp)
         }
@@ -1410,45 +1411,34 @@ private fun FilmsPane(cfg: FotufilmCfg, onPick: (FotufilmCfg) -> Unit,
             if (filtered.isEmpty()) null else name to filtered
         }
     }
-    // 当前分组吸顶条：列表首项（index 0）是搜索框，此后每组占「组头 + 内容」两项。
-    val stickyName = groups.getOrNull(((listState.firstVisibleItemIndex - 1) / 2).coerceAtLeast(0))?.first.orEmpty()
     Column(Modifier.fillMaxWidth()) {
-        if (stickyName.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().height(28.dp).background(Dv.panelRaised)
-                    .padding(horizontal = Fp.gutter),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stickyName, color = Fp.accentText, fontSize = Fp.micro.sp,
-                    fontWeight = FontWeight.Medium, letterSpacing = 0.6.sp)
-            }
-        }
         LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState) {
-            item { FpSearchField(query) { query = it } }
             if (groups.isEmpty()) {
                 item {
-                    Text("没有匹配的胶片，试试品牌名", color = Dv.label3, fontSize = Fp.label.sp,
+                    Text("暂无胶片", color = Dv.label3, fontSize = Fp.label.sp,
                         modifier = Modifier.padding(horizontal = Fp.gutter, vertical = 24.dp))
                 }
             }
             groups.forEach { (name, list) ->
                 item {
                     Row(
-                        Modifier.fillMaxWidth().height(44.dp).background(Dv.root.copy(alpha = 0.5f))
+                        Modifier.fillMaxWidth().height(44.dp)
                             .padding(horizontal = Fp.gutter)
                             .iosTap(pressDim = 0.7f) { userToggled = true; opened = if (opened == name) null else name },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(name, color = Dv.label2, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium,
-                            letterSpacing = 0.6.sp, modifier = Modifier.weight(1f))
-                        Text("${list.size}", color = Dv.label3, fontSize = Fp.micro.sp)
+                        Box(Modifier.width(3.dp).height(14.dp).background(Dv.tertiary))
+                        Spacer(Modifier.width(10.dp))
+                        Text(name, color = Dv.label1, fontSize = Fp.label.sp, fontFamily = Dv.nameSerif,
+                            fontWeight = FontWeight.Normal, modifier = Modifier.weight(1f))
+                        Text("${list.size}", color = Dv.secondary, fontSize = Fp.micro.sp)
                         Spacer(Modifier.width(8.dp))
                         Text(if (opened == name) "⌃" else "⌄", color = Fp.accentText, fontSize = Fp.micro.sp)
                     }
                 }
                 item {
                     if (query.isNotEmpty() || opened == name) {
-                        list.chunked(2).forEach { row ->
+                        list.chunked(3).forEach { row ->
                             Row(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
                                 row.forEach { f -> FilmCard(f, f.id == cfg.filmId, Modifier.weight(1f)) {

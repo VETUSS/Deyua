@@ -1137,42 +1137,7 @@ fun UnderlineTabs(
             }
         }
         val segSource = rememberLiquidSource(active = true)
-        // [r130] 绘制顺序反过来：**先画文字并录进采样源，再把玻璃指示器盖上去**。
-        // 只有字先进入 source.layer，玻璃才采得到它 —— 拖动时隔着玻璃看到的那份
-        // 字才会被 SDF 折射弯折、带出彩边。上一版指示器先画、字后画，字压在白块
-        // 上面，根本没进过采样，所以永远是"白块 + 清晰黑字"，没有玻璃感。
-        Row(Modifier.fillMaxWidth().fillMaxHeight().liquidSource(segSource)) {
-            labels.forEachIndexed { i, label ->
-                val sel = i == near
-                val ink by androidx.compose.animation.animateColorAsState(
-                    if (sel) Dv.accentText else Dv.label2,
-                    if (reduceMotion) snap() else spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
-                    label = "segInk$i")
-                Box(
-                    Modifier.weight(1f).fillMaxHeight()
-                        .iosTap(pressDim = 0.55f, haptic = true) { onSelect(i) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        label, color = ink,
-                        // [r133] 选中格的字会被凸透镜玻璃放大 —— 真机量到主条放大约
-                        // 20%、小条（色彩/分类，槽只有 30dp 高）放大约 27%，于是
-                        // 「胶片」「原色」「全部」比同排其它字大一圈，三条摆在一起
-                        // 就不协调。两处修正：① 把 refractionHeight 从 10/8dp 降到
-                        // 6/5dp（放大回落到 ~11–14%，凸透镜的弯折/高光/彩边全留着，
-                        // 玻璃效果一点没减）；② 选中格源字减 1sp 抵消剩余放大，视觉
-                        // 上四个字一样大。玻璃层、采样、高光参数一概未动。
-                        // [r148.1] 指示块不再是凸透镜，选中格的字不会被放大，
-                        // 所以不再做 -1sp 的抵消 —— 四个字必须一样大。
-                        fontSize = (if (compact) 11.5f else if (dense) 12.5f else 13f).sp,
-                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
-                        letterSpacing = 0.sp,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-        // 指示器（r130）：真正采样底下文字的**凸透镜玻璃**。
+        // 铭牌底块（r171.9.45）：暖抬起底，先画在文字之下。
         //
         // 关键三件事（缺一就不是玻璃）：
         //  1. source = segSource —— 采样源是刚录进去的那排字，不是空的舞台纸；
@@ -1207,6 +1172,39 @@ fun UnderlineTabs(
                 // 交代（没有折射、没有影子、没有边），和滑杆的琥珀游标一致。
                 .background(Dv.panelRaised, RoundedCornerShape(glassRadius))
         )
+        // 文字画在铭牌底块之上（r171.9.45）：底块不透明，若后画会盖住选中格的字，
+        // 表现为"拖到哪一格哪一格没字"。先底后字，字永远可见。
+        Row(Modifier.fillMaxWidth().fillMaxHeight().liquidSource(segSource)) {
+            labels.forEachIndexed { i, label ->
+                val sel = i == near
+                val ink by androidx.compose.animation.animateColorAsState(
+                    if (sel) Dv.accentText else Dv.label2,
+                    if (reduceMotion) snap() else spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
+                    label = "segInk$i")
+                Box(
+                    Modifier.weight(1f).fillMaxHeight()
+                        .iosTap(pressDim = 0.55f, haptic = true) { onSelect(i) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label, color = ink,
+                        // [r133] 选中格的字会被凸透镜玻璃放大 —— 真机量到主条放大约
+                        // 20%、小条（色彩/分类，槽只有 30dp 高）放大约 27%，于是
+                        // 「胶片」「原色」「全部」比同排其它字大一圈，三条摆在一起
+                        // 就不协调。两处修正：① 把 refractionHeight 从 10/8dp 降到
+                        // 6/5dp（放大回落到 ~11–14%，凸透镜的弯折/高光/彩边全留着，
+                        // 玻璃效果一点没减）；② 选中格源字减 1sp 抵消剩余放大，视觉
+                        // 上四个字一样大。玻璃层、采样、高光参数一概未动。
+                        // [r148.1] 指示块不再是凸透镜，选中格的字不会被放大，
+                        // 所以不再做 -1sp 的抵消 —— 四个字必须一样大。
+                        fontSize = (if (compact) 11.5f else if (dense) 12.5f else 13f).sp,
+                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                        letterSpacing = 0.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 
