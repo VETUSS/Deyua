@@ -16,6 +16,8 @@ eterna500|Eterna 500|Fujifilm · motion picture|0|0|0
 eternavivid500|Eterna Vivid 500|Fujifilm · motion picture|0|0|0
 f64d|F-64D|Fujifilm · motion picture|0|0|0
 fp4plus125|FP4 Plus|Ilford · B&W negative|1|0|0
+fuji200|Fuji 200|Fujifilm · color negative|0|0|0
+fuji400|Fuji 400|Fujifilm · color negative|0|0|0
 gold200|Gold 200|Kodak · color negative|0|0|0
 hp5plus400|HP5 Plus|Ilford · B&W negative|1|0|0
 infraredcolor|Infrared Color|Creative · spectral infrared|0|1|0

@@ -118,6 +118,37 @@ object FotufilmSelfTest {
         Log.i(TAG, "fotutest FOCUS_DONE ${System.currentTimeMillis() - t0} ms")
     }
 
+    /** r171.9.57：只跑柔光镜 / 乳剂层扩散这一组（全量自测约 10 分钟，定位太慢）。 */
+    fun runCe(ctx: Context) {
+        val src = sampleBitmap()
+        val base = FotufilmCfg()
+        val t0 = System.currentTimeMillis()
+        fun probe(name: String, pre: FotufilmCfg = base, change: (FotufilmCfg) -> FotufilmCfg) {
+            val a = FotufilmEngine.render(ctx, src, pre, 640) ?: return log(name, "RENDER_FAIL_A", FotufilmEngine.lastError)
+            val b = FotufilmEngine.render(ctx, src, change(pre), 640) ?: return log(name, "RENDER_FAIL_B", FotufilmEngine.lastError)
+            log(name, "diff=%.3f".format(diff(a, b, 3)), "")
+            a.recycle(); b.recycle()
+        }
+        for (v in listOf(0.5f, 1.5f, 2.0f, 3.0f)) probe("ce:reach$v") { it.copy(couplerReach = v) }
+        for (v in listOf(0.5f, 1.5f, 2.0f, 3.0f)) probe("ce:rg$v") { it.copy(couplerRG = v) }
+        for (v in listOf(0.5f, 1.5f, 2.0f, 3.0f)) probe("ce:gb$v") { it.copy(couplerGB = v) }
+        for (v in listOf(0.5f, 1.5f, 2.0f, 2.5f, 3.0f)) probe("ce:self$v") { it.copy(couplerSelf = v) }
+        for (v in listOf(0.5f, 1.5f, 2.0f)) probe("ce:couplers$v") { it.copy(couplers = v) }
+        // 四个旋钮同上限的组合（实际使用场景）
+        probe("ce:all2") { it.copy(couplerReach = 2f, couplerRG = 2f, couplerGB = 2f, couplerSelf = 2f) }
+        probe("ce:all3") { it.copy(couplerReach = 3f, couplerRG = 3f, couplerGB = 3f, couplerSelf = 3f) }
+        for (fam in FotoFilmDiffusion.families) {
+            if (fam.id == "none") continue
+            for (g in listOf(0.19f, 0.50f)) {
+                val a = FotufilmEngine.render(ctx, src, base, 640) ?: continue
+                val b = FotufilmEngine.render(ctx, src, base.copy(diffusionFamily = fam.id, diffusionGrade = g), 640) ?: continue
+                log("ce:diff:${fam.id}@$g", "diff=%.3f".format(diff(a, b, 3)), "")
+                a.recycle(); b.recycle()
+            }
+        }
+        Log.i(TAG, "fotutest CE_DONE ${System.currentTimeMillis() - t0} ms")
+    }
+
     private fun iccProbe(ctx: Context, src: Bitmap, base: FotufilmCfg) {
         val iccBmp = FotufilmEngine.render(ctx, src, base, 640)
         if (iccBmp == null) return log("iccProbe", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
@@ -140,6 +171,208 @@ object FotufilmSelfTest {
         val f = java.io.File(ctx.getExternalFilesDir(null), "fotu_icc_probe.jpg")
         val ok = runCatching { f.outputStream().use { it.write(jpeg) } }.isSuccess
         log("iccProbe", "iccSegments=$segs jpegBytes=${jpeg.size} saved=$ok", f.absolutePath)
+    }
+
+    /** r171.9.54：只跑边框，落盘每种边框的成片，便于真机逐张目检。 */
+    fun runFrames(ctx: Context) {
+        val src = sampleBitmap()
+        val base = FotufilmCfg()
+        val dir = java.io.File(ctx.getExternalFilesDir(null), "fotu-frames")
+        dir.mkdirs()
+        val cases = listOf(
+            "none" to base,
+            "film" to base.copy(printFrame = "film"),
+            "film-positive" to base.copy(printFrame = "film-positive"),
+            "slide-mount" to base.copy(printFrame = "slide-mount", filmId = "velvia50", mediumId = "screen"),
+            "paper-4x6" to base.copy(printFrame = "paper-4x6"),
+            "paper-5x7" to base.copy(printFrame = "paper-5x7"),
+            "paper-8x10" to base.copy(printFrame = "paper-8x10"),
+            "paper-5x5" to base.copy(printFrame = "paper-5x5"),
+            "carrier" to base.copy(printFrame = "carrier"),
+            "emulsion" to base.copy(printFrame = "emulsion"),
+            "white-mount" to base.copy(printFrame = "white-mount"),
+            "black-mount" to base.copy(printFrame = "black-mount"),
+            "social-square" to base.copy(printFrame = "social-square"),
+            "social-portrait" to base.copy(printFrame = "social-portrait"),
+            "social-story" to base.copy(printFrame = "social-story"),
+            // r171.9.55：逐片门/片种验收
+            "film-120" to base.copy(printFrame = "film", printFrameGate = "120_6x6"),
+            "film-120-2f" to base.copy(printFrame = "film", printFrameGate = "120_6x6", pfFrames = 2f),
+            "film-super35" to base.copy(printFrame = "film", printFrameGate = "super35", filmId = "vision500t"),
+            "film-16mm" to base.copy(printFrame = "film", printFrameGate = "16mm", filmId = "vision500t"),
+            "film-super8" to base.copy(printFrame = "film", printFrameGate = "super8"),
+            "film-4x5" to base.copy(printFrame = "film", printFrameGate = "4x5", filmId = "fp4plus125"),
+            "film-instaxmini" to base.copy(printFrame = "film", printFrameGate = "instax-mini", filmId = "instaxmini", mediumId = "screen"),
+            "film-instaxwide" to base.copy(printFrame = "film", printFrameGate = "instax-wide", filmId = "instaxwide", mediumId = "screen"),
+            "film-reversal" to base.copy(printFrame = "film", printFrameGate = "135", filmId = "velvia50", mediumId = "screen"),
+            "film-reversal-120" to base.copy(printFrame = "film", printFrameGate = "120_6x6", filmId = "velvia50", mediumId = "screen"),
+            "film-2f" to base.copy(printFrame = "film", printFrameGate = "135", pfFrames = 2f),
+            "film-mfback" to base.copy(printFrame = "film", printFrameGate = "135", pfCamera = "mediumFormatBack"),
+            "film-notext" to base.copy(printFrame = "film", edgeText = false),
+            "film-fx" to base.copy(printFrame = "film", printFrameGate = "120_6x6", pfFx = 0.6f, pfFy = -0.5f),
+            "film-mono" to base.copy(printFrame = "film", filmId = "trix400"),
+        )
+        for ((k, cfg) in cases) {
+            val bmp = FotufilmEngine.render(ctx, src, cfg, 640)
+            if (bmp == null) {
+                log("frame:$k", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+                continue
+            }
+            val f = java.io.File(dir, "$k.jpg")
+            val ok = runCatching { java.io.FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) } }.isSuccess
+            log("frame:$k", "${bmp.width}x${bmp.height} saved=$ok", f.absolutePath)
+            bmp.recycle()
+        }
+        Log.i(TAG, "fotutest FRAMES_DONE")
+    }
+
+    /**
+     * r171.9.56 新增项验收：柔光镜组 / 扫描底片倒相 / fuji200/fuji400 缺失胶片 / 真 16 位 TIFF / 连续显影边框。
+     * 结果落盘到 filesDir/fotu-new，并逐项打 `fotunew ...` 日志。
+     */
+    fun runNew(ctx: Context) {
+        val src = sampleBitmap()
+        val base = FotufilmCfg()
+        val dir = java.io.File(ctx.getExternalFilesDir(null), "fotu-new")
+        dir.mkdirs()
+        fun save(name: String, bmp: Bitmap) {
+            val f = java.io.File(dir, "$name.jpg")
+            val ok = runCatching {
+                java.io.FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 93, it) }
+            }.isSuccess
+            log("new:$name", "${bmp.width}x${bmp.height} saved=$ok", f.absolutePath)
+        }
+        val a = FotufilmEngine.render(ctx, src, base, 640)
+        if (a == null) { log("new:base", "RENDER_FAIL", FotufilmEngine.lastError); return }
+
+        // ---- 柔光镜组 ----
+        for (fam in FotoFilmDiffusion.families) {
+            if (fam.id == "none") continue
+            val c = base.copy(diffusionFamily = fam.id, diffusionGrade = 0.32f)
+            val b = FotufilmEngine.render(ctx, src, c, 640)
+            if (b == null) { log("new:diff:${fam.id}", "RENDER_FAIL", FotufilmEngine.lastError); continue }
+            log("new:diff:${fam.id}", "diff=%.3f".format(diff(a, b, 3)), fam.label)
+            if (fam.id == "pro-mist" || fam.id == "black-glimmerglass") save("diff-${fam.id}", b)
+            b.recycle()
+        }
+        for ((g, lbl) in FotoFilmDiffusion.grades) {
+            val c = base.copy(diffusionFamily = "pro-mist", diffusionGrade = g)
+            val b = FotufilmEngine.render(ctx, src, c, 640)
+            if (b != null) { log("new:grade:$lbl", "diff=%.3f".format(diff(a, b, 3)), ""); b.recycle() }
+        }
+        val diffCfg = base.copy(diffusionFamily = "pro-mist", diffusionGrade = 0.32f)
+        val d0 = FotufilmEngine.render(ctx, src, diffCfg, 640)
+        if (d0 != null) {
+            val b = FotufilmEngine.render(ctx, src, diffCfg.copy(diffusionStrength = 0.5f), 640)
+            if (b != null) { log("new:diffStrength", "diff=%.3f".format(diff(a, b, 3)), ""); b.recycle() }
+            val c = FotufilmEngine.render(ctx, src, diffCfg.copy(diffusionFocal = 100f), 640)
+            if (c != null) { log("new:diffFocal", "diff=%.3f".format(diff(d0, c, 3)), ""); c.recycle() }
+            save("diff-pro-mist-framed", FotufilmEngine.render(ctx, src, diffCfg.copy(printFrame = "film"), 640) ?: d0)
+            d0.recycle()
+        }
+
+        // ---- 扫描底片工作流：先造一张带橙罩的负片（物理上 = 正片倒相） ----
+        val neg = makeNegative(src)
+        save("scan-input-negative", neg)
+        val scanCfg = base.copy(scanNegative = true)
+        val pos = FotufilmEngine.render(ctx, neg, scanCfg, 640)
+        if (pos != null) {
+            log("new:scanNegative", "${pos.width}x${pos.height} diffVsSrc=%.3f".format(diff(src, pos, 7)), "")
+            save("scan-positive", pos)
+            val posFrame = FotufilmEngine.render(ctx, neg, scanCfg.copy(printFrame = "film"), 640)
+            if (posFrame != null) {
+                log("new:scanNegative+film", "${posFrame.width}x${posFrame.height}", ""); save("scan-positive-film", posFrame); posFrame.recycle()
+            }
+            pos.recycle()
+        } else log("new:scanNegative", "RENDER_FAIL", FotufilmEngine.lastError)
+        neg.recycle()
+
+        // ---- 缺失胶片 fuji200 / fuji400 ----
+        for (id in listOf("fuji200", "fuji400")) {
+            val st = FotufilmCatalog.film(id)
+            val c = base.copy(filmId = id)
+            val b = FotufilmEngine.render(ctx, src, c, 640)
+            if (b == null) { log("new:stock:$id", "RENDER_FAIL stockFound=${st != null && st.id == id} ${FotufilmEngine.lastError}", ""); continue }
+            log("new:stock:$id", "name=${st?.name} diffVsPortra=%.3f".format(diff(a, b, 5)) + " media=${FotufilmEngine.mediaFor(id).size}", "")
+            save("stock-$id", b); b.recycle()
+        }
+
+        // ---- 真 16 位：宿主 .tif → sRGB 16 位 → 边框合成 ----
+        val cfg16 = base.copy(printFrame = "film", diffusionFamily = "black-pro-mist", diffusionGrade = 0.19f)
+        val f16 = FotufilmEngine.render16(ctx, src, cfg16, 640)
+        if (f16 == null) {
+            log("new:tiff16", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+        } else {
+            // 统计 16 位码值：真 16 位里大量值不是 257 的倍数（256 级 = 8 位放大）
+            var nonMult = 0; var n = 0
+            val holeW = 320; val holeH = 400 // 中央照片区抽样（640x800 中段）
+            for (y in 200 until 600 step 3) for (x in 160 until 480 step 3) {
+                for (ch in 0..2) {
+                    val v = f16.px[(y * f16.w + x) * 4 + ch].toInt() and 0xFFFF
+                    if (v % 257 != 0) nonMult++
+                    n++
+                }
+            }
+            val tif = java.io.File(dir, "compose-16bit.tif")
+            val ok = runCatching {
+                java.io.FileOutputStream(tif).use { os -> Exporter.tiff16ToStream(f16, null, os) }
+            }.getOrDefault(false)
+            log("new:tiff16", "${f16.w}x${f16.h} non8bit=$nonMult/$n saved=$ok bytes=${tif.length()}", tif.absolutePath)
+            val f16plain = FotufilmEngine.render16(ctx, src, base, 640)
+            if (f16plain != null) {
+                var non2 = 0; var n2 = 0
+                for (y in 200 until 600 step 3) for (x in 160 until 480 step 3) {
+                    for (ch in 0..2) {
+                        val v = f16plain.px[(y * f16plain.w + x) * 4 + ch].toInt() and 0xFFFF
+                        if (v % 257 != 0) non2++
+                        n2++
+                    }
+                }
+                val t2 = java.io.File(dir, "plain-16bit.tif")
+                val ok2 = runCatching { java.io.FileOutputStream(t2).use { os -> Exporter.tiff16ToStream(f16plain, null, os) } }.getOrDefault(false)
+                log("new:tiff16:plain", "${f16plain.w}x${f16plain.h} non8bit=$non2/$n2 saved=$ok2 bytes=${t2.length()}", t2.absolutePath)
+            }
+        }
+
+        // ---- 连续显影边框：film / film-positive 新旧对照落盘 ----
+        for (k in listOf("film", "film-positive")) {
+            val b = FotufilmEngine.render(ctx, src, base.copy(printFrame = k), 640)
+            if (b != null) { save("strip-$k", b); b.recycle() }
+        }
+        a.recycle()
+        Log.i(TAG, "fotunew NEW_DONE")
+    }
+
+    /** 制一张带 C-41 橙罩的负片输入：线性光倒相后套上片基透过色，再编码回 sRGB。 */
+    private fun makeNegative(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        fun dec(c: Int): Float {
+            val v = c / 255f
+            return if (v <= 0.04045f) v / 12.92f else Math.pow(((v + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
+        }
+        fun enc(v: Float): Int {
+            val c = v.coerceIn(0f, 1f)
+            val e = if (c <= 0.0031308f) c * 12.92f else 1.055f * Math.pow(c.toDouble(), 1.0 / 2.4).toFloat() - 0.055f
+            return (e * 255f).coerceIn(0f, 255f).toInt()
+        }
+        // 片基透过率（橙罩）取一个典型 C-41 值：R 高、B 低
+        val baseR = 0.86f; val baseG = 0.56f; val baseB = 0.28f
+        for (i in px.indices) {
+            val p = px[i]
+            val r = dec((p ushr 16) and 0xFF)
+            val g = dec((p ushr 8) and 0xFF)
+            val b = dec(p and 0xFF)
+            // 负片密度 = 高光处最密（透射低）；加片基透过色
+            val nr = baseR * (1f - r) + 0.012f
+            val ng = baseG * (1f - g) + 0.012f
+            val nb = baseB * (1f - b) + 0.012f
+            px[i] = (0xFF shl 24) or (enc(nr) shl 16) or (enc(ng) shl 8) or enc(nb)
+        }
+        out.setPixels(px, 0, w, 0, 0, w, h)
+        return out
     }
 
     fun run(ctx: Context) {
@@ -173,6 +406,75 @@ object FotufilmSelfTest {
         probe("couplers") { it.copy(couplers = 1.5f) }
         probe("gradeLift") { it.copy(gradeLift = 0.4f) }
         probe("gradeGain") { it.copy(gradeGain = 0.4f) }
+        // ---- 分级调色板（三段 × 冷暖 / 绿品 / 明暗，九个配置槽） ----
+        probe("gradeShadowsWarmth") { it.copy(gradeShadowsWarmth = 0.5f) }
+        probe("gradeShadowsTint") { it.copy(gradeShadowsTint = 0.5f) }
+        probe("gradeShadowsLevel") { it.copy(gradeShadowsLevel = 0.5f) }
+        probe("gradeMidtonesWarmth") { it.copy(gradeMidtonesWarmth = 0.5f) }
+        probe("gradeMidtonesTint") { it.copy(gradeMidtonesTint = 0.5f) }
+        probe("gradeMidtonesLevel") { it.copy(gradeMidtonesLevel = 0.5f) }
+        probe("gradeHighlightsWarmth") { it.copy(gradeHighlightsWarmth = 0.5f) }
+        probe("gradeHighlightsTint") { it.copy(gradeHighlightsTint = 0.5f) }
+        probe("gradeHighlightsLevel") { it.copy(gradeHighlightsLevel = 0.5f) }
+        val graded = base.copy(
+            gradeShadowsWarmth = -0.6f, gradeShadowsLevel = 0.3f,
+            gradeMidtonesTint = 0.5f, gradeMidtonesLevel = -0.2f,
+            gradeHighlightsWarmth = 0.5f, gradeHighlightsTint = -0.4f, gradeHighlightsLevel = 0.3f,
+        )
+        probe("gradeEncodedBands", graded) { it.copy(gradeEncoded = true) }
+        probe("gradeLevelsPack", graded) { it.copy(blackPoint = 0.12f, whitePoint = 0.82f) }
+        probe("gradeTrioCombined") { it.copy(gradeMidtonesLevel = 0.4f, gradeShadowsTint = -0.4f, gradeHighlightsWarmth = 0.4f) }
+        // ---- r171.9.61：调色板实时预览（底片 + 查表）与宿主整帧分级逐像素对照 ----
+        run {
+            val lutCfg = graded
+            val baseNG = FotufilmEngine.render(ctx, src, FotoFilmGrade.withoutGrade(lutCfg), 640)
+            val direct = FotufilmEngine.render(ctx, src, lutCfg, 640)
+            if (baseNG != null && direct != null) {
+                val lt0 = System.currentTimeMillis()
+                val live = FotoFilmGrade.applyPreview(baseNG, lutCfg)
+                val lms = System.currentTimeMillis() - lt0
+                if (live != null) {
+                    log("gradeLiveLUT", "diff=%.4f live=%dx%d %dms".format(diff(direct, live, 1), live.width, live.height, lms), "")
+                    live.recycle()
+                } else log("gradeLiveLUT", "NULL", "")
+                baseNG.recycle(); direct.recycle()
+            } else log("gradeLiveLUT", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+            // 编码空间 + 输出色阶
+            val encCfg = graded.copy(gradeEncoded = true, blackPoint = 0.1f, whitePoint = 0.85f)
+            val b2 = FotufilmEngine.render(ctx, src, FotoFilmGrade.withoutGrade(encCfg), 640)
+            val d2 = FotufilmEngine.render(ctx, src, encCfg, 640)
+            if (b2 != null && d2 != null) {
+                val live2 = FotoFilmGrade.applyPreview(b2, encCfg)
+                if (live2 != null) {
+                    log("gradeLiveLUT:encodedLevels", "diff=%.4f".format(diff(d2, live2, 1)), "")
+                    live2.recycle()
+                } else log("gradeLiveLUT:encodedLevels", "NULL", "")
+                b2.recycle(); d2.recycle()
+            } else log("gradeLiveLUT:encodedLevels", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+            // 扫描负片（不经宿主）里的分级
+            val neg = makeNegative(src)
+            val n0 = FotufilmEngine.render(ctx, neg, base.copy(scanNegative = true), 640)
+            val n1 = FotufilmEngine.render(ctx, neg, base.copy(scanNegative = true, gradeMidtonesLevel = 0.4f, gradeShadowsWarmth = 0.4f), 640)
+            if (n0 != null && n1 != null) {
+                log("gradeScanNegative", "diff=%.3f".format(diff(n0, n1, 1)), "")
+                val n0lut = FotoFilmGrade.applyPreview(n0, base.copy(gradeMidtonesLevel = 0.4f, gradeShadowsWarmth = 0.4f))
+                if (n0lut != null) {
+                    log("gradeScanNegative:lut", "diff=%.4f".format(diff(n1, n0lut, 1)), "")
+                    n0lut.recycle()
+                } else log("gradeScanNegative:lut", "NULL", "")
+                n0.recycle(); n1.recycle()
+            } else log("gradeScanNegative", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+            neg.recycle()
+            // 引擎一 Layer2 三段调色板（与引擎二同式）
+            val g1 = Layer2.Cfg(gShW = 0.4f, gShL = 0.3f, gMdT = 0.5f, gMdL = -0.2f, gHiW = -0.5f, gHiT = 0.4f)
+            val t1 = System.currentTimeMillis()
+            val o1 = Layer2.apply(src, g1)
+            log("layer2Grade", "diff=%.3f %dms %dx%d touched=%s".format(
+                diff(src, o1, 1), System.currentTimeMillis() - t1, o1.width, o1.height, g1.touched(5).toString()), "")
+            // 中性时必须 isIdentity（零开销）且 JSON 往返保留字段
+            val g1rt = Layer2.Cfg.fromJson(g1.toJson())
+            log("layer2Grade:roundtrip", "equal=${g1rt == g1} neutralId=${Layer2.Cfg().isIdentity} activeId=${g1.isIdentity}", "")
+        }
         // ---- 冲洗 ----
         probe("preflash") { it.copy(preflash = 0.12f) }
         probe("expiredYears") { it.copy(expiredYears = 8f) }
@@ -193,10 +495,15 @@ object FotufilmSelfTest {
         // ---- 光晕 ----
         probe("halation") { it.copy(halation = 2.0f) }
         probe("halationColour") { it.copy(halationColour = 0.6f) }
-        probe("couplerReach") { it.copy(couplerReach = 1.8f) }
-        probe("couplerRG") { it.copy(couplerRG = 1.8f) }
-        probe("couplerGB") { it.copy(couplerGB = 1.8f) }
-        probe("couplerSelf") { it.copy(couplerSelf = 1.8f) }
+        // r171.9.57：乳剂层扩散改为 v² 映射 + 抑制强度联动，按面板真实档位抽测
+        probe("couplerReach0.5") { it.copy(couplerReach = 0.5f) }
+        probe("couplerReach1.5") { it.copy(couplerReach = 1.5f) }
+        probe("couplerReach2") { it.copy(couplerReach = 2.0f) }
+        probe("couplerReach3") { it.copy(couplerReach = 3.0f) }
+        probe("couplerRG2") { it.copy(couplerRG = 2.0f) }
+        probe("couplerGB2") { it.copy(couplerGB = 2.0f) }
+        probe("couplerSelf0.5") { it.copy(couplerSelf = 0.5f) }
+        probe("couplerSelf2") { it.copy(couplerSelf = 2.0f) }
         // ---- 镜头 ----
         probe("fringe") { it.copy(fringe = 0.6f) }
         probe("fringeRadius") { it.copy(fringe = 0.6f, fringeRadius = 240f) }
@@ -303,6 +610,52 @@ object FotufilmSelfTest {
         for (k in kinds) {
             probe("pf:$k") { it.copy(printFrame = k) }
         }
+        // ---- r171.9.60：白平衡 / 光源照度 / Wratten / 片幅 / 几何 / 选区 / 扫描扩展 / 自动影调 ----
+        probe("wbKelvin") { it.copy(wbKelvin = 3200f) }
+        probe("wbTint") { it.copy(wbTint = 40f) }
+        probe("sceneLight@tungsten") { it.copy(sceneLight = "tungsten3200") }
+        probe("sceneLight@custom") { it.copy(sceneLight = "custom", sceneKelvin = 4000f) }
+        probe("wbStackWarmthTint") { it.copy(wbKelvin = 5000f, warmth = 0.3f, tint = 0.2f) }
+        for (f in FotoFilmBalance.FILTERS) probe("wratten:${f.id}") { it.copy(wrattenFilter = f.id) }
+        probe("filmFormat:135") { it.copy(filmFormat = "135") }
+        probe("filmFormat:120_6x6") { it.copy(filmFormat = "120_6x6") }
+        probe("filmFormat:16mm") { it.copy(filmFormat = "16mm") }
+        probe("geoRotate90") { it.copy(geoRotate = 90) }
+        probe("geoFlipH") { it.copy(geoFlipH = true) }
+        probe("geoFlipV") { it.copy(geoFlipV = true) }
+        probe("geoStraighten5") { it.copy(geoStraighten = 5f) }
+        probe("geoPerspV") { it.copy(geoPerspV = 0.5f) }
+        probe("geoPerspH") { it.copy(geoPerspH = 0.5f) }
+        probe("sel:colourEv") { it.copy(selOn = true, selU = 0.25f, selV = 0.30f, selEv = -0.8f) }
+        probe("sel:lightShadows") { it.copy(selOn = true, selKind = "light", selU = 0.5f, selV = 0.2f, selShadows = 0.6f) }
+        probe("sel:rangeTight") { it.copy(selOn = true, selEv = -0.8f, selRange = 0.06f) }
+        probe("sel:softHard") { it.copy(selOn = true, selEv = -0.8f, selSoft = 0.1f) }
+        probe("sel:noop") { it.copy(selOn = true) }
+        val scanB = base.copy(scanNegative = true)
+        probe("scanContrast", scanB) { it.copy(scanContrast = 1.1f) }
+        probe("scanLight@halogen", scanB) { it.copy(scanLight = "halogen") }
+        probe("scanNeutralize", scanB) { it.copy(scanNeutralize = 1f) }
+        probe("scanTrimLow", scanB) { it.copy(scanTrimLow = 0.3f) }
+        probe("scanTrimHigh", scanB) { it.copy(scanTrimHigh = 0.3f) }
+        // 16 位路径的选区合成（render16 走 composite16）
+        val f16a = FotufilmEngine.render16(ctx, src, base, 640)
+        val f16b = FotufilmEngine.render16(ctx, src, base.copy(selOn = true, selU = 0.25f, selV = 0.30f, selEv = -0.8f), 640)
+        if (f16a != null && f16b != null) {
+            var sum = 0L; var n = 0
+            var i = 0
+            val step = 4 * 17
+            while (i + 2 < f16a.px.size) {
+                for (ch in 0..2) {
+                    sum += kotlin.math.abs((f16a.px[i + ch].toInt() and 0xFFFF) - (f16b.px[i + ch].toInt() and 0xFFFF)).toLong()
+                    n++
+                }
+                i += step
+            }
+            log("sel16bit", "diff16=%.1f".format(if (n == 0) 0f else sum.toFloat() / n), "")
+        } else log("sel16bit", "RENDER_FAIL", FotufilmEngine.lastError ?: "")
+        val fit = FotoFilmAutoAdjust.fit(ctx, src, base, 480)
+        log("autoAdjust", "ok=${fit.ok} ev=%.2f hi=%.2f sh=%.2f med=%.3f->%.3f p02=%.3f p98=%.3f".format(
+            fit.ev, fit.highlights, fit.shadows, fit.medianBefore, fit.medianAfter, fit.p02, fit.p98), fit.note)
         // ---- r171.9.40：ICC 段验证（导出字节落盘，adb pull 后用 PIL 解析）----
         val iccBmp = FotufilmEngine.render(ctx, src, base, 640)
         if (iccBmp == null) {

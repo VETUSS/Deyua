@@ -98,7 +98,9 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.snapshotFlow
 
 // 全局渲染互斥锁：主预览渲染与缩略图渲染共享同一 Vulkan GPU，
 // 必须串行执行，否则并发 setParams/renderToBitmap 会互相抢占导致 10 倍降速
@@ -608,6 +610,16 @@ class MainActivity : ComponentActivity() {
         if (intent?.hasExtra("fotufocus") == true) {
             Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.runFocus(applicationContext) } }.start()
         }
+        if (intent?.hasExtra("fotuframe") == true) {
+            Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.runFrames(applicationContext) } }.start()
+        }
+        if (intent?.hasExtra("fotunew") == true) {
+            Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.runNew(applicationContext) } }.start()
+        }
+        // [r171.9.57] 只跑柔光镜 / 乳剂层扩散（约 1 分钟）
+        if (intent?.hasExtra("fotuce") == true) {
+            Thread { kotlinx.coroutines.runBlocking { FotufilmSelfTest.runCe(applicationContext) } }.start()
+        }
         setContent {
             // [r171.9.8] 主界面系统栏跟随明/夜主题（原来从没设过，永远是黑色，
             // 明亮主题下顶部那条黑栏和米白界面接不上）。
@@ -901,6 +913,8 @@ fun SpektraScreen(
         mutableStateOf(ctx.getSharedPreferences("lab_prefs", Context.MODE_PRIVATE)
             .getBoolean("resetOnImport", true))
     }
+    // [r171.9.56] 启动是否恢复上次所用引擎；关 = 每次启动都进 Deyva 引擎。
+    var rememberEngine by remember { mutableStateOf(EngineKind.rememberEnabled(ctx)) }
     // 片边上是否印字（胶片厂商的边码）。留个开关：
     // ① 有人就喜欢只有边、没有字；② 排查时可一键回到"完全不印字"的行为对照。
     var overscanEdgeText by remember { mutableStateOf(true) }
@@ -1149,6 +1163,41 @@ fun SpektraScreen(
     // 不给源片留下引用就只能瞎编文件名、也拿不到相机/镜头/曝光 —— 这两项都在导入时记一次。
     var srcName by remember { mutableStateOf("IMG") }
     var srcUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    // [r171.9.60] FotoFilm 自动影调：用小样探针拟合曝光/高光/阴影，结果一次性写回 cfg（一步历史）。
+    var fotuAutoBusy by remember { mutableStateOf(false) }
+    var fotuAutoNote by remember { mutableStateOf<String?>(null) }
+    val fotuAutoScope = rememberCoroutineScope()
+    fun fotuAutoAdjust() {
+        if (fotuAutoBusy) return
+        if (engineKind != EngineKind.FOTU) return
+        val uri = srcUri
+        if (uri == null) { fotuAutoNote = "还没有照片，先导入一张"; return }
+        val base = fotuCfg
+        fotuAutoBusy = true
+        fotuAutoNote = "正在用小样拟合曝光、高光与阴影…"
+        fotuAutoScope.launch {
+            val fit = withContext(Dispatchers.IO) {
+                val small = decodeFotuSource(ctx, uri, maxEdge = 480)
+                if (small == null) null else try {
+                    FotoFilmAutoAdjust.fit(ctx, small, base, 480)
+                } finally { small.recycle() }
+            }
+            if (fit == null) {
+                fotuAutoNote = "自动影调失败：读不到源图"
+            } else if (!fit.ok) {
+                fotuAutoNote = "自动影调失败：${fit.note}"
+            } else {
+                fotuCfg = fotuCfg.copy(exposureEv = fit.ev, highlights = fit.highlights, shadows = fit.shadows)
+                fotuCommit()
+                fotuAutoNote = "已套用 · ${fit.note}（中位 " +
+                    "%.2f→%.2f".format(java.util.Locale.US, fit.medianBefore, fit.medianAfter) + "）"
+                Diagnostics.log("fotu", "auto-adjust ${fit.note} med=" +
+                    "%.3f->%.3f".format(java.util.Locale.US, fit.medianBefore, fit.medianAfter) +
+                    " p02=${"%.3f".format(java.util.Locale.US, fit.p02)} p98=${"%.3f".format(java.util.Locale.US, fit.p98)}")
+            }
+            fotuAutoBusy = false
+        }
+    }
 
     // [r11·第0批] 上一次成功渲染用的 delta。用它判断「这次是不是只改了 PRINT 层」：
     // 是则走 spk_reprint 复用负片缓存（免重冲，切相纸从数秒降到毫秒级）。
@@ -3190,28 +3239,63 @@ fun SpektraScreen(
     // 曝光/光源是**胶片之前**的事，再叠一层曲线就是第二套冲洗。
     // 所以这里直接把源图按档案帧冲一遍，再缩到屏幕尺寸当预览。
     //
-    // 烧钱的地方：档案帧固定 4000×3000，任何一次参数变化都是整帧 CPU 冲洗
-    // （约 1–2 s）。所以拖动时用 280 ms 防抖，只冲松手后的那一次。
-    LaunchedEffect(engineKind, fotuCfg, srcUri, previewBase) {
+    // [r171.9.61] 调色板实时预览：把「底片」和「分级」拆成两条线。
+    //   ① 底片：三段调色以外的参数变化 → 宿主冲一张**去掉分级**的成片（fotuBasePreview）。
+    //      源图按 uri 缓存，不再每次参数变化都重解一遍。
+    //   ② 分级：调色板只动那九个数 → 不碰宿主，在底片上查 3×256 查找表（分段是逐通道
+    //      一维函数，与宿主 pow 同式）。1280 长边一帧约十几毫秒，拖到哪亮到哪。
+    //   ③ 精确：分层之后还会叠东西（胶片强度 / 边框 / 片边 / 日期 / 水印 / 选区）时，
+    //      松手 240 ms 后由宿主重冲一枚精确成片盖回来；纯画面（最常见）查表即精确。
+    val fotuBaseCfg = remember(fotuCfg) { FotoFilmGrade.withoutGrade(fotuCfg) }
+    val fotuGradePacked = remember(fotuCfg) { FotoFilmGrade.packed(fotuCfg)?.toList() }
+    val fotuGradeEncoded = fotuCfg.gradeEncoded
+    var fotuBasePreview by remember { mutableStateOf<Bitmap?>(null) }
+    var fotuPreviewRev by remember { mutableIntStateOf(0) }
+    var fotuSrcCache by remember { mutableStateOf<Bitmap?>(null) }
+    var fotuSrcCacheUri by remember { mutableStateOf<Uri?>(null) }
+    val fotuGradeWork = remember { arrayOfNulls<Bitmap>(1) }
+    val fotuGradeToken = remember { java.util.concurrent.atomic.AtomicReference<Any?>(null) }
+
+    // ① 底片：非分级参数（或换图）→ 宿主出图。去掉了分级，所以拖调色板不会进这里。
+    LaunchedEffect(engineKind, fotuBaseCfg, srcUri, previewBase) {
         if (engineKind != EngineKind.FOTU) return@LaunchedEffect
-        val uri = srcUri ?: run { preview = null; toneHist = null; return@LaunchedEffect }
-        delay(280)
+        val uri = srcUri ?: run {
+            fotuBasePreview = null
+            preview = null
+            toneHist = null
+            return@LaunchedEffect
+        }
+        delay(160)
         status = "FotoFilm 正在冲洗…"
-        val src = withContext(Dispatchers.IO) { decodeFotuSource(ctx, uri, maxEdge = 1600) }
+        val src = withContext(Dispatchers.IO) {
+            val cached = fotuSrcCache
+            if (cached != null && !cached.isRecycled && fotuSrcCacheUri == uri) cached
+            else {
+                val fresh = decodeFotuSource(ctx, uri, maxEdge = 1600)
+                if (fresh != null) {
+                    if (cached != null && cached !== previewBase && cached !== preview && !cached.isRecycled) {
+                        runCatching { cached.recycle() }
+                    }
+                    fotuSrcCache = fresh
+                    fotuSrcCacheUri = uri
+                }
+                fresh
+            }
+        }
         if (src == null) {
             status = "FotoFilm：读不到这张图"
             return@LaunchedEffect
         }
         val t0 = System.currentTimeMillis()
         // 预览只要长边 1600：宿主直接按 maxEdge 输出，不用把 4000×3000 整帧读进堆再缩。
-        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, fotuCfg, 1600) }
+        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, fotuBaseCfg, 1600) }
         if (out == null) {
             status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
             Diagnostics.log("fotu", "预览失败：${FotufilmEngine.lastError}")
             return@LaunchedEffect
         }
-        Diagnostics.log("fotu", "预览 ${out.width}x${out.height} 用 ${System.currentTimeMillis() - t0} ms 胶片=${fotuCfg.filmId}")
-        preview = withContext(Dispatchers.Default) {
+        Diagnostics.log("fotu", "预览 ${out.width}x${out.height} 用 ${System.currentTimeMillis() - t0} ms 胶片=${fotuBaseCfg.filmId}")
+        val base = withContext(Dispatchers.Default) {
             val b = out
             val s = minOf(1f, 1400f / maxOf(b.width, b.height))
             if (s < 1f) {
@@ -3220,58 +3304,110 @@ fun SpektraScreen(
                 small
             } else b
         }
-        if (src !== previewBase) src.recycle()
+        fotuBasePreview = base
         status = "FotoFilm · " + (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)
     }
 
-    LaunchedEffect(previewBase, tone, renderRaw, toneSettle, engineKind) {
+    // ② 分级：九个数一变立刻在底片上查表（无防抖），拖动期间每帧十几毫秒。
+    LaunchedEffect(engineKind, fotuBasePreview, fotuGradePacked, fotuGradeEncoded) {
+        if (engineKind != EngineKind.FOTU) return@LaunchedEffect
+        val base = fotuBasePreview ?: return@LaunchedEffect
+        if (fotuGradePacked == null) {
+            preview = base
+            fotuPreviewRev++
+            return@LaunchedEffect
+        }
+        val token = Any()
+        fotuGradeToken.set(token)
+        val cfgSnap = fotuCfg
+        val res = withContext(Dispatchers.Default) {
+            val out = FotoFilmGrade.applyPreview(base, cfgSnap, fotuGradeWork[0]) {
+                fotuGradeToken.get() !== token
+            }
+            if (out != null) fotuGradeWork[0] = out
+            out
+        }
+        if (res == null || fotuGradeToken.get() !== token) return@LaunchedEffect
+        preview = res
+        fotuPreviewRev++
+    }
+
+    // ③ 精确：分级之后再叠了东西（强度 / 边框 / 片边 / 日期 / 水印 / 选区）时，
+    //    松手后由宿主整帧重冲一枚带分级的成片盖回；拖的过程先看查表近似。
+    LaunchedEffect(engineKind, fotuCfg, srcUri, previewBase) {
+        if (engineKind != EngineKind.FOTU) return@LaunchedEffect
+        if (FotoFilmGrade.isNeutral(fotuCfg) || FotoFilmGrade.plainOutput(fotuCfg)) return@LaunchedEffect
+        val uri = srcUri ?: return@LaunchedEffect
+        delay(240)
+        val cfgSnap = fotuCfg
+        val src = withContext(Dispatchers.IO) {
+            val cached = fotuSrcCache
+            if (cached != null && !cached.isRecycled && fotuSrcCacheUri == uri) cached
+            else decodeFotuSource(ctx, uri, maxEdge = 1600)
+        } ?: return@LaunchedEffect
+        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, cfgSnap, 1600) }
+        if (out == null) return@LaunchedEffect
+        val res = withContext(Dispatchers.Default) {
+            val s = minOf(1f, 1400f / maxOf(out.width, out.height))
+            if (s < 1f) {
+                val small = Bitmap.createScaledBitmap(out, (out.width * s).toInt(), (out.height * s).toInt(), true)
+                out.recycle()
+                small
+            } else out
+        }
+        if (fotuCfg != cfgSnap) { res.recycle(); return@LaunchedEffect }
+        preview = res
+        fotuPreviewRev++
+        status = "FotoFilm · " + (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)
+    }
+
+    LaunchedEffect(previewBase, renderRaw, toneSettle, engineKind) {
         // FotoFilm 有自己的一条画布链（下面那个 effect），这一条不能抢：
         // 否则每次参数变化它都会把 preview 覆盖回 Deyva 的那一帧。
         if (engineKind == EngineKind.FOTU) return@LaunchedEffect
         val base = previewBase
         if (base == null) { preview = null; toneHist = null; return@LaunchedEffect }
-        // 先把令牌换成自己：上一帧如果还在算，它下一次检查就会退出。
-        // 放在 delay 之前是有意的 —— 拖动时这一轮很可能在 16 ms 内就被下一轮取代，
-        // 若等到 delay 之后才换令牌，上一帧就白白多算了一整帧。
-        val me = Any()
-        toneToken.set(me)
-        delay(16)
-        if (tone.isIdentity) {
-            preview = base
-            toneHist = withContext(Dispatchers.Default) { Layer2.histogram(base) }
-            // 回到"没调色"就等于回到了 8 bit 原图的零成本路径，降档状态要一起清掉，
-            // 否则下次刚拖第一下就出半分辨率，看着像坏了
-            toneFast = false
-            return@LaunchedEffect
+        // [r171.9.62] 连续拖动的实时性：原先 tone 是 effect 的 key，每 16 ms 一个新参数
+        // 就重启协程并立刻换令牌，上一轮还没算完就被判过期 —— 拖动期间画面冻住，松手才跳。
+        // 现在改成一条常驻 collect：一轮算完再去取最新参数（conflate 合并中间态），
+        // 因此拖动中也能持续出帧；只有底片/引擎/松手信号变化才重建这条链。
+        snapshotFlow { tone }.conflate().collect { toneNow ->
+            val me = Any()
+            toneToken.set(me)
+            delay(16)
+            if (toneNow.isIdentity) {
+                preview = base
+                toneHist = withContext(Dispatchers.Default) { Layer2.histogram(base) }
+                // 回到"没调色"就等于回到了 8 bit 原图的零成本路径，降档状态要一起清掉，
+                // 否则下次刚拖第一下就出半分辨率，看着像坏了
+                toneFast = false
+                return@collect
+            }
+            // 松手那一轮强制全分辨率；其余时候沿用上一帧的实测结论
+            val forceFull = toneSettleReq
+            toneSettleReq = false
+            val step = if (toneFast && !forceFull) 2 else 1
+            val raw = renderRaw
+            val t0 = System.nanoTime()
+            val r: Pair<Bitmap, Layer2.Hist>? = withContext(Dispatchers.Default) {
+                // 16 bit 优先；帧对不上（换图、渲染失败、自愈换了 session）就退回 8 bit。
+                val out = if (raw != null && raw.w == base.width && raw.h == base.height)
+                    Layer2.apply16(raw.px, raw.w, raw.h, toneNow, step) { toneToken.get() !== me }
+                else null
+                // 只有底片/引擎变了才会过期；参数更新已被 conflate 合并，不会白算。
+                if (out == null && toneToken.get() !== me) return@withContext null
+                val b = out ?: Layer2.apply(base, toneNow)
+                b to Layer2.histogram(b)
+            }
+            if (r == null) return@collect          // 过期帧：不更新画面，也不动降档状态
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            toneMs.set(ms)
+            preview = r.first
+            toneHist = r.second
+            // 迟滞：慢才降、明显快了才升，避免在阈值附近来回跳（每跳一次画面清晰度都会变）
+            if (step == 1 && ms > 26) toneFast = true
+            else if (step == 2 && ms < 12) toneFast = false
         }
-        // 松手那一轮强制全分辨率；其余时候沿用上一帧的实测结论
-        val forceFull = toneSettleReq
-        toneSettleReq = false
-        val step = if (toneFast && !forceFull) 2 else 1
-        val raw = renderRaw
-        val t0 = System.nanoTime()
-        val r: Pair<Bitmap, Layer2.Hist>? = withContext(Dispatchers.Default) {
-            // 16 bit 优先；帧对不上（换图、渲染失败、自愈换了 session）就退回 8 bit。
-            // 退回时画面仍然正确，只是大幅曲线会重新出现色阶断层 —— 宁可这样也不要
-            // 拿上一张图的像素去调这一张。
-            val out = if (raw != null && raw.w == base.width && raw.h == base.height)
-                Layer2.apply16(raw.px, raw.w, raw.h, tone, step) { toneToken.get() !== me }
-            else null
-            // apply16 交白卷有两种原因：① 没有 16 bit 帧（要退回 8 bit）；② 这一帧已经
-            // 过期（被新参数取代）。后者绝不能再拿 8 bit 重算一遍 —— 那正是"越拖越卡"，
-            // 而且算出来的东西马上就要被下一帧覆盖。直接作废，画面停在上一帧。
-            if (out == null && toneToken.get() !== me) return@withContext null
-            val b = out ?: Layer2.apply(base, tone)
-            b to Layer2.histogram(b)
-        }
-        if (r == null) return@LaunchedEffect     // 过期帧：不更新画面，也不动降档状态
-        val ms = (System.nanoTime() - t0) / 1_000_000
-        toneMs.set(ms)
-        preview = r.first
-        toneHist = r.second
-        // 迟滞：慢才降、明显快了才升，避免在阈值附近来回跳（每跳一次画面清晰度都会变）
-        if (step == 1 && ms > 26) toneFast = true
-        else if (step == 2 && ms < 12) toneFast = false
     }
 
     // ---- 真 HDR 预览（r149.8）----
@@ -3856,7 +3992,25 @@ fun SpektraScreen(
                                     .clip(RoundedCornerShape(photoR)),
                             ) {
                                 Image(bmp.asImageBitmap(), "预览", Modifier.fillMaxSize()
-                                    .graphicsLayer { alpha = develop.value },
+                                    .graphicsLayer {
+                                        alpha = develop.value
+                                        // 调色板实时预览复用了同一张底片位图（像素原地改写）：
+                                        // 读一下版本号，让这一层随每帧失效重画。
+                                        if (fotuPreviewRev >= 0) Unit
+                                    }
+                                    .pointerInput(engineKind, fotuCfg.selOn) {
+                                        if (engineKind == EngineKind.FOTU && fotuCfg.selOn) {
+                                            detectTapGestures { p ->
+                                                if (size.width > 0 && size.height > 0) {
+                                                    fotuCfg = fotuCfg.copy(
+                                                        selU = (p.x / size.width).coerceIn(0f, 1f),
+                                                        selV = (p.y / size.height).coerceIn(0f, 1f),
+                                                    )
+                                                    fotuCommit()
+                                                }
+                                            }
+                                        }
+                                    },
                                     contentScale = ContentScale.FillBounds,
                                     colorFilter = if (showOriginal) null else evFilter)
                             }
@@ -4627,6 +4781,9 @@ fun SpektraScreen(
                         onCommit = { fotuCommit() },
                         modifier = Modifier.fillMaxWidth(),
                         scrollState = fotuScroll,
+                        onAutoAdjust = { fotuAutoAdjust() },
+                        autoAdjustBusy = fotuAutoBusy,
+                        autoAdjustNote = fotuAutoNote,
                     )
                 }
             }
@@ -4655,6 +4812,21 @@ fun SpektraScreen(
                                 showMore = false
                                 showDonateSheet = true
                             }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionCell(
+                                "记住上次引擎 · " + (if (rememberEngine) "开" else "关"),
+                                if (rememberEngine) "关后每次启动回到 Deyva 引擎"
+                                else "开后启动恢复上次所用引擎",
+                            ) {
+                                rememberEngine = !rememberEngine
+                                EngineKind.setRemember(ctx, rememberEngine)
+                                status = if (rememberEngine) "已开启记忆：启动恢复上次引擎"
+                                else "已关闭记忆：下次启动进 Deyva 引擎"
+                            }
+                            EmptyCell()
                         }
                         SheetGroup("输出", 1)
                         Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
@@ -4784,34 +4956,47 @@ fun SpektraScreen(
                     status = "导出失败：读不到源图"
                     return@launch
                 }
-                val out = withContext(Dispatchers.Default) {
-                    FotufilmEngine.render(ctx, bmp, fotuCfg)
-                }
-                if (out == null) {
-                    fotuExporting = false
-                    status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
-                    return@launch
-                }
-                // [r171.9.39] 对齐上游 fotufilm 的写出能力：JPEG（Display P3，q98）
-                // 与 16 位 TIFF。上游没有 PNG 写路径，分辨率固定按原图、色域由格式决定。
-                val fmt = when (fotuFmt) {
-                    1 -> ExportFormat.TIFF
-                    else -> ExportFormat.JPEG
-                }
-                val colorSpace = if (fotuFmt == 0) "Display P3" else "sRGB"
+                // [r171.9.56] TIFF 走真 16 位链路：宿主直接写 16 位线性 P3 TIFF，
+                // 读回转 sRGB 16 位，边框/日期/SPTV 只覆盖被图层动过的像素。
                 val filmName = FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                     .format(java.util.Date())
                 val name = "DeyvaFoto_${filmName.replace(" ", "")}_$stamp"
                 val meta = "引擎: FotoFilm · 胶片: $filmName · 介质: " +
                     FotufilmEngine.mediumLabel(fotuCfg.mediumId)
-                val (ok, ext) = withContext(Dispatchers.IO) {
-                    Exporter.encodeAndSave(ctx, out, fmt, colorSpace, 98, true, name, meta)
+                if (fotuFmt == 1) {
+                    val f16 = withContext(Dispatchers.Default) {
+                        FotufilmEngine.render16(ctx, bmp, fotuCfg)
+                    }
+                    if (f16 == null) {
+                        fotuExporting = false
+                        status = "FotoFilm 16 位失败：" + (FotufilmEngine.lastError ?: "未知原因")
+                        return@launch
+                    }
+                    val ok = withContext(Dispatchers.IO) {
+                        Exporter.saveTiff16(ctx, f16, true, name)
+                    }
+                    fotuExporting = false
+                    showFotuExport = false
+                    status = if (ok) "已导出 ${f16.w}×${f16.h}（TIFF · 真 16 位）" else "导出失败"
+                    Diagnostics.log("fotu", "export16 ok=$ok ${f16.w}x${f16.h} frame=${fotuCfg.printFrame} diff=${fotuCfg.diffusionFamily}")
+                } else {
+                    val out = withContext(Dispatchers.Default) {
+                        FotufilmEngine.render(ctx, bmp, fotuCfg)
+                    }
+                    if (out == null) {
+                        fotuExporting = false
+                        status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
+                        return@launch
+                    }
+                    val (ok, ext) = withContext(Dispatchers.IO) {
+                        Exporter.encodeAndSave(ctx, out, ExportFormat.JPEG, "Display P3", 98, true, name, meta)
+                    }
+                    fotuExporting = false
+                    showFotuExport = false
+                    status = if (ok) "已导出 ${out.width}×${out.height}（$ext）" else "导出失败"
+                    Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height}")
                 }
-                fotuExporting = false
-                showFotuExport = false
-                status = if (ok) "已导出 ${out.width}×${out.height}（$ext）" else "导出失败"
-                Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height}")
             }
         }
         DvSheet("导出 · FotoFilm", meta = (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId),

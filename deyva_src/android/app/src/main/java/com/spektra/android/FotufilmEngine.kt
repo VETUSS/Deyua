@@ -221,16 +221,38 @@ object FotufilmEngine {
             add("fr:", f4(cfg.fringe))
             add("frr:", String.format(java.util.Locale.US, "%.1f", cfg.fringeRadius))
         }
-        if (abs(cfg.couplerReach - 1f) > 1e-4f) add("cr:", f4(cfg.couplerReach))
-        if (abs(cfg.couplerRG - 1f) > 1e-4f) add("crg:", f4(cfg.couplerRG))
-        if (abs(cfg.couplerGB - 1f) > 1e-4f) add("cgb:", f4(cfg.couplerGB))
-        if (abs(cfg.couplerSelf - 1f) > 1e-4f) add("cs:", f4(cfg.couplerSelf))
-        if (cfg.blackPoint > 1e-4f) add("bp:", f4(cfg.blackPoint))
-        if (cfg.whitePoint < 0.9999f) add("wp:", f4(cfg.whitePoint))
+        // ---- 乳剂层扩散（r171.9.57）----
+        // 宿主 coupler_matrix 的 reach 是「跨层透过率的 1/reach 次方」：1 附近一档只牵动
+        // 交叉项，实测 diff 仅 1.5–2.3/255，肉眼读不出来。这里把 UI 0..3 映射为 host
+        // reach = v²（2→4、3→9、0 封死层间），让每个旋钮的整段行程都有量。
+        // 「整体抑制」倍率（mul:58/59 + warp 表）只由「层间抑制」的 couplers 与四个扩散
+        // 旋钮的综合偏离 boost 相乘，并**封顶 1.45**：实测倍率再往上走会指数放大
+        // （全 2.0 时 1.7 → diff 15、上限 2.4 → diff 105，整幅漂白）；封顶 1.45 后
+        // 单旋钮满程仍有 7–9/255 的可见量，四个一起推到顶也只是「很重」。
+        val reachDelta = (cfg.couplerReach - 1f) + 0.55f * ((cfg.couplerRG - 1f) + (cfg.couplerGB - 1f))
+        val boost = (1f + 0.55f * reachDelta + 0.22f * (cfg.couplerSelf - 1f)).coerceIn(0.25f, 2.6f)
+        fun sq(v: Float) = (v * v).coerceIn(0f, 12f)
+        // 边缘对比（selfScale 直接乘在抑制矩阵对角上）比 reach 敏感得多：平方到 4 时
+        // 实测整幅漂白（diff 75/255）。所以只在下压用平方（0.5→0.25，diff≈2），
+        // 上压改线性并封顶 2.8（2.0→2.0，3.0→2.8）。
+        fun selfMap(v: Float) = if (v <= 1f) (v * v).coerceIn(0f, 1f) else v.coerceAtMost(2.8f)
+        if (abs(cfg.couplerReach - 1f) > 1e-4f) add("cr:", f4(sq(cfg.couplerReach)))
+        if (abs(cfg.couplerRG - 1f) > 1e-4f) add("crg:", f4(sq(cfg.couplerRG)))
+        if (abs(cfg.couplerGB - 1f) > 1e-4f) add("cgb:", f4(sq(cfg.couplerGB)))
+        if (abs(cfg.couplerSelf - 1f) > 1e-4f) add("cs:", f4(selfMap(cfg.couplerSelf)))
+        // 三段式调色（上游 ColorGrade）：三档冷暖/绿品/明暗 + 输出色阶在本地算成宿主
+        // 九个核槽（470 起 lift/gain/invGamma）。宿主只认打包值，所以不再发旧的
+        // bp:/wp:，也不再用 grade-lift / grade-gain 两个 CLI 旋钮（由本打包接管）。
+        val grade = FotoFilmGrade.packed(cfg)
+        if (grade != null) {
+            fun f6(x: Float) = String.format(java.util.Locale.US, "%.6f", x)
+            for (i in 0 until 9) add("${470 + i}=", f6(grade[i]))
+        }
         if (cfg.printerPreflash > 1e-5f) add("ppf:", String.format(java.util.Locale.US, "%.5f", cfg.printerPreflash))
-        if (abs(cfg.couplers - 1f) > 1e-4f) {
-            val cs = if (cfg.couplers <= 1f) cfg.couplers else 2f - 1f / cfg.couplers
-            add("mul:58=", f4(cs)); add("mul:59=", f4(cs)); add("mulrange:66-449=", f4(cs))
+        val cpl = if (cfg.couplers <= 1f) cfg.couplers else 2f - 1f / cfg.couplers
+        val totalScale = (cpl * boost).coerceIn(0f, 1.45f)
+        if (abs(totalScale - 1f) > 1e-3f) {
+            add("mul:58=", f4(totalScale)); add("mul:59=", f4(totalScale)); add("mulrange:66-449=", f4(totalScale))
         }
         if (cfg.halationColour > 1e-4f) add("hc:", f4(cfg.halationColour))
         if (abs(cfg.halation - 1f) > 1e-4f) for (i in 0..2) add("physmul:halationSigmaMM_$i=", f4(cfg.halation))
@@ -239,6 +261,13 @@ object FotufilmEngine {
         if (cfg.printCorrection > 1e-4f) add("pc:", f4(cfg.printCorrection))
         if (!cfg.localTone) p.add("lct:0")
         if (cfg.gradeEncoded) add("gsc:", "1")
+        // r171.9.60 白平衡：上游 whiteBalanceGains（色温/色调）+ 光源照度倒账 + 旧冷暖/色调细调，
+        // 直接写 450–452 槽（白平衡三通道增益）。不再经 --warmth/--tint 传（两者已并入总增益）。
+        val wbGains = FotoFilmBalance.totalGains(cfg)
+        if (wbGains != null && (abs(wbGains[0] - 1f) > 1e-5f || abs(wbGains[1] - 1f) > 1e-5f || abs(wbGains[2] - 1f) > 1e-5f)) {
+            fun f5(x: Float) = String.format(java.util.Locale.US, "%.5f", x)
+            add("450=", f5(wbGains[0])); add("451=", f5(wbGains[1])); add("452=", f5(wbGains[2]))
+        }
         if (cfg.digitalRef.isNotEmpty() && cfg.digitalRef != "auto-levels") add("dsr:", cfg.digitalRef)
         // 上游 fotuSlots 里两套片边是互斥的（sl_main.java 的 rebateDraw / pfDraw）：
         //  · rebate: 引擎一那条 overscan.cpp 编译进宿主，135/120 十个片门走它；
@@ -259,23 +288,11 @@ object FotufilmEngine {
             add("rcam:", cfg.rebateCamSeed.toInt().toString())
             add("rfr:", cfg.rebateFrameSeed.toInt().toString())
             if (cfg.edgeText) add("etext:", "1")
-        } else if (pfDraw) {
-            // print_frame：上游 fotuSlots 的同一组键。
-            add("pf:", cfg.printFrame)
-            val filmKind = cfg.printFrame == "film" || cfg.printFrame == "film-positive"
-            if (filmKind) {
-                add("pfg:", cfg.printFrameGate)
-                //  upstream 连 1 也发：宿主把 pfframes 留在文件级全局，漏发会让
-                // 从 2 格改回 1 格变成空操作。
-                add("pffr:", cfg.pfFrames.toInt().toString())
-                add("pfcam:", cfg.pfCamera)
-                if (cfg.edgeText) add("etext:", "1")
-            }
-            if (cfg.printFrame.startsWith("paper-"))
-                add("pfm:", String.format(java.util.Locale.US, "%.2f", cfg.pfMargin))
-            if (abs(cfg.pfFx) > 1e-4f) add("pffx:", String.format(java.util.Locale.US, "%.3f", cfg.pfFx))
-            if (abs(cfg.pfFy) > 1e-4f) add("pffy:", String.format(java.util.Locale.US, "%.3f", cfg.pfFy))
         }
+        // r171.9.54：印刷边框不再下发旧宿主的 pf 槽位。旧实现只有薄薄一层色块，
+        // 没有上游 v2 的 135 齿孔、厂印、DX 码、相纸裁切与卡纸厚度。现在统一走
+        // FotoFilmPrintFrame 按上游毫米几何在客户端合成，预览和导出同源。
+        // rebate（引擎一材料）仍由宿主画，和印刷边框互斥。
         // 日期水印：上游 fotuSlots 的 appendDateSlots 在两套边框**之后**，不属于 rebate。
         // 有片边时宿主把日期印在片上；没有片边时走宿主的 date-only 路径，落在裸画面角上。
         // r171.9.39 之前它写在 rebateDraw 里，所以关掉片边后整个开关无效。
@@ -342,56 +359,52 @@ object FotufilmEngine {
 
     private val lock = Any()
 
-    fun render(ctx: Context, src: Bitmap, cfg: FotufilmCfg, maxEdge: Int = 0): Bitmap? = synchronized(lock) {
-        val root = runCatching { resources(ctx) }.getOrElse {
-            lastError = "资源解包失败：${it.message}"
-            return null
-        }
+    /** 单色片：扫描负片时三通道共用绿通道，避免把色噪放大。 */
+    private fun stockMonochrome(ctx: Context, stock: String): Boolean =
+        runCatching {
+            app.spektralab.engine.FotuFilm.readCatalog(ctx).firstOrNull { it.id == stock }?.monochrome ?: false
+        }.getOrDefault(false)
+
+    /**
+     * 调用宿主出图（8 位 JPEG 或 16 位 TIFF，由 [ext] 决定）。成功返回待读取的文件，
+     * 失败返回 null 并写好 [lastError]；临时输入文件已清理，输出文件由调用方删除。
+     */
+    private fun hostOut(
+        ctx: Context, root: File, input: Bitmap, cfg: FotufilmCfg, maxEdge: Int, ext: String,
+    ): File? {
         val stock = cfg.filmId
         val medium = cfg.mediumId
-        val cfgPrefix = File(File(File(root, "cfg"), stock), medium)
-        if (!cfgPrefix.isDirectory) {
-            lastError = "缺少骨架 cfg/$stock/$medium"
-            return null
-        }
         // 每次调用用独立文件名：预览与导出可能同时在跑，固定 in.jpg/out.jpg 会互相覆盖。
-        // 宿主把表的中间结果缓存在这里（它自己的 App 传的是 cacheDir/fotu-tables）。
-        // 传空串会让它每次都从零构建 —— 这也是返回 2 时第一个要查的参数。
         val tableCache = File(ctx.cacheDir, "fotu-tables").apply { mkdirs() }.absolutePath
         val cache = File(ctx.cacheDir, "fotu").apply { mkdirs() }
         val tag = System.nanoTime().toString()
-        val input = File(cache, "in-$tag.jpg")
-        val output = File(cache, "out-$tag.jpg")
+        val inFile = File(cache, "in-$tag.jpg")
+        val outFile = File(cache, "out-$tag.$ext")
         // rebate 要求画面与片门同形（宿主对 >4.5% 的偏差直接返回 2）。
-        // 引擎一是在构图层做 osBaseCrop；这里对送进宿主的那一份做同样的裁切。
-        val hostSrc = if (usesRebate(cfg)) cropToGate(src, cfg.rebateFormat) else src
+        val hostSrc = if (usesRebate(cfg)) cropToGate(input, cfg.rebateFormat) else input
         val wrote = runCatching {
-            input.outputStream().use { os -> hostSrc.compress(Bitmap.CompressFormat.JPEG, 96, os) }
+            inFile.outputStream().use { os -> hostSrc.compress(Bitmap.CompressFormat.JPEG, 96, os) }
         }.isSuccess
+        if (hostSrc !== input) hostSrc.recycle()
         if (!wrote) { lastError = "输入写入失败"; return null }
 
         val slots = buildSlots(cfg, root, stock)
         if (slots.isNotEmpty()) Log.i(TAG, "slots=$slots")
         val t0 = System.currentTimeMillis()
-        // 上游在每种带 rebate 的冲洗前都把宿主画布上限设到至少 84 MP：
-        // 宿主默认不认 rebate 画布，不设就直接返回 2（sl_main.java 的
-        // SPK_MAX_CANVAS_PIXELS 段落）。这是进程级环境变量，渲染串行所以安全。
+        // 上游在每种带 rebate 的冲洗前都把宿主画布上限设到至少 84 MP。
         val envPrev = runCatching { android.system.Os.getenv("SPK_MAX_CANVAS_PIXELS") }.getOrNull()
         runCatching { android.system.Os.setenv("SPK_MAX_CANVAS_PIXELS", "84000000", true) }
         val code = runCatching {
             FotuFilm.process(
-                // 是"前缀"不是目录：原生侧直接拼 config.f32，结尾少了 / 就成了
-                // crystal-archiveconfig.f32（实测报 missing .../crystal-archiveconfig.f32）。
-                root.absolutePath, cfgPrefix.absolutePath + File.separator,
-                input.absolutePath, output.absolutePath,
-                // paper 要的是"表文件名"（paper_*.bin），不是介质 id；
-                // 传 id 时宿主会去找 <resources>/crystal-archive（实测就是这么报的）。
+                // 是"前缀"不是目录：原生侧直接拼 config.f32。
+                root.absolutePath, File(File(File(root, "cfg"), stock), medium).absolutePath + File.separator,
+                inFile.absolutePath, outFile.absolutePath,
                 stock, FotuFilm.mediumBin(medium), maxEdge, medium == FotuFilm.SCREEN,
-                // saturation 的 1f 是中性（不是 0）—— 上游默认 fotuSaturation = 1f，
-                // 传 0 会把彩色卷整幅洗成黑白。
                 cfg.exposureEv, cfg.highlights, cfg.shadows, cfg.saturation, cfg.vibrance,
                 0.95f,                     // quality
-                cfg.warmth, cfg.tint, 0f, cfg.gradeLift, cfg.gradeGain,  // flare: 宿主实测无反应，面板已移除
+                0f,                         // warmth（已并入 450–452 白平衡槽）
+                0f,                         // tint（同上）
+                0f, 0f, 0f,
                 cfg.expiredYears, cfg.bleach,
                 tableCache, null, cfg.pushStops, slots,
             )
@@ -399,9 +412,12 @@ object FotufilmEngine {
             lastError = "调用异常：${t.message}"
             Log.w(TAG, "process 抛出", t)
             runCatching { android.system.Os.setenv("SPK_MAX_CANVAS_PIXELS", envPrev ?: "0", true) }
+            runCatching { inFile.delete() }
+            runCatching { outFile.delete() }
             return null
         }
         runCatching { android.system.Os.setenv("SPK_MAX_CANVAS_PIXELS", envPrev ?: "0", true) }
+        runCatching { inFile.delete() }
         if (code != 0) {
             val missing = listOf("stocks.bin", "rec2020-reflectance-prior.coeff",
                 FotuFilm.mediumBin(medium)).filterNot { File(root, it).isFile }
@@ -409,17 +425,27 @@ object FotufilmEngine {
                 (FotuFilm.lastLog()?.let { "：$it" } ?: "")
             lastError = why
             Log.w(TAG, why)
+            runCatching { outFile.delete() }
             return null
         }
-        if (slots.isNotEmpty()) FotuFilm.lastLog()?.let { Log.i(TAG, "hostlog=${it.take(300)}") }
-        val bmp = runCatching { BitmapFactory.decodeFile(output.absolutePath) }.getOrNull()
-        runCatching { input.delete(); output.delete() }
-        if (bmp == null) { lastError = "输出读取失败"; return null }
-        val outBmp = if (cfg.filmStrength < 0.999f) blendWithSource(bmp, src, cfg.filmStrength) else bmp
-        // SPTV 是上游的客户端叠层（SptvWatermark.drawInto），不是宿主 slot；
-        // 预览和导出都走 render()，所以在这里画一次就两边一致。
-        val dated = if (cfg.dateOn && !usesRebate(cfg)) DateImprint.draw(outBmp, cfg) else outBmp
-        val finalBmp = if (cfg.sptvOn) {
+        FotuFilm.lastLog()?.let { Log.i(TAG, "hostlog=${it.take(400)}") }
+        Log.i(TAG, "宿主出图 $ext 用 ${System.currentTimeMillis() - t0} ms $stock/$medium bytes=${outFile.length()}" +
+            (if (cfg.diffusionFamily != "none") " diff=${cfg.diffusionFamily}" else "") +
+            (if (cfg.scanNegative) " scan-negative" else ""))
+        return outFile
+    }
+
+    /** 已在客户端拿到基础成片（8 位）：叠印刷边框 → 日期 → SPTV。 */
+    private fun decorate(ctx: Context, base: Bitmap, cfg: FotufilmCfg): Bitmap {
+        val framed = if (cfg.printFrame != "none" && !cfg.rebateOn)
+            runCatching { FotoFilmPrintFrame.compose(ctx, base, cfg) }.getOrElse { t ->
+                Log.w(TAG, "边框合成失败，退回无边框", t)
+                lastError = "边框合成失败：${t.message}"
+                base
+            }
+        else base
+        val dated = if (cfg.dateOn && !usesRebate(cfg)) DateImprint.draw(framed, cfg) else framed
+        return if (cfg.sptvOn) {
             SptvWatermark.drawInto(dated, SptvWatermark.Config(
                 on = true, preset = cfg.sptvPreset, style = cfg.sptvStyle, wall = cfg.sptvWall,
                 alpha = cfg.sptvAlpha, scale = cfg.sptvScale, broadcast = cfg.sptvBroadcast,
@@ -430,8 +456,289 @@ object FotufilmEngine {
                 progZh = cfg.sptvProgZh, progEn = cfg.sptvProgEn,
             ))
         } else dated
-        Log.i(TAG, "冲洗 ${finalBmp.width}x${finalBmp.height} 用 ${System.currentTimeMillis() - t0} ms $stock/$medium" +
-            " strength=${cfg.filmStrength}" + (if (cfg.sptvOn) " sptv=on" else ""))
+    }
+
+    /** 核对资源与 cfg 骨架；失败写 lastError。 */
+    private fun readyRoot(ctx: Context, cfg: FotufilmCfg): File? {
+        val root = runCatching { resources(ctx) }.getOrElse {
+            lastError = "资源解包失败：${it.message}"
+            return null
+        }
+        val cfgPrefix = File(File(File(root, "cfg"), cfg.filmId), cfg.mediumId)
+        if (!cfgPrefix.isDirectory) {
+            lastError = "缺少骨架 cfg/${cfg.filmId}/${cfg.mediumId}"
+            return null
+        }
+        return root
+    }
+
+    /**
+     * 冲洗一张（8 位成片）。null = 失败，原因在 [lastError]。
+     *
+     * 扫描底片模式（`cfg.scanNegative`）跳过宿主显影：先把扫进来的负片按
+     * 上游 Lin–Tretter 端点法倒相成正片，再叠柔光镜 / 边框 / 日期 / SPTV。
+     */
+    // ---- r171.9.60 新增的源图前置阶段（几何 / 片幅 / Wratten / 柔光镜）----
+    private fun releaseAll(list: List<Bitmap>, keep: Bitmap? = null) {
+        for (b in list) if (b !== keep && !b.isRecycled) runCatching { b.recycle() }
+    }
+
+    /** 源图前置：几何（旋转/翻转/拉直/透视）→ 片幅格式裁切。产生的中间位图都记进 [owned]。 */
+    private fun preBase(src: Bitmap, cfg: FotufilmCfg, owned: MutableList<Bitmap>): Bitmap {
+        var b = src
+        val g = FotoFilmGeometry.apply(b, cfg)
+        if (g !== b) { owned.add(g); b = g }
+        val f = FotoFilmFormats.crop(b, cfg.filmFormat)
+        if (f !== b) { owned.add(f); b = f }
+        return b
+    }
+
+    /** 进宿主之前：Wratten 吸收滤镜（线性光矩阵）→ 柔光镜。 */
+    private fun prepInput(base: Bitmap, cfg: FotufilmCfg, owned: MutableList<Bitmap>): Bitmap {
+        var input = base
+        val f = FotoFilmBalance.applyFilter(input, cfg.wrattenFilter)
+        if (f != null) { owned.add(f); input = f }
+        if (FotoFilmDiffusion.active(cfg)) {
+            val d = FotoFilmDiffusion.apply(input, cfg)
+            if (d !== input) { owned.add(d); input = d }
+        }
+        return input
+    }
+
+    /**
+     * 冲洗一张（8 位成片）。null = 失败，原因在 [lastError]。
+     *
+     * 扫描底片模式（`cfg.scanNegative`）跳过宿主显影：先把扫进来的负片按
+     * 上游 Lin–Tretter 端点法倒相成正片，再叠柔光镜 / 边框 / 日期 / SPTV。
+     * 正常模式：几何 → 片幅裁切 → Wratten 滤镜 → 柔光镜 → 宿主（含白平衡槽）→
+     * 局部选区（第二遍 + 蒙版合成）→ 胶片强度 → 边框 / 日期 / SPTV。
+     */
+    fun render(ctx: Context, src: Bitmap, cfg: FotufilmCfg, maxEdge: Int = 0): Bitmap? = synchronized(lock) {
+        val owned = ArrayList<Bitmap>(4)
+        val base = preBase(src, cfg, owned)
+        if (cfg.scanNegative) {
+            var cur = base
+            val wbg = FotoFilmBalance.applyGainsClient(cur, cfg)
+            if (wbg != null) { owned.add(wbg); cur = wbg }
+            var scanBmp = FotoFilmNegativeScan.convert(
+                cur, cfg.scanContrast, stockMonochrome(ctx, cfg.filmId),
+                cfg.scanLight, cfg.scanNeutralize, cfg.scanTrimLow, cfg.scanTrimHigh,
+            )
+            if (FotoFilmDiffusion.active(cfg)) {
+                val d = FotoFilmDiffusion.apply(scanBmp, cfg)
+                if (d !== scanBmp) { scanBmp.recycle(); scanBmp = d }
+            }
+            // 三段调色板（r171.9.61）：扫描负片模式不经宿主，直接在成片上按同一套查表分级
+            if (!FotoFilmGrade.isNeutral(cfg)) {
+                val gb = FotoFilmGrade.applyPreview(scanBmp, cfg)
+                if (gb != null && gb !== scanBmp) { scanBmp.recycle(); scanBmp = gb }
+            }
+            if (scanBmp === cur) releaseAll(owned, keep = cur) else releaseAll(owned)
+            val finalBmp = decorate(ctx, scanBmp, cfg)
+            Log.i(TAG, "扫描底片倒相 ${finalBmp.width}x${finalBmp.height} ${
+                cfg.filmId}" + (if (cfg.diffusionFamily != "none") " diff=${cfg.diffusionFamily}" else "") +
+                (if (cfg.scanLight != "white") " light=${cfg.scanLight}" else ""))
+            return finalBmp
+        }
+        val root = readyRoot(ctx, cfg)
+        if (root == null) { releaseAll(owned); return null }
+        val input = prepInput(base, cfg, owned)
+        val outFile = hostOut(ctx, root, input, cfg, maxEdge, "jpg")
+        val selActive = FotoFilmSelective.active(cfg)
+        val outFileSel = if (outFile != null && selActive) {
+            hostOut(ctx, root, input, FotoFilmSelective.adjustedCfg(cfg), maxEdge, "jpg")
+        } else null
+        releaseAll(owned)
+        if (outFile == null) {
+            if (outFileSel != null) runCatching { outFileSel.delete() }
+            return null
+        }
+        val bmp = runCatching { BitmapFactory.decodeFile(outFile.absolutePath) }.getOrNull()
+        runCatching { outFile.delete() }
+        if (bmp == null) {
+            if (outFileSel != null) runCatching { outFileSel.delete() }
+            lastError = "输出读取失败"
+            return null
+        }
+        var merged = bmp
+        if (outFileSel != null) {
+            val selBmp = runCatching { BitmapFactory.decodeFile(outFileSel.absolutePath) }.getOrNull()
+            runCatching { outFileSel.delete() }
+            if (selBmp != null) {
+                val comp = FotoFilmSelective.composite(bmp, selBmp, cfg)
+                if (comp != null && comp !== bmp) {
+                    bmp.recycle()
+                    merged = comp
+                }
+                if (selBmp !== merged) selBmp.recycle()
+            }
+        }
+        val outBmp = if (cfg.filmStrength < 0.999f) blendWithSource(merged, src, cfg.filmStrength) else merged
+        val finalBmp = decorate(ctx, outBmp, cfg)
+        Log.i(TAG, "冲洗 ${finalBmp.width}x${finalBmp.height} ${cfg.filmId}/${cfg.mediumId}" +
+            " strength=${cfg.filmStrength}" + (if (cfg.sptvOn) " sptv=on" else "") +
+            (if (cfg.filmFormat != "orig") " fmt=${cfg.filmFormat}" else "") +
+            (if (cfg.wrattenFilter.isNotEmpty() && cfg.wrattenFilter != "none") " flt=${cfg.wrattenFilter}" else "") +
+            (if (selActive) " sel=on" else ""))
         return finalBmp
+    }
+
+    // ------------------------------------------------------------ true 16-bit composite
+
+    private fun frame16FromBitmap(bmp: Bitmap): Frame16 {
+        val w = bmp.width
+        val h = bmp.height
+        val px = ShortArray(w * h * 4)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            val base = y * w * 4
+            for (x in 0 until w) {
+                val p = row[x]
+                val i = base + x * 4
+                px[i] = (((p ushr 16) and 0xFF) * 257).toShort()
+                px[i + 1] = (((p ushr 8) and 0xFF) * 257).toShort()
+                px[i + 2] = ((p and 0xFF) * 257).toShort()
+                px[i + 3] = (-1).toShort()
+            }
+        }
+        return Frame16(px, w, h)
+    }
+
+    /** 胶片强度混回源图，在 16 位 sRGB 码值上直接插值（近似线性域混合）。 */
+    private fun blendFrame16InPlace(base: Frame16, src: Bitmap, k: Float) {
+        val w = base.w
+        val h = base.h
+        val s = if (src.width == w && src.height == h) src else Bitmap.createScaledBitmap(src, w, h, true)
+        val row = IntArray(w)
+        val inv = 1f - k
+        for (y in 0 until h) {
+            s.getPixels(row, 0, w, 0, y, w, 1)
+            val start = y * w * 4
+            for (x in 0 until w) {
+                val p = row[x]
+                val i = start + x * 4
+                val sr = ((p ushr 16) and 0xFF) * 257f
+                val sg = ((p ushr 8) and 0xFF) * 257f
+                val sb = (p and 0xFF) * 257f
+                base.px[i] = ((base.px[i].toInt() and 0xFFFF) * k + sr * inv).toInt().coerceIn(0, 65535).toShort()
+                base.px[i + 1] = ((base.px[i + 1].toInt() and 0xFFFF) * k + sg * inv).toInt().coerceIn(0, 65535).toShort()
+                base.px[i + 2] = ((base.px[i + 2].toInt() and 0xFFFF) * k + sb * inv).toInt().coerceIn(0, 65535).toShort()
+            }
+        }
+        if (s !== src) s.recycle()
+    }
+
+    /**
+     * 真 16 位合成（r171.9.56）：返回可直接写 16 位 TIFF 的 `Frame16`（sRGB 编码）。
+     *
+     * 正常模式让宿主直接写 `.tif`（`write_tiff16_linear`，线性 Display P3 16 bit），
+     * 读回后转 sRGB 16 位；客户端边框/日期/SPTV 仍按 8 位画，但**只覆盖真正被
+     * 这些图层动过的像素**：照片本体逐像素保留宿主 16 位结果（不是把 8 位乘 257
+     * 放大）。扫描底片模式与胶片强度混回按各自的数据来源如实合成。
+     */
+    fun render16(ctx: Context, src: Bitmap, cfg: FotufilmCfg, maxEdge: Int = 0): Frame16? = synchronized(lock) {
+        if (cfg.scanNegative) {
+            // 输入本身就是 8 位扫描件，倒相/叠加后的 16 位容器如实保存 8 位级精度
+            val bmp = render(ctx, src, cfg, maxEdge) ?: return null
+            val f = frame16FromBitmap(bmp)
+            bmp.recycle()
+            return f
+        }
+        val owned = ArrayList<Bitmap>(4)
+        val base = preBase(src, cfg, owned)
+        val root = readyRoot(ctx, cfg) ?: run { releaseAll(owned); return null }
+        val input = prepInput(base, cfg, owned)
+        val outFile = hostOut(ctx, root, input, cfg, maxEdge, "tif")
+        val selActive = FotoFilmSelective.active(cfg)
+        val outFileSel = if (outFile != null && selActive) {
+            hostOut(ctx, root, input, FotoFilmSelective.adjustedCfg(cfg), maxEdge, "tif")
+        } else null
+        releaseAll(owned)
+        if (outFile == null) {
+            if (outFileSel != null) runCatching { outFileSel.delete() }
+            return null
+        }
+        val base16 = FotoFilmTiff16.decodeSrgb16(outFile)
+        runCatching { outFile.delete() }
+        if (base16 == null) {
+            if (outFileSel != null) runCatching { outFileSel.delete() }
+            lastError = "16 位 TIFF 读回失败（宿主输出不是可读的 16 位 TIFF）"
+            return null
+        }
+        if (outFileSel != null) {
+            val adj16 = runCatching { FotoFilmTiff16.decodeSrgb16(outFileSel) }.getOrNull()
+            runCatching { outFileSel.delete() }
+            if (adj16 != null) {
+                if (adj16.w == base16.w && adj16.h == base16.h) FotoFilmSelective.composite16(base16, adj16, cfg)
+            }
+        }
+        if (cfg.filmStrength < 0.999f) blendFrame16InPlace(base16, src, cfg.filmStrength)
+        var base8 = base16.toBitmap()
+        if (base8 == null) { lastError = "16 位结果转预览失败"; return null }
+        // 有边框/日期/SPTV 时在副本上画，base8 保持不动，逐像素比对找出被图层覆盖的位置。
+        val hasOverlay = (cfg.printFrame != "none" && !cfg.rebateOn) || (cfg.dateOn && !usesRebate(cfg)) || cfg.sptvOn
+        if (hasOverlay) {
+            val w0 = base8.width
+            val h0 = base8.height
+            val work8 = base8.copy(Bitmap.Config.ARGB_8888, false) ?: base8
+            val final8 = decorate(ctx, work8, cfg)
+            val ow = final8.width
+            val oh = final8.height
+            // 照片落位（边框可把成片外扩，成片尺寸不再是 w0×h0）。
+            val pl = if (cfg.printFrame != "none" && !cfg.rebateOn)
+                FotoFilmPrintFrame.placeOf(ctx, w0, h0, cfg) else null
+            val mapOk = pl != null && pl.outW == ow && pl.outH == oh
+            val imgX = if (mapOk) pl!!.imgX else 0
+            val imgTop = if (mapOk) pl!!.imgTop else 0
+            val pw = if (mapOk) pl!!.imgW else 0
+            val ph = if (mapOk) pl!!.imgH else 0
+            val cx0 = pl?.crop?.left ?: 0
+            val cy0 = pl?.crop?.top ?: 0
+            val outPx = ShortArray(ow * oh * 4)
+            val baseRow = IntArray(w0)
+            val finalRow = IntArray(ow)
+            var touched = 0L
+            for (y in 0 until oh) {
+                final8.getPixels(finalRow, 0, ow, 0, y, ow, 1)
+                val py = y - imgTop
+                val inPhotoY = mapOk && py in 0 until ph && (py + cy0) in 0 until h0
+                if (inPhotoY) base8.getPixels(baseRow, 0, w0, 0, py + cy0, w0, 1)
+                val start = y * ow * 4
+                for (x in 0 until ow) {
+                    val fp = finalRow[x]
+                    val fr = (fp ushr 16) and 0xFF
+                    val fg = (fp ushr 8) and 0xFF
+                    val fb = fp and 0xFF
+                    var rr = fr * 257
+                    var gg = fg * 257
+                    var bb = fb * 257
+                    val px = x - imgX
+                    if (inPhotoY && px in 0 until pw && (px + cx0) in 0 until w0) {
+                        val bp = baseRow[px + cx0]
+                        val si = ((py + cy0) * w0 + (px + cx0)) * 4
+                        // 8 位图层（颗粒/日期/SPTV）只贡献「相对底图的差值」，
+                        // 加到宿主 16 位底上 —— 低 8 位精度不被图层抹平。
+                        rr = (base16.px[si].toInt() and 0xFFFF) + (fr - ((bp ushr 16) and 0xFF)) * 257
+                        gg = (base16.px[si + 1].toInt() and 0xFFFF) + (fg - ((bp ushr 8) and 0xFF)) * 257
+                        bb = (base16.px[si + 2].toInt() and 0xFFFF) + (fb - (bp and 0xFF)) * 257
+                        if (fp != bp) touched++
+                    }
+                    val i = start + x * 4
+                    outPx[i] = rr.coerceIn(0, 65535).toShort()
+                    outPx[i + 1] = gg.coerceIn(0, 65535).toShort()
+                    outPx[i + 2] = bb.coerceIn(0, 65535).toShort()
+                    outPx[i + 3] = (-1).toShort()
+                }
+            }
+            if (final8 !== work8 && final8 !== base8) final8.recycle()
+            if (work8 !== base8) work8.recycle()
+            base8.recycle()
+            Log.i(TAG, "16 位合成 ${ow}x${oh} 图层像素=$touched/${ow.toLong() * oh} " +
+                "frame=${cfg.printFrame} diff=${cfg.diffusionFamily}")
+            return Frame16(outPx, ow, oh)
+        }
+        base8.recycle()
+        return base16
     }
 }

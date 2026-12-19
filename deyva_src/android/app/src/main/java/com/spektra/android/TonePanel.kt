@@ -361,6 +361,40 @@ fun ToneTab(
                     ColorBalance(cfg, onChange, onCommit, reduceMotion)
                 }
 
+                // ---------- 4 · 调色板（三段，对齐上游 Grade 调色盘，r171.9.61）----------
+                Section("调色板", "grade", 4, 4 in open, ::toggle,
+                    trailing = { Dot(cfg.touched(5)) }) {
+                    Text("三段分级：阴影 / 中间调 / 高光 各一张色盘（横冷暖 · 纵绿品）与明暗条；与上游 ColorGrade 同式，拖动实时。",
+                        color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                        modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
+                    GradeDeck(
+                        values = { b ->
+                            when (b) {
+                                0 -> floatArrayOf(cfg.gShW, cfg.gShT, cfg.gShL)
+                                1 -> floatArrayOf(cfg.gMdW, cfg.gMdT, cfg.gMdL)
+                                else -> floatArrayOf(cfg.gHiW, cfg.gHiT, cfg.gHiL)
+                            }
+                        },
+                        onChange = { b, w, t, l ->
+                            onChange(
+                                when (b) {
+                                    0 -> cfg.copy(gShW = w, gShT = t, gShL = l)
+                                    1 -> cfg.copy(gMdW = w, gMdT = t, gMdL = l)
+                                    else -> cfg.copy(gHiW = w, gHiT = t, gHiL = l)
+                                }
+                            )
+                        },
+                        onResetAll = {
+                            onChange(cfg.copy(
+                                gShW = 0f, gShT = 0f, gShL = 0f,
+                                gMdW = 0f, gMdT = 0f, gMdL = 0f,
+                                gHiW = 0f, gHiT = 0f, gHiL = 0f,
+                            ))
+                        },
+                        onCommit = onCommit,
+                    )
+                }
+
                 // ---------- 3 · 暗角 ----------
                 Section("暗角", "vignette", 3, 3 in open, ::toggle,
                     trailing = { Dot(cfg.touched(4)) }) {

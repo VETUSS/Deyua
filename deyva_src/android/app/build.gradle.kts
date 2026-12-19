@@ -14,8 +14,8 @@ android {
         applicationId = "com.spektra.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1257
-        versionName = "0.8.392-r171.9.53"
+        versionCode = 1266
+        versionName = "0.8.400-r171.9.62"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

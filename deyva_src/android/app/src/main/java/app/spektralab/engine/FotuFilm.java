@@ -253,14 +253,59 @@ public final class FotuFilm {
      * file system -- and it is 32 MB, so the copy is keyed by the version code
      * and skipped on every launch after the first.
      */
+    private static final Object UNPACK_LOCK = new Object();
+
     public static File unpack(Context context, File root, String version) throws IOException {
-        final File stamp = new File(root, ".unpacked-" + version);
-        if (stamp.isFile() && intact(root)) return root;
-        copyTree(context, "fotufilm", root);
-        // Not fatal if the marker cannot be written: the tree is complete, the
-        // marker only saves the copy on the next launch.
-        stamp.createNewFile();
-        return root;
+        synchronized (UNPACK_LOCK) {
+            final File stamp = new File(root, ".unpacked-" + version);
+            if (stamp.isFile() && intact(root)) return root;
+            // r171.9.54: 预览线程和自测线程曾同时解包同一棵目录，互相覆盖，
+            // 于是第一次冲洗总报「缺 cfg/...」。先在临时目录解完，写marker，
+            // 再整体改名替换；任何时刻读者看到的都是一棵完整树。
+            final File parent = root.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs())
+                throw new IOException("cannot create " + parent);
+            final File staging = new File(parent, "fotufilm-unpack-" + version);
+            // AssetManager 在冷启动的高峰偶发 list("fotufilm/cfg/...") 返回空，
+            // 于是 copyTree 把目录当文件打开而抛 IOException。重试最多三次；
+            // 只有完整通过 intact() 的树才会被安装。
+            IOException last = null;
+            boolean ready = false;
+            for (int attempt = 0; attempt < 3 && !ready; attempt++) {
+                deleteTree(staging);
+                try {
+                    copyTree(context, "fotufilm", staging);
+                    // intact() 会检查全部介质表；宿主实际只为当前 stock/medium 读一份，
+                    // 某些组合没有骨架是上游设计，不能当成解包失败。
+                    ready = new File(staging, "cfg").isDirectory()
+                            && new File(staging, "stocks.bin").isFile()
+                            && new File(staging, "catalog.txt").isFile()
+                            && new File(staging, "rec2020-reflectance-prior.coeff").isFile()
+                            && new File(staging, "frame_stocks.json").isFile();
+                } catch (IOException e) {
+                    last = e;
+                }
+            }
+            if (!ready) throw last != null ? last : new IOException("incomplete resource tree");
+            new File(staging, ".unpacked-" + version).createNewFile();
+            final File old = new File(parent, "fotufilm-old-" + version);
+            deleteTree(old);
+            if (root.exists() && !root.renameTo(old))
+                throw new IOException("cannot move old resources aside");
+            if (!staging.renameTo(root)) {
+                if (old.exists()) old.renameTo(root);
+                throw new IOException("cannot install unpacked resources");
+            }
+            deleteTree(old);
+            return root;
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] children = f.listFiles();
+        if (children != null) for (File c : children) deleteTree(c);
+        f.delete();
     }
 
     /**

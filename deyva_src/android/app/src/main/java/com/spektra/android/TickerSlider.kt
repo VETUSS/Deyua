@@ -43,23 +43,16 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * 读数杆（r114）。
+ * 读数杆（r114；r148.2 刻度尺；r171.9.57 入卡精修）。
  *
- * 前几代依次画过：三态刻度（一堆小竖线 + 焦点光晕，每帧 200 次 drawLine，是
- * 界面"发灰"的根源）→ 1px 轨道 + 朱红竖条游标（干净，但像音量推子）。
- *
- * 这一代是 iOS Slider 的形：**一条 4dp 胶囊轨道 + 一枚白色圆 knob**。
  * 四样东西，每样对应一句人话：
- *   ① 4dp 胶囊轨道（白 10%）            —— 值的范围
- *   ② 默认值处一根 1px 短竖线（白 30%）  —— 中立位在哪（最重要的信息）
- *   ③ 从默认值到 knob 的琥珀段          —— 我加了多少 / 减了多少
- *   ④ 15dp 白圆 knob + 一圈软影         —— 值现在在哪
+ *   ① 4dp 圆角胶囊轨道（`Dv.separator`）     —— 值的范围，卡里凹下去的一道槽
+ *   ② 轨道下方大档短刻线；中立位略长           —— 默认值在哪、每一步多大
+ *   ③ 从默认位到游标的琥珀段                   —— 我加了多少 / 减了多少
+ *   ④ 琥珀圆珠游标 + 中心刻点；拖动放大带晕     —— 值现在在哪（精密仪器的指针）
  *
  * ③ 从**默认值**画起而不是从最左端画起：大部分参数是双极的（−100…+100），
  * 从中立位往外长才读得出"我加了多少"；从最左端画，负值会被读成"还剩这么多没用"。
- *
- * knob 只在拖动时鼓一点（15 → 17dp）。这是 iOS 的细节：手指压上去时它
- * 短暂地"变大了一点"，抬起来又缩回去 —— 一个 2dp 的呼吸，但手感完全不同。
  *
  * 手感（拖动 / 点按定位 / 跨档触觉 / 端点实震）全部保留 —— 换的是画法，不是手感。
  */
@@ -80,7 +73,8 @@ fun TickerSlider(
 ) {
     val ctx = LocalContext.current
     val d = LocalDensity.current
-    val edgePad = with(d) { 11.dp.toPx() }
+    // 游标圆珠半径 6.5dp（拖动 8.5dp），两端各留 9dp 让它不出界
+    val edgePad = with(d) { 9.dp.toPx() }
 
     val start = valueRange.start
     val span = (valueRange.endInclusive - start).coerceAtLeast(1e-6f)
@@ -167,49 +161,49 @@ fun TickerSlider(
                 }
         ) {
             val w = size.width
-            val cy = size.height / 2f
+            val railH = 4.dp.toPx()
+            val cy = size.height * 0.42f
             val usableW = (w - 2 * edgePad).coerceAtLeast(1f)
             val xOf = { v: Float -> edgePad + (v - start) / span * usableW }
             val cx = xOf(value.coerceIn(start, valueRange.endInclusive))
             val dx = xOf(default.coerceIn(start, valueRange.endInclusive))
 
             // ------------------------------------------------------------
-            // [r148.2] 读数杆重画：从"玻璃槽 + 玻璃珠"改成**一根刻度尺**。
+            // [r171.9.57] 入卡精修：一条凹槽轨道 + 下方短刻线 + 琥珀圆珠。
             //
-            // 上一版是给米白纸写的：槽是 7% 黑（在近黑面板上不存在）、下沿
-            // 一道白线（在黑底上就是一条刺眼的白边）、右上角一颗白球
-            // （整屏最亮的圆形物）。真机上读起来是"一根白棍在黑色里划"，
-            // 用户说"拨杆不好看，换一种样式"。
-            //
-            // 现在只留四样，全部是线：
-            //   ① 1px 基线（发丝线）        —— 这根杆量的是哪一段
-            //   ② 每个大档一根 3dp 短刻度    —— 刻度在哪，值是读得出来的
-            //   ③ 中立位到游标的 2dp 琥珀线  —— 我加了多少 / 减了多少
-            //   ④ 3×16dp 的琥珀游标          —— 值现在在哪
-            // 没有球、没有槽、没有影子。它和相机的刻度轨、页签的下划线
-            // 是同一套语言：颜色只在"值"上出现，结构全部由线交代。
+            // 上一版是裸面板上的一根 1px 发丝线 + 3dp 竖条游标，落在卡片里会
+            // 显得像没画完：轨道没有"槽"的体积，游标也读不出按下反馈。现在：
+            //   ① 4dp 圆角胶囊轨道（separator）   —— 槽
+            //   ② 轨道下方 1dp 大档短刻线          —— 刻度；中立位略长、用次级字色
+            //   ③ 中立位到游标的 4dp 琥珀圆头段    —— 我加了多少 / 减了多少
+            //   ④ 13dp 琥珀圆珠 + 中心刻点          —— 游标；拖动鼓到 17dp 并带淡晕
+            // 颜色只出现在"值"上；结构全部由槽、刻线、圆珠交代。
             // ------------------------------------------------------------
 
-            // ① 基线
-            drawLine(
-                Dv.separator,
-                Offset(edgePad, cy), Offset(w - edgePad, cy),
-                strokeWidth = 1.dp.toPx(),
+            // ① 轨道槽
+            val railR = railH / 2f
+            drawRoundRect(
+                color = Dv.separator,
+                topLeft = Offset(edgePad, cy - railH / 2f),
+                size = Size(usableW, railH),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(railR),
             )
 
-            // ② 大档刻度。档数太多的杆（200 档）不画 —— 会糊成一条实心带。
+            // ② 大档短刻线（档太多不画，会糊成实心带）
             val majors = (span / majorStep).roundToInt()
             if (majors in 1..48) {
+                val tickTop = cy + railH / 2f + 4.dp.toPx()
                 for (i in 0..majors) {
                     val v = start + i * majorStep
                     if (v > valueRange.endInclusive + 1e-4f) break
                     val x = xOf(v)
                     val isNeutral = abs(v - default) < (majorStep * 0.01f + 1e-4f)
-                    val hh = (if (isNeutral) 6f else 3.5f) * density
+                    val hh = (if (isNeutral) 5f else 3f) * density
                     drawLine(
-                        if (isNeutral) Dv.label3 else Dv.separator,
-                        Offset(x, cy - hh), Offset(x, cy + hh),
+                        if (isNeutral) Dv.label2 else Dv.label4,
+                        Offset(x, tickTop), Offset(x, tickTop + hh),
                         strokeWidth = 1.dp.toPx(),
+                        cap = StrokeCap.Round,
                     )
                 }
             }
@@ -219,19 +213,18 @@ fun TickerSlider(
                 drawLine(
                     Dv.accent,
                     Offset(dx, cy), Offset(cx, cy),
-                    strokeWidth = 2.dp.toPx(),
+                    strokeWidth = railH,
                     cap = StrokeCap.Round,
                 )
             }
 
-            // ④ 游标：一根 3dp 宽的琥珀竖条，拖动时两头顶出去 2dp
-            val half = (if (dragging) 10f else 8f) * density
-            drawRoundRect(
-                color = Dv.accent,
-                topLeft = Offset(cx - 1.5f * density, cy - half),
-                size = Size(3f * density, half * 2f),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5f * density),
-            )
+            // ④ 游标：琥珀圆珠（拖动时放大并带一圈淡晕）+ 中心刻点
+            val r = (if (dragging) 8.5f else 6.5f) * density
+            if (dragging) {
+                drawCircle(Dv.accent.copy(alpha = 0.22f), radius = r + 4.dp.toPx(), center = Offset(cx, cy))
+            }
+            drawCircle(Dv.accent, radius = r, center = Offset(cx, cy))
+            drawCircle(Dv.accentInk, radius = 2f * density, center = Offset(cx, cy))
         }
         if (showReset) {
             ResetDot(

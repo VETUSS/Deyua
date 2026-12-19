@@ -108,6 +108,11 @@ object Layer2 {
         // ---- 暗角 ----
         val vignette: Float = 0f,      // -100 提亮四角 … +100 压暗四角
         val vignetteMid: Float = 50f,  // 50 是自然的中点
+        // ---- 三段调色板（r171.9.61，对齐上游 ColorGrade 的 Grade 调色盘）----
+        // 阴影 / 中间调 / 高光 各三项：冷暖·绿品·明暗（±1），逐通道 lift/gain/invGamma。
+        val gShW: Float = 0f, val gShT: Float = 0f, val gShL: Float = 0f,
+        val gMdW: Float = 0f, val gMdT: Float = 0f, val gMdL: Float = 0f,
+        val gHiW: Float = 0f, val gHiT: Float = 0f, val gHiL: Float = 0f,
     ) {
         /** 完全没调过色：可以整段跳过。 */
         val isIdentity: Boolean
@@ -120,7 +125,14 @@ object Layer2 {
                 abs(mdHue) < 0.01f && abs(mdSat) < 0.01f && abs(mdLum) < 0.01f &&
                 abs(hiHue) < 0.01f && abs(hiSat) < 0.01f && abs(hiLum) < 0.01f &&
                 abs(vignette) < 0.01f &&
-                isLinear(curveRgb) && isLinear(curveR) && isLinear(curveG) && isLinear(curveB)
+                isLinear(curveRgb) && isLinear(curveR) && isLinear(curveG) && isLinear(curveB) &&
+                !gradeActive
+
+        /** 三段调色板是否有任一项离零（0.004 ≈ 读数 0.4，肉眼可辨的门槛）。 */
+        val gradeActive: Boolean
+            get() = abs(gShW) >= 0.004f || abs(gShT) >= 0.004f || abs(gShL) >= 0.004f ||
+                abs(gMdW) >= 0.004f || abs(gMdT) >= 0.004f || abs(gMdL) >= 0.004f ||
+                abs(gHiW) >= 0.004f || abs(gHiT) >= 0.004f || abs(gHiL) >= 0.004f
 
         /** 这一组有没有被改过 —— 面板的节标题靠它点亮小圆点。 */
         fun touched(section: Int): Boolean = when (section) {
@@ -134,6 +146,7 @@ object Layer2 {
                 abs(hiHue) + abs(hiSat) + abs(hiLum) > 0.01f
             3 -> !isLinear(curveRgb) || !isLinear(curveR) || !isLinear(curveG) || !isLinear(curveB)
             4 -> abs(vignette) > 0.01f
+            5 -> gradeActive
             else -> !isIdentity
         }
 
@@ -148,6 +161,9 @@ object Layer2 {
             put("mdH", mdHue.toDouble()); put("mdS", mdSat.toDouble()); put("mdL", mdLum.toDouble())
             put("hiH", hiHue.toDouble()); put("hiS", hiSat.toDouble()); put("hiL", hiLum.toDouble())
             put("vg", vignette.toDouble()); put("vgm", vignetteMid.toDouble())
+            put("gShW", gShW.toDouble()); put("gShT", gShT.toDouble()); put("gShL", gShL.toDouble())
+            put("gMdW", gMdW.toDouble()); put("gMdT", gMdT.toDouble()); put("gMdL", gMdL.toDouble())
+            put("gHiW", gHiW.toDouble()); put("gHiT", gHiT.toDouble()); put("gHiL", gHiL.toDouble())
             put("cRgb", JSONArray(curveRgb)); put("cR", JSONArray(curveR))
             put("cG", JSONArray(curveG)); put("cB", JSONArray(curveB))
         }
@@ -173,6 +189,9 @@ object Layer2 {
                     curveRgb = curve("cRgb"), curveR = curve("cR"),
                     curveG = curve("cG"), curveB = curve("cB"),
                     vignette = f("vg", 0f), vignetteMid = f("vgm", 50f),
+                    gShW = f("gShW", 0f), gShT = f("gShT", 0f), gShL = f("gShL", 0f),
+                    gMdW = f("gMdW", 0f), gMdT = f("gMdT", 0f), gMdL = f("gMdL", 0f),
+                    gHiW = f("gHiW", 0f), gHiT = f("gHiT", 0f), gHiL = f("gHiL", 0f),
                 )
             }
         }
@@ -407,6 +426,7 @@ object Layer2 {
 
         val lutA = buildToneLut(c)                 // 3 × 256：白平衡/曝光/对比/亮度/高光阴影/黑白场
         val lutB = buildCurveLut(c)                // 3 × 256：RGB 复合曲线再串单通道曲线
+        val lutG = buildGradeLut(c)                // 3 × 256：三段调色板（解码 → lift/gain/γ → 编码）
         val satK = 1f + c.saturation / 100f
         val zone = buildZoneMats(c)                // 33 × 9 混合矩阵 + 33 个明度偏移
         val zoneMat = zone.first
@@ -433,6 +453,7 @@ object Layer2 {
             bR = lutB[0], bG = lutB[1], bB = lutB[2],
             satK = satK, zoneMat = zoneMat, zoneOff = zoneOff,
             vigAmt = vigAmt, vigMid2 = vigMid2, vig = vig,
+            gR = lutG?.get(0), gG = lutG?.get(1), gB = lutG?.get(2),
         )
 
         val rowsPerStrip = (STRIP_PX / w).coerceIn(1, h)
@@ -500,6 +521,7 @@ object Layer2 {
 
         val lutA = buildToneLut(c, LUT16)
         val lutB = buildCurveLut(c, LUT16)
+        val lutG = buildGradeLut(c, LUT16)
         val satK = 1f + c.saturation / 100f
         val zone = buildZoneMats(c)
         val vigAmt = c.vignette / 100f * 0.85f
@@ -516,6 +538,7 @@ object Layer2 {
             bR = lutB[0], bG = lutB[1], bB = lutB[2],
             satK = satK, zoneMat = zone.first, zoneOff = zone.second,
             vigAmt = vigAmt, vigMid2 = vigMid * vigMid, vig = vig,
+            gR = lutG?.get(0), gG = lutG?.get(1), gB = lutG?.get(2),
         )
 
         val dst = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
@@ -612,6 +635,14 @@ object Layer2 {
                 gg = sampleAt(bG, ng.coerceIn(0f, 1f))
                 bb = sampleAt(bB, nb.coerceIn(0f, 1f))
 
+                // ---- 7.5 · 三段调色板（r171.9.61）----
+                val gr = c.gR
+                if (gr != null) {
+                    rr = sampleAt(gr, rr)
+                    gg = sampleAt(c.gG!!, gg)
+                    bb = sampleAt(c.gB!!, bb)
+                }
+
                 // ---- 8 · 暗角 ----
                 if (c.vig) {
                     val dx = (sx - c.cx) * c.invCx
@@ -646,6 +677,7 @@ object Layer2 {
         val bR: FloatArray, val bG: FloatArray, val bB: FloatArray,
         val satK: Float, val zoneMat: FloatArray, val zoneOff: FloatArray,
         val vigAmt: Float, val vigMid2: Float, val vig: Boolean,
+        val gR: FloatArray?, val gG: FloatArray?, val gB: FloatArray?,
     )
 
     /** 把一条条带的若干行分给几个线程并行跑。 */
@@ -721,6 +753,14 @@ object Layer2 {
                 rr = bR[(nr * 255f + 0.5f).toInt().coerceIn(0, 255)]
                 gg = bG[(ng * 255f + 0.5f).toInt().coerceIn(0, 255)]
                 bb = bB[(nb * 255f + 0.5f).toInt().coerceIn(0, 255)]
+
+                // ---- 7.5 · 三段调色板（r171.9.61）----
+                val gr = c.gR
+                if (gr != null) {
+                    rr = sampleAt(gr, rr)
+                    gg = sampleAt(c.gG!!, gg)
+                    bb = sampleAt(c.gB!!, bb)
+                }
 
                 // ---- 8 · 暗角 ----
                 if (c.vig) {
@@ -833,6 +873,40 @@ object Layer2 {
             out[0][i] = sampleAt(r, rgb[i])
             out[1][i] = sampleAt(g, rgb[i])
             out[2][i] = sampleAt(b, rgb[i])
+        }
+        return out
+    }
+
+    /**
+     * 三段调色板（上游 ColorGrade，r171.9.61）→ 3 张查找表。
+     *
+     * 与宿主同一套公式：编码值先解到线性光（gradingDecode），
+     * `lifted = v·(gain−lift)+lift; graded = pow(max(lifted,0), invGamma)`，再编码回 sRGB。
+     * 每通道独立，所以 1D 表即精确。全中性返回 null —— 不发、不算、零开销。
+     */
+    private fun buildGradeLut(c: Cfg, samples: Int = 256): Array<FloatArray>? {
+        if (!c.gradeActive) return null
+        val packed = FotoFilmGrade.pack(
+            floatArrayOf(c.gShW, c.gShT, c.gShL),
+            floatArrayOf(c.gMdW, c.gMdT, c.gMdL),
+            floatArrayOf(c.gHiW, c.gHiT, c.gHiL),
+        ) ?: return null
+        val out = Array(3) { FloatArray(samples) }
+        val denom = (samples - 1).toFloat()
+        for (ch in 0..2) {
+            val lift = packed[ch]
+            val gain = packed[3 + ch]
+            val inv = packed[6 + ch]
+            val arr = out[ch]
+            for (i in 0 until samples) {
+                val v = FotoFilmGrade.gradingDecode(i / denom)
+                val lifted = v * (gain - lift) + lift
+                val graded = if (inv == 1f) lifted else {
+                    val m = if (lifted > 0f) lifted else 0f
+                    m.toDouble().pow(inv.toDouble()).toFloat()
+                }
+                arr[i] = FotoFilmGrade.gradingEncode(graded).coerceIn(0f, 1f)
+            }
         }
         return out
     }
