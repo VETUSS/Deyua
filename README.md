@@ -11,16 +11,16 @@ Android 端的胶片模拟冲洗应用。导入一张照片，选择胶片与相
 
 安装包发布在 [Releases](https://github.com/VETUSS/Deyua/releases) 页面。最新版本：
 
-**[Deyva v0.8.376-r171.9.37](https://github.com/VETUSS/Deyua/releases/download/v0.8.376-r171.9.37/Deyva-v0.8.376-r171.9.37.apk)** ·
-54,821,505 字节 · Android 7.0+ · arm64-v8a · `com.spektra.android`
+**[Deyva v0.8.400-r171.9.62](https://github.com/VETUSS/Deyua/releases/download/v0.8.400-r171.9.62/Deyva-v0.8.400-r171.9.62.apk)** ·
+55,681,180 字节 · Android 7.0+ · arm64-v8a · `com.spektra.android`
 
 侧载安装，需允许「安装未知来源应用」。下载后可核对完整性：
 
 ```
-SHA-256  f9337fec3c3017d75101861a2322b5f43c382bca77940e6d60dbd1c5942519c1
+SHA-256  a40bf4a7669e88516a50f6172d166339f6d0c141d6c5942ea30c29d9d5b3dc4d
 ```
 
-从 r61 升级可直接覆盖安装（签名未变）；更旧的包需要先卸载。
+从 v0.8.376 升级可直接覆盖安装（签名未变）；更旧的包需要先卸载。
 
 官方构建的签名证书 SHA-256 为
 `bd5b1581425b953da52ab9550bf5149c52c30277a36d8358443cb0fa358c8236`，
