@@ -141,3 +141,15 @@ LibRaw 以静态方式链接进 `libjni_raw.so`。LGPL-2.1 第 3 条允许将受
 - [Andrea Volpato](https://github.com/andreavolpato) —— spektrafilm 的胶片过程模型与实测色彩数据
 - Hanze Qiu —— 补充的实测黑白 profile
 - Dave Coffin —— dcraw，LibRaw 的基础
+
+### 捐赠支持
+
+感谢网友 **胡萝贝** 的捐赠支持。
+
+后续捐赠者会按收到顺序追加到下表（仅展示昵称，金额与隐私信息不公开）：
+
+| 捐赠者 | 备注 |
+|---|---|
+| 胡萝贝 | 感谢支持 |
+
+<!-- 新捐赠者追加格式：| 昵称 | 可选备注 | -->
