@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
           IFS=$'\n' sorted=($(sort -V <<<"${parts[*]}"))
-          target="assets/Deyva-${TAG#v}.apk"
+          target="assets/Deyva-${TAG}.apk"
           cat "${sorted[@]}" > "$target"
           rm -f "${sorted[@]}"
           echo "Assembled $target from ${#sorted[@]} parts"
