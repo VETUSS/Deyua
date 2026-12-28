@@ -1,0 +1,20 @@
+name: sync-release-notes
+on:
+  push:
+    branches: [main]
+    paths: ['release-notes-latest.md']
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update release notes
+        run: |
+          gh release edit v0.8.426-r171.9.107 --repo "$REPO" \
+            --title "Deyva v0.8.426-r171.9.107" \
+            --notes-file release-notes-latest.md --draft=false --latest
