@@ -39,6 +39,22 @@ jobs:
           ref: rel-asset-${{ github.ref_name }}
           path: assets
 
+      # 超过 GitHub 100MB 单文件上限的 APK，以 .apk.partNNN 分片推到素材分支；
+      # 无分片时此步直接跳过，保持与旧发版流程完全兼容。
+      - name: Assemble package
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          parts=(assets/*.apk.part*)
+          if [ ${#parts[@]} -eq 0 ]; then
+            exit 0
+          fi
+          IFS=$'\n' sorted=($(sort -V <<<"${parts[*]}"))
+          target="assets/Deyva-${TAG#v}.apk"
+          cat "${sorted[@]}" > "$target"
+          rm -f "${sorted[@]}"
+          echo "Assembled $target from ${#sorted[@]} parts"
+
       - name: Inspect package
         id: pkg
         run: |
