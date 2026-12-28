@@ -6,6 +6,8 @@ import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -113,6 +115,11 @@ object Layer2 {
         val gShW: Float = 0f, val gShT: Float = 0f, val gShL: Float = 0f,
         val gMdW: Float = 0f, val gMdT: Float = 0f, val gMdL: Float = 0f,
         val gHiW: Float = 0f, val gHiT: Float = 0f, val gHiL: Float = 0f,
+        // ---- RAW 预处理（r171.9.64）----
+        val rawLook: Int = 0,
+        val rawDro: Int = 0,
+        val rawBlack: Float = 0f,
+        val rawAwb: Boolean = false,
     ) {
         /** 完全没调过色：可以整段跳过。 */
         val isIdentity: Boolean
@@ -126,7 +133,7 @@ object Layer2 {
                 abs(hiHue) < 0.01f && abs(hiSat) < 0.01f && abs(hiLum) < 0.01f &&
                 abs(vignette) < 0.01f &&
                 isLinear(curveRgb) && isLinear(curveR) && isLinear(curveG) && isLinear(curveB) &&
-                !gradeActive
+                !gradeActive && rawLook == 0 && rawDro == 0 && !rawAwb && abs(rawBlack) < 0.001f
 
         /** 三段调色板是否有任一项离零（0.004 ≈ 读数 0.4，肉眼可辨的门槛）。 */
         val gradeActive: Boolean
@@ -147,6 +154,7 @@ object Layer2 {
             3 -> !isLinear(curveRgb) || !isLinear(curveR) || !isLinear(curveG) || !isLinear(curveB)
             4 -> abs(vignette) > 0.01f
             5 -> gradeActive
+            6 -> rawLook != 0 || rawDro != 0 || rawAwb || abs(rawBlack) >= 0.001f
             else -> !isIdentity
         }
 
@@ -164,6 +172,8 @@ object Layer2 {
             put("gShW", gShW.toDouble()); put("gShT", gShT.toDouble()); put("gShL", gShL.toDouble())
             put("gMdW", gMdW.toDouble()); put("gMdT", gMdT.toDouble()); put("gMdL", gMdL.toDouble())
             put("gHiW", gHiW.toDouble()); put("gHiT", gHiT.toDouble()); put("gHiL", gHiL.toDouble())
+            put("rawLook", rawLook); put("rawDro", rawDro)
+            put("rawBlack", rawBlack.toDouble()); put("rawAwb", rawAwb)
             put("cRgb", JSONArray(curveRgb)); put("cR", JSONArray(curveR))
             put("cG", JSONArray(curveG)); put("cB", JSONArray(curveB))
         }
@@ -189,6 +199,9 @@ object Layer2 {
                     curveRgb = curve("cRgb"), curveR = curve("cR"),
                     curveG = curve("cG"), curveB = curve("cB"),
                     vignette = f("vg", 0f), vignetteMid = f("vgm", 50f),
+                    rawLook = o.optInt("rawLook", 0).coerceIn(0, 5),
+                    rawDro = o.optInt("rawDro", 0).coerceIn(0, 2),
+                    rawBlack = f("rawBlack", 0f), rawAwb = o.optBoolean("rawAwb", false),
                     gShW = f("gShW", 0f), gShT = f("gShT", 0f), gShL = f("gShL", 0f),
                     gMdW = f("gMdW", 0f), gMdT = f("gMdT", 0f), gMdL = f("gMdL", 0f),
                     gHiW = f("gHiW", 0f), gHiT = f("gHiT", 0f), gHiL = f("gHiL", 0f),
@@ -445,6 +458,10 @@ object Layer2 {
         val cy = (h - 1) * 0.5f
         val invCx = if (cx > 0f) 1f / cx else 0f
         val invCy = if (cy > 0f) 1f / cy else 0f
+        // [第 34 轮] 自动白平衡真正接进两条渲染路径：灰世界 R/B 增益，关时恒为 1f。
+        val awb = if (c.rawAwb) awbGainsBitmap(src) else null
+        val awbR = awb?.get(0) ?: 1f
+        val awbB = awb?.get(2) ?: 1f
 
         val ctx = Args(
             w = w, srcW = w, outW = w, step = 1,
@@ -454,6 +471,9 @@ object Layer2 {
             satK = satK, zoneMat = zoneMat, zoneOff = zoneOff,
             vigAmt = vigAmt, vigMid2 = vigMid2, vig = vig,
             gR = lutG?.get(0), gG = lutG?.get(1), gB = lutG?.get(2),
+            rawMat = RawPre.matrix(c.rawLook), dro = RawPre.droAmount(c.rawDro),
+            awbR = awbR, awbB = awbB,
+            black = c.rawBlack,
         )
 
         val rowsPerStrip = (STRIP_PX / w).coerceIn(1, h)
@@ -483,6 +503,31 @@ object Layer2 {
     private const val LUT16 = 1024
 
     private const val U16_TO_UNIT = 1f / 65535f
+
+    /** 8 bit Bitmap 路径的灰世界 AWB 增益：隔步采样，最多约 2 万点，不分配整幅数组。 */
+    private fun awbGainsBitmap(src: Bitmap): FloatArray? {
+        val w = src.width; val h = src.height
+        val nPix = w * h
+        if (nPix <= 0) return null
+        val step = maxOf(1, nPix / 20_000)
+        var sr = 0.0; var sg = 0.0; var sb = 0.0; var n = 0
+        var i = 0
+        while (i < nPix) {
+            val p = src.getPixel(i % w, i / w)
+            sr += (p shr 16 and 0xFF).toDouble()
+            sg += (p shr 8 and 0xFF).toDouble()
+            sb += (p and 0xFF).toDouble()
+            n++
+            i += step
+        }
+        if (n == 0 || sr <= 0 || sg <= 0 || sb <= 0) return null
+        val g = sg / n
+        return floatArrayOf(
+            (g / (sr / n)).toFloat().coerceIn(0.6f, 1.6f),
+            1f,
+            (g / (sb / n)).toFloat().coerceIn(0.6f, 1.6f),
+        )
+    }
 
     /**
      * 对引擎原样的 rgba16 施加 Layer 2，直接出 8 bit Bitmap；16 bit 数据不够时返回 null。
@@ -530,6 +575,9 @@ object Layer2 {
 
         val cx = (w - 1) * 0.5f
         val cy = (h - 1) * 0.5f
+        val awb16 = if (c.rawAwb) RawPre.awbGains16(px, w, h) else null
+        val awbR = awb16?.get(0) ?: 1f
+        val awbB = awb16?.get(2) ?: 1f
         val ctx = Args(
             w = ow, srcW = w, outW = ow, step = st,
             cx = cx, cy = cy,
@@ -539,6 +587,8 @@ object Layer2 {
             satK = satK, zoneMat = zone.first, zoneOff = zone.second,
             vigAmt = vigAmt, vigMid2 = vigMid * vigMid, vig = vig,
             gR = lutG?.get(0), gG = lutG?.get(1), gB = lutG?.get(2),
+            rawMat = RawPre.matrix(c.rawLook), dro = RawPre.droAmount(c.rawDro),
+            awbR = awbR, awbB = awbB, black = c.rawBlack,
         )
 
         val dst = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
@@ -608,10 +658,26 @@ object Layer2 {
             for (x in 0 until outW) {
                 val sx = x * st
                 val si = srcBase + sx * 4
+                // ---- 0 · RAW 预处理 ----
+                var rr0 = (px[si].toInt() and 0xFFFF) * U16_TO_UNIT - c.black
+                var gg0 = (px[si + 1].toInt() and 0xFFFF) * U16_TO_UNIT - c.black
+                var bb0 = (px[si + 2].toInt() and 0xFFFF) * U16_TO_UNIT - c.black
+                val rm = c.rawMat
+                if (rm != null) {
+                    val x = RawPre.applyMatrix(rr0, gg0, bb0, rm)
+                    if (x != null) { rr0 = x[0]; gg0 = x[1]; bb0 = x[2] }
+                }
+                if (c.dro > 0f) {
+                    val l = 0.2126f * rr0 + 0.7152f * gg0 + 0.0722f * bb0
+                    val k = 1f + c.dro * (0.5f - l)
+                    rr0 *= k; gg0 *= k; bb0 *= k
+                }
+                if (c.awbR != 1f || c.awbB != 1f) { rr0 *= c.awbR; bb0 *= c.awbB }
+
                 // ---- 1–4 · 白平衡 / 曝光 / 对比 / 亮度 / 高光阴影 / 黑白场 ----
-                var rr = sampleAt(aR, (px[si].toInt() and 0xFFFF) * U16_TO_UNIT)
-                var gg = sampleAt(aG, (px[si + 1].toInt() and 0xFFFF) * U16_TO_UNIT)
-                var bb = sampleAt(aB, (px[si + 2].toInt() and 0xFFFF) * U16_TO_UNIT)
+                var rr = sampleAt(aR, (max(0f, min(1f, rr0)) * 255f + 0.5f).toInt().coerceIn(0, 255) / 255f)
+                var gg = sampleAt(aG, (max(0f, min(1f, gg0)) * 255f + 0.5f).toInt().coerceIn(0, 255) / 255f)
+                var bb = sampleAt(aB, (max(0f, min(1f, bb0)) * 255f + 0.5f).toInt().coerceIn(0, 255) / 255f)
 
                 // ---- 5 · 饱和度 ----
                 if (satK != 1f) {
@@ -678,6 +744,7 @@ object Layer2 {
         val satK: Float, val zoneMat: FloatArray, val zoneOff: FloatArray,
         val vigAmt: Float, val vigMid2: Float, val vig: Boolean,
         val gR: FloatArray?, val gG: FloatArray?, val gB: FloatArray?,
+        val rawMat: FloatArray?, val dro: Float, val awbR: Float, val awbB: Float, val black: Float,
     )
 
     /** 把一条条带的若干行分给几个线程并行跑。 */
@@ -726,6 +793,22 @@ object Layer2 {
                 var rr = ((p shr 16) and 0xFF) * (1f / 255f)
                 var gg = ((p shr 8) and 0xFF) * (1f / 255f)
                 var bb = (p and 0xFF) * (1f / 255f)
+
+                // ---- 0 · RAW 预处理：黑电平 / Look 矩阵 / DRO ----
+                if (c.black != 0f) {
+                    rr = max(0f, rr - c.black); gg = max(0f, gg - c.black); bb = max(0f, bb - c.black)
+                }
+                val rm = c.rawMat
+                if (rm != null) {
+                    val x = RawPre.applyMatrix(rr, gg, bb, rm)
+                    if (x != null) { rr = x[0]; gg = x[1]; bb = x[2] }
+                }
+                if (c.dro > 0f) {
+                    val l = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb
+                    val k = 1f + c.dro * (0.5f - l)
+                    rr *= k; gg *= k; bb *= k
+                }
+                if (c.awbR != 1f || c.awbB != 1f) { rr *= c.awbR; bb *= c.awbB }
 
                 // ---- 1–4 · 白平衡 / 曝光 / 对比 / 亮度 / 高光阴影 / 黑白场 ----
                 rr = aR[(rr * 255f + 0.5f).toInt().coerceIn(0, 255)]

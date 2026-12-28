@@ -9,6 +9,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.animation.core.animate
@@ -77,32 +78,32 @@ import kotlin.random.Random
  *  3. **声音和震动同一下**（[Feel]）。漏一个，手感就散了。
  */
 object CamSkin {
-    // ---- 壳体 ----
-    val bodyHi = Color(0xFF3A383F)
-    val body = Color(0xFF26242A)
-    val bodyDeep = Color(0xFF17161B)
-    val bodyInk = Color(0xFF0C0B0E)
-    val rim = Color(0xFF6A6772)
+    // ---- 壳体（r171.9.95 暖炭片基，去紫灰冷调） ----
+    val bodyHi = Color(0xFF3E352C)
+    val body = Color(0xFF29221C)
+    val bodyDeep = Color(0xFF19130F)
+    val bodyInk = Color(0xFF0D0805)
+    val rim = Color(0xFF7A6855)
 
-    // ---- 强调色（取自参考图） ----
-    val orange = Color(0xFFF0672A)
-    val orangeHi = Color(0xFFFF9C61)
-    val orangeDeep = Color(0xFFAA3F0B)
-    val purple = Color(0xFF6C3ED6)
-    val purpleHi = Color(0xFF9E79F8)
-    val purpleDeep = Color(0xFF3B1C87)
+    // ---- 强调色（r171.9.95 暗房安全灯琥珀回归，与 Dv.accent 同一语言） ----
+    val orange = Color(0xFFE9A444)
+    val orangeHi = Color(0xFFF5C36E)
+    val orangeDeep = Color(0xFFA65E18)
+    val purple = Color(0xFF96602F)
+    val purpleHi = Color(0xFFC2874B)
+    val purpleDeep = Color(0xFF4E2D12)
 
     // ---- 快门 / 键 ----
-    val paper = Color(0xFFF2EFE8)
-    val paperShade = Color(0xFFD2CEC5)
-    val keyFace = Color(0xFF33313A)
-    val keyHi = Color(0xFF4B4854)
-    val keyDeep = Color(0xFF131216)
+    val paper = Color(0xFFF8EBD5)
+    val paperShade = Color(0xFFD9C3A3)
+    val keyFace = Color(0xFF362C24)
+    val keyHi = Color(0xFF4E4034)
+    val keyDeep = Color(0xFF15100B)
 
     // ---- 字 ----
-    val ink = Color(0xFFF0EDE6)
-    val inkDim = Color(0x99F0EDE6)
-    val inkFaint = Color(0x4DF0EDE6)
+    val ink = Color(0xFFF7EDE0)
+    val inkDim = Color(0x99F7EDE0)
+    val inkFaint = Color(0x4DF7EDE0)
     val amber = Color(0xFFF6BC49)
 
     // ---- 深色面板沿用的旧语义（设置页、回看页）----
@@ -123,7 +124,8 @@ object CamSkin {
     val metalMid = Color(0xFFACA18B)
     val metalLow = Color(0xFF6A6151)
     val metalDark = Color(0xFF3D372D)
-    val accent = Dv.accent
+    // 第 1 轮裁定 1.b：对象初始化时捕获会把色值钉死在夜色，改为 getter 随 blend 走。
+    val accent get() = Dv.accent
     val accentDeep = Color(0xFFB9711F)
     val hot = Color(0xFFE85B32)
     val hotDeep = Color(0xFFB93B18)
@@ -581,7 +583,7 @@ fun BigShutter(
             .clip(CircleShape)
             .background(
                 Brush.verticalGradient(
-                    0f to Color(0xFFFBFAF6),
+                    0f to Color(0xFFFFF8ED),
                     0.42f to CamSkin.paper,
                     1f to CamSkin.paperShade,
                 )
@@ -641,9 +643,9 @@ fun BigShutter(
             // 1) 嵌进壳里的金属座
             drawCircle(
                 brush = Brush.radialGradient(
-                    0f to Color(0xFF3A3740),
+                    0f to Color(0xFF413429),
                     0.72f to Color(0xFF15141A),
-                    1f to Color(0xFF070609),
+                    1f to Color(0xFF0B0704),
                     center = c,
                     radius = R,
                 ),
@@ -666,9 +668,9 @@ fun BigShutter(
             drawCircle(
                 brush = Brush.radialGradient(
                     0f to Color(0xFFFFFFFF),
-                    0.34f to Color(0xFFF7F4EC),
+                    0.34f to Color(0xFFF8EBD5),
                     0.74f to CamSkin.paper,
-                    1f to Color(0xFFC9C4B9),
+                    1f to Color(0xFFD9C3A3),
                     center = hiCenter,
                     radius = domeR * 1.28f,
                 ),
@@ -687,7 +689,7 @@ fun BigShutter(
                 style = Stroke(width = domeR * 0.10f, cap = StrokeCap.Round),
             )
             drawArc(
-                color = Color(0xFF6E6A62).copy(alpha = 0.55f),
+                color = Color(0xFF78644E).copy(alpha = 0.55f),
                 startAngle = 18f, sweepAngle = 144f, useCenter = false,
                 topLeft = Offset(c.x - domeR * 0.90f, c.y - domeR * 0.90f),
                 size = Size(domeR * 1.80f, domeR * 1.80f),
@@ -695,7 +697,7 @@ fun BigShutter(
             )
             // 4) 内侧那圈很淡的凹环：把平面变成曲面
             drawCircle(
-                color = Color(0xFF8B867C).copy(alpha = 0.30f),
+                color = Color(0xFF947B5F).copy(alpha = 0.30f),
                 radius = domeR * 0.60f,
                 center = Offset(c.x, c.y + domeR * 0.04f),
                 style = Stroke(domeR * 0.028f),
@@ -816,8 +818,8 @@ fun ZoomPill(
             .clip(RoundedCornerShape(height / 2))
             .background(
                 Brush.verticalGradient(
-                    0f to Color(0xFF2C2A31),
-                    1f to Color(0xFF141317),
+                    0f to Color(0xFF332920),
+                    1f to Color(0xFF19130E),
                 )
             )
             .drawWithContent {
@@ -901,18 +903,44 @@ fun Engraved(
     )
 }
 
-/** 状态小条（错误提示 / 定时提示）。 */
+/**
+ * 状态小条（错误提示 / 定时提示 / 闪光档位）。
+ *
+ * r171.9.92：以前底和字都是写死的夜色常量（#E61A181D + CamSkin.ink），
+ * 于是切到日光皮肤后「自动闪光」这类提示变成一块压在米白界面上的黑补丁
+ * —— 违反 ui-ux-pro-max-plus 的 Token-driven theming / State contrast parity。
+ * 现在按当前皮肤切换：夜色保持深炭黑 + 暖白字；日光改暖白纸 + 近黑字 +
+ * 1px 发丝边，提示框和按钮用同一套语义 token。
+ */
 @Composable
-fun CamNotice(text: String, modifier: Modifier = Modifier, warm: Boolean = false) {
+fun CamNotice(
+    text: String,
+    modifier: Modifier = Modifier,
+    warm: Boolean = false,
+    dark: Boolean = true,
+) {
+    val bg = when {
+        warm -> CamSkin.orange.copy(alpha = 0.92f)
+        dark -> Color(0xE61A181D)
+        else -> Color(0xEEF4F0E6)
+    }
+    val fg = when {
+        warm -> Color(0xFF1A1010)
+        dark -> CamSkin.ink
+        else -> Color(0xFF2B2620)
+    }
+    val edge = if (dark || warm) Color.Transparent else Color(0x2E9B9282)
     Box(
         modifier
             .clip(RoundedCornerShape(9.dp))
-            .background(if (warm) CamSkin.orange.copy(alpha = 0.92f) else Color(0xE61A181D))
+            .background(bg)
+            .then(if (edge == Color.Transparent) Modifier
+                  else Modifier.border(1.dp, edge, RoundedCornerShape(9.dp)))
             .padding(horizontal = 11.dp, vertical = 6.dp)
     ) {
         Text(
             text,
-            color = if (warm) Color(0xFF1A1010) else CamSkin.ink,
+            color = fg,
             fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 2,
         )
     }
@@ -974,9 +1002,9 @@ fun MetalKnob(
             drawCircle(
                 brush = Brush.linearGradient(
                     0f to CamSkin.metalHi,
-                    0.30f to Color(0xFFA39B89),
-                    0.58f to Color(0xFF57524A),
-                    1f to Color(0xFF1D1B18),
+                    0.30f to Color(0xFFAD9476),
+                    0.58f to Color(0xFF5E4E3D),
+                    1f to Color(0xFF221A13),
                     start = Offset(d * 0.18f, d * 0.06f),
                     end = Offset(d * 0.84f, d * 0.98f),
                 ),
@@ -985,9 +1013,9 @@ fun MetalKnob(
             // 2) 内凹面：中心受光，边缘沉下去
             drawCircle(
                 brush = Brush.radialGradient(
-                    0f to lerp(Color(0xFF3D3A46), CamSkin.orange, glow * 0.20f),
-                    0.66f to Color(0xFF26242B),
-                    1f to Color(0xFF111015),
+                    0f to lerp(Color(0xFF45372B), CamSkin.orange, glow * 0.20f),
+                    0.66f to Color(0xFF2C231C),
+                    1f to Color(0xFF140F0B),
                     center = Offset(d * 0.40f, d * 0.34f),
                     radius = r * 0.95f,
                 ),
@@ -1375,8 +1403,8 @@ fun BodyKey(
             // 壳上的凹坑：只在键的下缘露出来，别的方向被键面盖住
             drawCircle(
                 brush = Brush.radialGradient(
-                    0f to Color(0xFF0A0910).copy(alpha = 0.85f),
-                    0.80f to Color(0xFF0A0910).copy(alpha = 0.55f),
+                    0f to Color(0xFF0D0805).copy(alpha = 0.85f),
+                    0.80f to Color(0xFF0D0805).copy(alpha = 0.55f),
                     1f to Color.Transparent,
                     center = Offset(d * 0.52f, d * 0.60f),
                     radius = r * 1.14f,
@@ -1387,9 +1415,9 @@ fun BodyKey(
             // 键面
             drawCircle(
                 brush = Brush.radialGradient(
-                    0f to Color(0xFF5B5766),
-                    0.46f to Color(0xFF413E4C),
-                    1f to Color(0xFF2A2831),
+                    0f to Color(0xFF635341),
+                    0.46f to Color(0xFF483A2E),
+                    1f to Color(0xFF30261E),
                     center = Offset(d * 0.40f, d * 0.34f),
                     radius = r * 1.22f,
                 ),
@@ -1433,7 +1461,7 @@ fun BodyKey(
         }
         if (glyph != null) {
             Canvas(Modifier.size(size * 0.62f)) {
-                val tint = if (active) CamSkin.amber else Color(0xFFD6D2DA)
+                val tint = if (active) CamSkin.amber else Color(0xFFF3D6A8)
                 glyph(tint, this.size.minDimension)
             }
         } else if (label != null) {
@@ -1441,7 +1469,7 @@ fun BodyKey(
             // 圆钮上三个字母最多 6.6sp，再大就顶到圆边了。
             Text(
                 label,
-                color = if (active) CamSkin.amber else Color(0xFFCFCAD6).copy(alpha = 0.80f),
+                color = if (active) CamSkin.amber else Color(0xFFE6C79B).copy(alpha = 0.80f),
                 fontSize = 6.7.sp,
                 fontWeight = FontWeight.Black,
                 fontFamily = FontFamily.Monospace,
@@ -1580,8 +1608,8 @@ fun FlashToggle(
             // 槽：压进壳里的一条浅凹
             drawRoundRect(
                 brush = Brush.verticalGradient(
-                    0f to Color(0xFF0A090E),
-                    1f to Color(0xFF17161C),
+                    0f to Color(0xFF0D0805),
+                    1f to Color(0xFF1C1510),
                 ),
                 cornerRadius = androidx.compose.ui.geometry.CornerRadius(r),
             )
@@ -1641,9 +1669,9 @@ fun FlashToggle(
                 // 钮体：随档位从炭黑过渡到橙
                 drawCircle(
                     brush = Brush.radialGradient(
-                        0f to lerp(Color(0xFF605B69), Color(0xFFFFA05E), lit),
-                        0.52f to lerp(Color(0xFF3A3742), Color(0xFFF0742C), lit),
-                        1f to lerp(Color(0xFF1B1A21), Color(0xFFBB4610), lit),
+                        0f to lerp(Color(0xFF6B5842), Color(0xFFFFA05E), lit),
+                        0.52f to lerp(Color(0xFF413429), Color(0xFFF0742C), lit),
+                        1f to lerp(Color(0xFF1F1711), Color(0xFFBB4610), lit),
                         center = Offset(d * 0.38f, d * 0.30f),
                         radius = r * 1.24f,
                     ),
@@ -1668,7 +1696,7 @@ fun FlashToggle(
                 withTransform({ translate((d - bolt) / 2f, (d - bolt) / 2f) }) {
                     CamGlyph.flash.invoke(
                         this,
-                        lerp(Color(0xFF8C8494), Color(0xFF1A0D05), lit),
+                        lerp(Color(0xFF9B8368), Color(0xFF1A0D05), lit),
                         bolt,
                     )
                 }
@@ -1905,7 +1933,7 @@ fun LensPill(
                 val rr = androidx.compose.ui.geometry.CornerRadius(r)
                 drawRoundRect(
                     brush = Brush.verticalGradient(
-                        0f to Color(0xFF232229),
+                        0f to Color(0xFF2A2119),
                         1f to Color(0xFF131218),
                     ),
                     cornerRadius = rr,
@@ -1965,7 +1993,7 @@ fun LensPill(
                                 )
                                 Text(
                                     CamOpticsLabels.zoomLabel((l.intrinsicZoom / base).coerceAtLeast(0.1f)),
-                                    color = if (on) Color(0xFF1A1008) else Color(0xFFEDE9F2),
+                                    color = if (on) Color(0xFF1A1008) else Color(0xFFFFF1D6),
                                     fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Black,
                                     fontFamily = FontFamily.Monospace,
@@ -1985,7 +2013,7 @@ fun LensPill(
                             .background(CamSkin.amber.copy(alpha = 0.16f))
                     )
                     Canvas(Modifier.size(height * 0.62f)) {
-                        val tint = if (front) CamSkin.amber else Color(0xFFD6D2DA)
+                        val tint = if (front) CamSkin.amber else Color(0xFFF3D6A8)
                         glyphOf(CamGlyph.flip, tint, this.size.minDimension)
                     }
                 }

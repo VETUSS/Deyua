@@ -257,19 +257,19 @@ fun RollWheel(
             if (vertical) {
                 drawRect(
                     Brush.horizontalGradient(
-                        0f to Color.White.copy(alpha = 0.10f),
-                        0.28f to Color.White.copy(alpha = 0.05f),
-                        0.62f to Color.Black.copy(alpha = 0.10f),
-                        1f to Color.Black.copy(alpha = 0.28f),
+                        0f to Color(0xFFFFE6BF).copy(alpha = 0.10f),
+                        0.28f to Color(0xFFFFE6BF).copy(alpha = 0.05f),
+                        0.62f to Color(0xFF0A0502).copy(alpha = 0.10f),
+                        1f to Color(0xFF0A0502).copy(alpha = 0.28f),
                     )
                 )
             } else {
                 drawRect(
                     Brush.verticalGradient(
-                        0f to Color.White.copy(alpha = 0.10f),
-                        0.28f to Color.White.copy(alpha = 0.05f),
-                        0.62f to Color.Black.copy(alpha = 0.10f),
-                        1f to Color.Black.copy(alpha = 0.28f),
+                        0f to Color(0xFFFFE6BF).copy(alpha = 0.10f),
+                        0.28f to Color(0xFFFFE6BF).copy(alpha = 0.05f),
+                        0.62f to Color(0xFF0A0502).copy(alpha = 0.10f),
+                        1f to Color(0xFF0A0502).copy(alpha = 0.28f),
                     )
                 )
             }
@@ -277,8 +277,8 @@ fun RollWheel(
             // 4) 中段那道光带：塑料/橡胶在高光下的那种窄反光
             val glowStops = arrayOf(
                 0.30f to Color.Transparent,
-                0.42f to Color.White.copy(alpha = 0.13f),
-                0.50f to Color.White.copy(alpha = 0.05f),
+                0.42f to Color(0xFFFFE6BF).copy(alpha = 0.13f),
+                0.50f to Color(0xFFFFE6BF).copy(alpha = 0.05f),
                 0.60f to Color.Transparent,
             )
             drawRect(
@@ -291,16 +291,16 @@ fun RollWheel(
             drawRect(
                 brush = if (vertical)
                     Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = 0.55f),
-                        0.10f to Color.Black.copy(alpha = 0.10f),
-                        0.90f to Color.Black.copy(alpha = 0.10f),
-                        1f to Color.Black.copy(alpha = 0.55f),
+                        0f to Color(0xFF0A0502).copy(alpha = 0.55f),
+                        0.10f to Color(0xFF0A0502).copy(alpha = 0.10f),
+                        0.90f to Color(0xFF0A0502).copy(alpha = 0.10f),
+                        1f to Color(0xFF0A0502).copy(alpha = 0.55f),
                     )
                 else Brush.horizontalGradient(
-                    0f to Color.Black.copy(alpha = 0.55f),
-                    0.10f to Color.Black.copy(alpha = 0.10f),
-                    0.90f to Color.Black.copy(alpha = 0.10f),
-                    1f to Color.Black.copy(alpha = 0.55f),
+                    0f to Color(0xFF0A0502).copy(alpha = 0.55f),
+                    0.10f to Color(0xFF0A0502).copy(alpha = 0.10f),
+                    0.90f to Color(0xFF0A0502).copy(alpha = 0.10f),
+                    1f to Color(0xFF0A0502).copy(alpha = 0.55f),
                 )
             )
         }
@@ -376,6 +376,27 @@ fun RollWheel(
             end = if (vertical) Offset(cross * 0.94f, along / 2f) else Offset(along / 2f, cross * 0.94f),
             strokeWidth = 1.6.dp.toPx(),
         )
+        // [r171.9.93] 准线两侧机加工刻印双线：一道亮、一道暗，读成金属槽口
+        for (side in listOf(-1f, 1f)) {
+            val dx = if (vertical) 2.4.dp.toPx() * side else 0f
+            val dy = if (vertical) 0f else 2.4.dp.toPx() * side
+            drawLine(
+                color = Mate.bevelLight.copy(alpha = 0.45f),
+                start = if (vertical) Offset(cross * 0.06f + dx, along / 2f + dy)
+                        else Offset(along / 2f + dx, cross * 0.06f + dy),
+                end = if (vertical) Offset(cross * 0.16f + dx, along / 2f + dy)
+                      else Offset(along / 2f + dx, cross * 0.16f + dy),
+                strokeWidth = 0.6.dp.toPx(),
+            )
+            drawLine(
+                color = Mate.bevelDark.copy(alpha = 0.45f),
+                start = if (vertical) Offset(cross * 0.84f + dx, along / 2f + dy)
+                        else Offset(along / 2f + dx, cross * 0.84f + dy),
+                end = if (vertical) Offset(cross * 0.94f + dx, along / 2f + dy)
+                      else Offset(along / 2f + dx, cross * 0.94f + dy),
+                strokeWidth = 0.6.dp.toPx(),
+            )
+        }
     }
 }
 

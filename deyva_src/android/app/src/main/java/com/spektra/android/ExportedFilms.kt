@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,10 +23,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -63,54 +68,64 @@ fun ExportedFilmsPage(
 
     DvBackHandler { onClose() }
 
-    // [r121] 和相册同一套结构：内容层挂 source，顶栏玻璃浮在内容之上，
-    // 于是滚动时记录会从玻璃下面穿过去 —— 玻璃里因此有东西可折射。
+    // [第 9 轮 P0-6 / §2.6.1] 全幅根底 = skin_panel_body 整机材质；
+    // 60dp 同源金属页头固定，列表在独立 clipToBounds 视口内滚动，绝不叠进页头。
     val filmSrc = rememberLiquidSource()
-    Box(Modifier.fillMaxSize().background(Dv.root)
+    SkinPageSurface(Modifier.fillMaxSize()
         .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }) {
-        // ① 内容层（不含玻璃）
-        Box(Modifier.fillMaxSize().systemBarsPadding()) {
-        Box(Modifier.fillMaxSize().liquidSource(filmSrc)) {
-            val list = records
-            when {
-                list == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Dv.accent, strokeWidth = 2.dp)
+        Column(Modifier.fillMaxSize().systemBarsPadding()) {
+            val n = records?.size
+            SkinMetalHeader {
+                val backRes = if (DvTheme.night.value) R.drawable.ic_sub_back_night
+                              else R.drawable.ic_sub_back_day
+                Box(Modifier.size(40.dp).semantics { contentDescription = "返回" }
+                    .iosTap(pressDim = 0.7f, haptic = true, onClick = onClose),
+                    contentAlignment = Alignment.Center) {
+                    Image(painterResource(backRes), contentDescription = null,
+                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                        modifier = Modifier.size(18.dp))
                 }
-                list.isEmpty() -> EmptyExports()
-                else -> LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = Dv.Space.gutter, end = Dv.Space.gutter,
-                        top = 78.dp, bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    item(key = "head") {
-                        // [r112] 18sp 粗体标题降级成小标题：顶栏已经写了"已导出胶片"，
-                        // 这里再写一遍"冲洗记录"而且更大，等于一屏两个标题。
-                        Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 14.dp)) {
-                            Text("冲洗记录", color = Dv.label1, fontSize = 19.sp,
-                                fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp)
-                            Spacer(Modifier.height(6.dp))
-                            Text("点一行展开冲洗数据；展开后可以把这张成片放进取景器或观片台，导出成视频 / 动态照片。",
-                                color = Dv.label3, fontSize = 12.sp, lineHeight = 17.sp)
-                        }
+                Spacer(Modifier.width(6.dp))
+                Text("已导出胶片", color = Dv.label1, fontSize = 20.sp,
+                    fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal,
+                    modifier = Modifier.weight(1f))
+                if (n != null) Mono("共 $n 卷", color = Dv.label2, size = 11f)
+            }
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                val list = records
+                when {
+                    list == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = Dv.accent, strokeWidth = 2.dp)
                     }
-                    items(list, key = { it.id }) { rec ->
-                        ExportRow(
-                            ctx = ctx, rec = rec,
-                            expanded = expanded == rec.id,
-                            onToggle = { expanded = if (expanded == rec.id) null else rec.id },
-                            onOpenLive = { style -> onOpenLive(rec, style) },
-                            onDelete = { confirmDelete = rec },
-                        )
+                    list.isEmpty() -> EmptyExports()
+                    else -> LazyColumn(
+                        Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = Dv.Space.gutter, end = Dv.Space.gutter,
+                            top = 10.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
+                    ) {
+                        item(key = "head") {
+                            Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 10.dp)) {
+                                Text("冲洗记录", color = Dv.label1, fontSize = 20.sp,
+                                    fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal)
+                                Spacer(Modifier.height(4.dp))
+                                Text("点一行展开冲洗数据；展开后可以把这张成片放进取景器或观片台，导出成视频 / 动态照片。",
+                                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp)
+                            }
+                        }
+                        items(list, key = { it.id }) { rec ->
+                            ExportRow(
+                                ctx = ctx, rec = rec,
+                                expanded = expanded == rec.id,
+                                onToggle = { expanded = if (expanded == rec.id) null else rec.id },
+                                onOpenLive = { style -> onOpenLive(rec, style) },
+                                onDelete = { confirmDelete = rec },
+                            )
+                        }
                     }
                 }
             }
-        }   // Box(liquidSource)
-        // ② 玻璃层
-        val n = records?.size
-        DvScreenBar("已导出胶片", meta = if (n == null) null else "共 $n 卷",
-            liquid = filmSrc, onBack = onClose)
-        }   // Box(systemBarsPadding)
+        }
     }
 
     // 删除：只删记录与本地副本，相册里的原片不动 —— 文案必须说清楚
@@ -166,62 +181,43 @@ private fun ExportRow(
     // [r114] 记录行从"一条规线分隔的列表项"改成**圆角卡片**。
     // 卡片之间是真的缝（8dp），展开时卡片抬高一级 —— 用户点开的是"这一张"，
     // 不是"这一行"，形状要跟着说这件事。
-    Column(Modifier.fillMaxWidth()
-        .cardSurface(radius = Dv.rCard,
-            // [r148.5] 收起态原来写死 `0xFFF7F3EB` —— 那是**米白纸时代**的"比纸暗一格"。
-            // 全套换成黑铝机身之后，这一条成了整页唯一一块米白，而且这块底上写的还是
-            // `Dv.label1`（近白）→ 胶片名、时间、尺寸全部隐形，用户只看到一块白板。
-            // 现在按机身令牌分两级：收起 = panel，展开 = panelRaised（"点开抬高一级"）。
-            fill = if (expanded) Dv.panelRaised else Dv.panel,
-            rimTop = 0.10f, rimBottom = 0.02f)) {
+    // [v2.9 §2.7] 平底列表行：缩略图 56×42dp 圆角 2dp + 衬线片名 + Mono 元信息 + 详情 ›，行间 1dp track
+    // [第 9 轮 P0-6] 行底透明，透出机身颗粒；展开态靠冲洗数据与 1dp track 分隔，不铺 panelTop
+    Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().iosTap(pressDim = 0.62f) { onToggle() }
-                .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
+            Modifier.fillMaxWidth().heightIn(min = 76.dp).iosTap(pressDim = 0.62f) { onToggle() }
+                .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 缩略图：4:5 的相纸比例，边上一圈极细的暖白，像一张小样
-            Box(Modifier.width(66.dp).height(82.dp).clip(RoundedCornerShape(Dv.rTile))
-                .background(Dv.root).border(1.dp, Dv.Surface.flat, RoundedCornerShape(Dv.rTile))) {
+            Box(Modifier.width(56.dp).height(42.dp).clip(RoundedCornerShape(2.dp))
+                .background(Dv.root).border(1.dp, Dv.track, RoundedCornerShape(2.dp))) {
                 val b = thumb
                 if (b != null) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(),
                     contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                 else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Dv.accent, strokeWidth = 1.5.dp, modifier = Modifier.size(16.dp))
-                }
-                // 右下角一枚小小的 live 标记：这两张图随时可以"动起来"
-                Box(Modifier.align(Alignment.BottomEnd).padding(4.dp)
-                    .clip(RoundedCornerShape(Dv.rTile)).background(Color.Black.copy(alpha = 0.5f))
-                    .padding(horizontal = 4.dp, vertical = 1.dp)) {
-                    Text("LIVE", color = Dv.orangeLight, fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp)
+                    CircularProgressIndicator(color = Dv.accentText, strokeWidth = 1.5.dp, modifier = Modifier.size(16.dp))
                 }
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(rec.filmLabel, color = Dv.label1, fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(2.dp))
                 Text(
                     if (rec.mode == "相纸") rec.printLabel else "${rec.printLabel} · ${rec.mode}",
                     color = Dv.label2, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(5.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stampOf(rec.ts), color = Dv.label3, fontSize = 11.sp)
-                    Text(" · ", color = Dv.label4, fontSize = 11.sp)
-                    Text("${rec.width}×${rec.height}", color = Dv.label3, fontSize = 11.sp, fontFamily = Dv.mono)
-                    Text(" · ", color = Dv.label4, fontSize = 11.sp)
-                    Text(rec.formatLabel, color = Dv.label3, fontSize = 11.sp)
-                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "${stampOf(rec.ts)} · ${rec.width}×${rec.height} · ${rec.formatLabel}",
+                    color = Dv.label3, fontSize = 11.sp, fontFamily = Dv.mono,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
             Spacer(Modifier.width(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (expanded) "收起" else "详情", color = if (expanded) Dv.accent else Dv.label3,
-                    fontSize = 11.sp)
-                Spacer(Modifier.width(4.dp))
-                GlyphIcon(Glyph.Chevron, if (expanded) Dv.accent else Dv.label3, 14.dp,
-                    rotation = if (expanded) 180f else 0f)
-            }
+            Text(if (expanded) "收起" else "详情 ›",
+                color = if (expanded) Dv.accentText else Dv.label3, fontSize = 11.sp)
         }
 
         AnimatedVisibility(
@@ -271,7 +267,8 @@ private fun ExportRow(
                 }
             }
         }
-        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)
+            .height(1.dp).background(Dv.track.copy(alpha = 0.55f)))
     }
 }
 
@@ -295,16 +292,15 @@ private fun LiveAction(
     modifier: Modifier, glyph: Glyph, title: String, sub: String, tint: Color, onClick: () -> Unit,
 ) {
     Column(
-        modifier.clip(RoundedCornerShape(Dv.rTile))
-            .background(Brush.verticalGradient(listOf(tint.copy(alpha = 0.20f), tint.copy(alpha = 0.08f))))
-            .border(1.dp, tint.copy(alpha = 0.35f), RoundedCornerShape(Dv.rTile))
+        modifier.clip(RoundedCornerShape(3.dp))
+            .border(1.dp, Dv.track.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
             .iosTap(pressScale = 0.97f, pressDim = 0.8f, haptic = true) { onClick() }
             .padding(horizontal = 10.dp, vertical = 10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            GlyphIcon(glyph, tint, 16.dp)
+            GlyphIcon(glyph, Dv.accentText, 16.dp)
             Spacer(Modifier.width(6.dp))
-            Text(title, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, color = Dv.accentText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(3.dp))
         Text(sub, color = Dv.label3, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -313,9 +309,8 @@ private fun LiveAction(
 
 @Composable
 private fun SmallAction(modifier: Modifier, label: String, danger: Boolean = false, onClick: () -> Unit) {
-    Box(modifier.height(34.dp).clip(RoundedCornerShape(Dv.rTile))
-        // [r122] 白 5.5% → 黑 4.5%：这两个小动作按钮翻亮后是隐形的。
-        .background(if (danger) Dv.red.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.045f))
+    Box(modifier.height(34.dp).clip(RoundedCornerShape(3.dp))
+        .border(1.dp, Dv.track.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
         .iosTap(pressDim = 0.7f) { onClick() }, contentAlignment = Alignment.Center) {
         Text(label, color = if (danger) Dv.red else Dv.label2, fontSize = 11.sp)
     }

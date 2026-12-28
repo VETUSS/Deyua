@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -135,6 +137,8 @@ fun Modifier.iosTap(
     haptic: Boolean = false,
     pressScale: Float = 1f,
     pressDim: Float = 0.45f,
+    // [r171.9.93] 按下态回调：让材质层从「凸起受光」翻到「压进机身」，供全组件接入。
+    onPressedChange: (Boolean) -> Unit = {},
     onClick: () -> Unit,
 ): Modifier {
     val ctx = LocalContext.current
@@ -157,11 +161,20 @@ fun Modifier.iosTap(
         if (down) pressDim else 1f,
         if (down) Motion.pressDown() else Motion.pressUp(),
         label = "iosPressDim")
+    // [r171.9.89] 实体按压补上「微压」这一维：有缩放的按钮（胶囊 / 方格 / 图标键）
+    // 按下时下沉 0.9dp，抬起过冲时顺势回弹到原位上方一点点。文字按钮
+    // （pressScale = 1f）不动，沿用 iOS 导航栏的「只变暗」。
+    // 用 scale 反推按压进度而不是再加一条弹簧：按下、抬起、过冲三条轨天然同相，
+    // 不会出现"缩完了才慢慢沉下去"的错位。
+    val dropPx = with(LocalDensity.current) { 0.9.dp.toPx() }
+    val pressSpan = 1f - pressScale
+    LaunchedEffect(down) { onPressedChange(down) }
     return this
         .graphicsLayer {
             scaleX = scale
             scaleY = scale
             alpha = dim
+            translationY = if (pressSpan > 0.001f) (1f - scale) / pressSpan * dropPx else 0f
         }
         .clickable(interactionSource = src, indication = null, enabled = enabled) {
             if (haptic) Haptics.tick(ctx)
@@ -254,7 +267,9 @@ fun GlyphIcon(
         Modifier.size(box).graphicsLayer { rotationZ = rotation }
     ) {
         val s = size.minDimension
-        val stroke = s * 0.077f
+        // [r171.9.93] 图标刻印笔画：1.7→1.55dp 等效（s*0.070），让全套图形更像
+        // 仪器面板上的激光刻线，而不是粗头系统图标；关键图形另加端帽/刻度细节。
+        val stroke = s * 0.070f
         val c = center
         when (glyph) {
             Glyph.Undo -> {
@@ -280,6 +295,13 @@ fun GlyphIcon(
                     lineTo(base.x - n.x * half, base.y - n.y * half)
                     close()
                 }, tint)
+                // 弧尾端帽刻线：与回位盘的机加工端帽同一笔
+                val e = Math.toRadians(250.0)
+                val cs = kotlin.math.cos(e).toFloat(); val sn = kotlin.math.sin(e).toFloat()
+                val ex = c.x + r * cs; val ey = c.y + r * sn
+                drawLine(tint, Offset(ex - sn * s * 0.028f, ey + cs * s * 0.028f),
+                    Offset(ex + sn * s * 0.028f, ey - cs * s * 0.028f),
+                    strokeWidth = stroke * 0.7f, cap = StrokeCap.Round)
             }
             Glyph.More -> {
                 val r = s * 0.068f
@@ -421,6 +443,9 @@ fun GlyphIcon(
                     drawLine(tint, Offset(x, y), Offset(x, y - sy * arm), strokeWidth = stroke, cap = StrokeCap.Round)
                 }
                 drawCircle(tint, radius = s * 0.045f, center = c)
+                // 中心十字准星外环：取景器的刻印光学环
+                drawCircle(tint, radius = s * 0.105f, center = c,
+                    style = Stroke(width = stroke * 0.55f))
             }
             // [r50] 观片台：一枚灯箱（圆 + 上下两道光）
             Glyph.Lamp -> {
@@ -497,6 +522,12 @@ fun GlyphIcon(
                 }, tint, style = Stroke(width = stroke * 0.85f, join = StrokeJoin.Round))
                 drawCircle(tint, radius = h * 0.29f, center = Offset(c.x, tp + h * 0.52f),
                     style = Stroke(width = stroke * 0.9f))
+                // [r171.9.93] 镜头内刻点 + 机身右下采光窗，精密相机刻印细节
+                drawCircle(tint, radius = s * 0.025f, center = Offset(c.x, tp + h * 0.52f))
+                drawLine(tint,
+                    Offset(l + w * 0.82f, tp + h * 0.24f),
+                    Offset(l + w * 0.82f, tp + h * 0.40f),
+                    strokeWidth = stroke * 0.65f, cap = StrokeCap.Round)
             }
             // [r68] 闪光灯：一道折线闪电
             Glyph.Flash -> {
@@ -535,6 +566,9 @@ fun GlyphIcon(
                     strokeWidth = stroke * 0.9f, cap = StrokeCap.Round)
                 drawLine(tint, Offset(c.x, c.y), Offset(c.x + r * 0.48f, c.y + r * 0.18f),
                     strokeWidth = stroke * 0.9f, cap = StrokeCap.Round)
+                // 12 点刻线：机械计时器的整点标记
+                drawLine(tint, Offset(c.x, c.y - r), Offset(c.x, c.y - r * 0.80f),
+                    strokeWidth = stroke * 0.6f, cap = StrokeCap.Round)
             }
             // [r69] 调整：三条滑轨，每条上一个小圆点（"可调"最直白的符号）
             Glyph.Sliders -> {
@@ -546,6 +580,11 @@ fun GlyphIcon(
                     drawLine(tint, Offset(c.x - w, y), Offset(c.x + w, y),
                         strokeWidth = stroke * 0.85f, cap = StrokeCap.Round)
                     drawCircle(tint, radius = s * 0.062f, center = Offset(c.x + w * knobs[i], y))
+                    // 轨道两端刻印挡块，和刻度推杆的端帽同一套工艺
+                    for (ex in listOf(c.x - w, c.x + w)) {
+                        drawLine(tint, Offset(ex, y - s * 0.035f), Offset(ex, y + s * 0.035f),
+                            strokeWidth = stroke * 0.55f, cap = StrokeCap.Round)
+                    }
                 }
             }
             // [r69] 滤镜：三枚交叠的圆（彩色滤镜转盘的语汇）

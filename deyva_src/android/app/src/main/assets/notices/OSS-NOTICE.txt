@@ -1,0 +1,52 @@
+Deyva 开源组件与第三方研究来源署名（r171.9.101）
+==================================================
+
+本版本按 Lumi 400 致谢文件所列开源项目接入以下能力，各组件保留原有许可：
+
+1. Depth Anything V2 Small (ViT-S) — Apache-2.0
+   上游 https://github.com/DepthAnything/Depth-Anything-V2
+   用于计算虚化的单体深度估计（可选替换 MiDaS）。仅 Small 为 Apache-2.0；
+   Base / Large / Giant 为 CC-BY-NC-4.0，未使用。
+   许可见 Apache-2.0-DepthAnythingV2.txt
+
+2. Shitsukan Diffusion Kit 1.0.2 — MIT © 2026 Stephan Wagner
+   https://github.com/50asa/shitsukan-diffusion-kit
+   HighlightExtract.dctl 与 ProMistVeil.dctl 公式及 4-tap 场景线性 bloom 配方
+   移植为 Kotlin/CPU 实现，见 FotoFilmDiffusion.kt。
+   许可见 MIT-Shitsukan.txt
+
+3. BirdColorBase — MIT © 2024 Peter Dunn
+   https://github.com/BirdColorBase/home
+   选取 Dunning/Endler、Stoddard/Prum、Dale 三份研究组数据中的 32 条真实羽毛
+   反射光谱（300–700nm，2nm 分箱重采样至 400–700nm / 10nm），
+   见 assets/oss/bird_spectra.json。
+   许可见 MIT-BirdColorBase.txt
+
+4. Oklab — MIT / Public Domain © 2020 Björn Ottosson
+   色彩变换公式用于 Oklab L/C/h 调色与光谱染色。
+   许可见 MIT-Oklab.txt
+
+5. Barlow Semi Condensed — SIL OFL 1.1 © 2017 The Barlow Project Authors
+   https://github.com/jpt/barlow
+   用于仪表读数与参数数字。许可见 OFL-Barlow.txt
+
+6. Glow Sans SC Condensed — SIL OFL 1.1 © 2020 Celestial Phineas / Glow Sans,
+   © 2021 Project Welai. https://github.com/welai/glow-sans
+   用于中文窄体正文。许可见 OFL-GlowSans.txt
+
+7. Local format and record definitions / ExternalPaperContainer — MIT
+   © 2026 JI CHANGYUAN。外部相纸包 JSON 容器实现见 OssCore.kt。
+   许可见 MIT-ExternalPaperContainer.txt
+
+8. 光谱研究参考数据（仅作解析拟合 / 用户自行导入）
+   · CIE 数据集 — CC BY-SA 4.0（本应用仅使用解析拟合的观察者函数与光源相对功率，
+     未随包复制 CIE 原始数据文件）
+   · USGS Spectral Library Version 7（Kokaly et al. 2017）— 美国政府公有领域
+   · NIST Reference Data Set of Human Skin Reflectance（Cooksey et al. 2017）— 公有领域
+   · Dorin et al. (2023) 澳洲花卉与背景光谱 — CC BY 4.0
+   · Paul Centore 2007 Munsell 反射谱 / 东芬兰大学 UEF 光谱库 — 需另行确认授权
+   以上数据可通过「开源组件 → 自定义光谱库」导入 CSV/JSON。
+
+9. 非开源，未使用其代码或数据
+   Lumi 400 本体与 Lumi-Nature 引擎、Kodak E-4050 / E-4021 技术出版物、
+   ISO 5/3-1984、Makina 67 快门录音。

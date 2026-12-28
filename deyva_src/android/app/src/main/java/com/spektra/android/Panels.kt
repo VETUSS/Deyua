@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -36,6 +37,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -231,6 +235,9 @@ fun FilmPaperTab(
     showSubtabs: Boolean = true,
     /** [r157] 空状态：格子改画胶片包装盒，不渲染彩条测试帧。 */
     usePackageArt: Boolean = false,
+    /** [第3轮] 胶片页外壳样式：3 列 112dp 胶片盒封面，撤掉底部曝光滑杆。 */
+    shelfStyle: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     // section = 0 胶片, 1 相纸。
     //
@@ -287,7 +294,7 @@ fun FilmPaperTab(
         Diagnostics.log("thumb", "网格 section=$section ${all.size} 格 · 缓存 ${thumbCache.size} 张 · 缺 $miss")
     }
 
-    Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+    Column(modifier.fillMaxWidth().fillMaxHeight()) {
         if (showSubtabs) {
             UnderlineTabs(
                 labels = listOf("胶片", "相纸"), index = section,
@@ -502,7 +509,7 @@ fun FilmPaperTab(
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     shownGroups.forEach { g ->
@@ -531,6 +538,26 @@ fun FilmPaperTab(
                             val onClick = {
                                 if (section == 0) onFilmVariant(v.id) else onPrintVariant(v.id)
                                 filterOpen = false
+                            }
+                            // [第3轮] 胶片页外壳样式：四套底盒模板 + 叠印 + 1.5dp 琥珀外圈；
+                            // 其余筛选 / 选片回调与上面完全一致，不改任何内部逻辑。
+                            if (shelfStyle) {
+                                // [第 10 轮] 与旧版 FilmThumb 同一套缓存键与近邻回退：
+                                // 导入照片后每格盒面标签窗里显示该胶片 / 相纸对应的色调缩略图。
+                                val me = v.id
+                                // usePackageArt=true = 还没导入照片：保持本次新胶片盒默认图标，
+                                // 不把引擎测试帧的彩虹占位塞进盒面标签窗。
+                                val thumbBmp = if (usePackageArt) null else
+                                    thumbCache[if (section == 0) "$me@$printVariant" else "$filmVariant@$me"]
+                                        ?: thumbCache.entries.firstOrNull {
+                                            (if (section == 0) it.key.substringBefore('@') else it.key.substringAfter('@')) == me
+                                        }?.value
+                                FilmShelfCard(
+                                    id = v.id, label = v.label, selected = sel,
+                                    reduceMotion = reduceMotion, onClick = onClick,
+                                    slot = idx % 3, thumb = thumbBmp,
+                                )
+                                return@itemsIndexed
                             }
                             // [r114] 双片（胶片 / 相纸）的选中态。
                             //
@@ -623,6 +650,8 @@ fun FilmPaperTab(
             }
         }
 
+        // [第3轮] 曝光滑杆搬到「调色」页作主角，胶片页不再出现（也不放回到默认值按钮）
+        if (!shelfStyle) {
         // ---- 胶片曝光：一行装完（r106）----
         //
         // 以前是 ParamRow(20dp) + 48dp 滑杆 = 70dp 的固定开销，占掉了半开档里
@@ -650,6 +679,7 @@ fun FilmPaperTab(
             }
             Spacer(Modifier.width(4.dp))
         }
+        } // if (!shelfStyle)
     }
 }
 
@@ -863,6 +893,10 @@ fun FormatTab(
     darkroom: DarkroomCfg, onDarkroom: (DarkroomCfg) -> Unit, onDarkroomCommit: () -> Unit,
     camera: CameraCfg, onCamera: (CameraCfg) -> Unit, onCameraCommit: () -> Unit,
     onReseed: () -> Unit,
+    // [r171.9.102] 上游 2.4.1 / iOS 1.4.0 的漏光骰子与「相机自带」
+    onShuffleLeak: () -> Unit,
+    onRestoreCameraLeak: () -> Unit,
+    canRestoreCameraLeak: Boolean,
     // [r19] 「校色 / 原色」的常驻第二入口（胶片页上是一排两档，这里是明细 + 解释）。
     filmTrueColor: Boolean, onFilmTrueColor: (Boolean) -> Unit,
     // 原色模式下这支胶片自带的两支滤片偏移（CC）。滤片读数要把这一份算进去，
@@ -886,6 +920,14 @@ fun FormatTab(
     // 滚动位置和折叠状态一样，属于「用户当前在干什么」，必须比组合树活得长。
     scrollState: ScrollState,
     reduceMotion: Boolean,
+    /** [第3轮] 出片页形态：只渲染「画幅 + 几何」与「高级调校」入口，顶部加已导出/批量冲洗。 */
+    outputOnly: Boolean = false,
+    /** [第8轮] 高级调校二级页：直接渲染 8 组真实控件，跳过画幅/入口与只读占位行。 */
+    outputAdvanced: Boolean = false,
+    onOpenAdvanced: () -> Unit = {},
+    onOpenExports: () -> Unit = {},
+    onOpenBatch: () -> Unit = {},
+    onOpenExportFormat: () -> Unit = {},
 ) {
     // 折叠状态只是"看哪一组"，与参数无关，不参与配方。
     // 默认只展开「画幅」—— 回到 r94 及以前的样子。r95 试过把「颗粒 · 光晕」也展开，
@@ -898,14 +940,28 @@ fun FormatTab(
     val applyDate: (DateBackCfg) -> Unit = { c -> onDateBack(c); onDateBackCommit() }
 
     Column(
-        Modifier.fillMaxWidth().fillMaxHeight()
+        Modifier.fillMaxWidth()
             .verticalScroll(scrollState)
             .padding(vertical = 2.dp)
     ) {
+        // [第8轮] 高级调校二级页：直接落进 8 组真实控件
+        if (!outputAdvanced) {
+        // [第3轮] 出片页顶部入口：已导出胶片 / 批量冲洗；画布色域移进本页折叠区
+        if (outputOnly) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 6.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DvChip("已导出胶片", false, onOpenExports, size = 11, action = true)
+                DvChip("批量冲洗", false, onOpenBatch, size = 11, action = true)
+            }
+        }
         // [r171.9.8] 画布色域做成可展开：默认只有一行「画布色域 / 当前值 / 展开箭头」，
         // 与下面的「画幅 / 曝光」各行同构；展开后才出现选择条与说明。
         // 原来它常驻占掉调校页顶部一整行 + 一行说明，把下面的选项往下挤。
         // 文字与界面统一用 Dv.Type.body / Dv.label2，不再单独加字距。
+        if (!outputOnly) {
         var gamutOpen by remember { mutableStateOf(false) }
         Row(
             Modifier.fillMaxWidth()
@@ -945,6 +1001,7 @@ fun FormatTab(
                 modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp),
             )
         }
+        } // if (!outputOnly)
 
         // ================= 0 · 画幅 =================
         Section("画幅", "geometry", 0, 0 in open, ::toggle,
@@ -960,14 +1017,15 @@ fun FormatTab(
             // 会跳到暗房去"。现在控件常驻（片边开着时只是被片门接管，关掉片边就生效），
             // 只在顶上多一条说明，高度几乎不变，视口因此不动。
             if (overscanActive) {
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Dv.rTile))
-                    .background(Dv.accent.copy(alpha = 0.07f))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                // [第 9 轮 P0-4] 平底提示条：透明透出机身 + 1dp track 4dp 细框，不铺 panelTop 平色
+                Row(Modifier.fillMaxWidth()
+                    .border(1.dp, Dv.track.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    GlyphIcon(Glyph.Undo, Dv.accent, 14.dp)
+                    Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accentText))
                     Spacer(Modifier.width(8.dp))
                     Text("片边已开启：画框与画幅由片边控制，下方裁剪与拉直暂不生效；关闭片边后恢复。",
-                        color = Dv.orangeLight, fontSize = 11.sp, lineHeight = 14.sp)
+                        color = Dv.label2, fontSize = 11.sp, lineHeight = 14.sp)
                 }
                 Spacer(Modifier.height(8.dp))
             }
@@ -994,12 +1052,41 @@ fun FormatTab(
             Spacer(Modifier.height(6.dp))
             SwitchRow("水平翻转", flipH, onFlipH)
             SwitchRow("垂直翻转", flipV, onFlipV)
+            // [第3轮] 出片页把「画布色域」收进本页折叠区
+            if (outputOnly) {
+                Spacer(Modifier.height(6.dp))
+                ParamRow("画布色域",
+                    if (canvasGamut == "Adobe RGB (1998)") "Adobe RGB" else canvasGamut)
+                DvPickerBar(
+                    labels = GamutProof.NAMES.map { if (it == "Adobe RGB (1998)") "Adobe RGB" else it },
+                    index = GamutProof.NAMES.indexOf(canvasGamut).coerceAtLeast(0),
+                    onSelect = { onCanvasGamut(GamutProof.NAMES[it]) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
+                    reduceMotion = reduceMotion,
+                )
+            }
         }
+
+        if (outputOnly) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter,
+                    top = 6.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("输出格式", color = Dv.label2, fontSize = Dv.Type.body.sp)
+                Spacer(Modifier.weight(1f))
+                Text("JPEG / PNG / TIFF · 导出时选", color = Dv.label3, fontSize = Dv.Type.micro.sp)
+                Spacer(Modifier.width(6.dp))
+                DvChip("选择", false, onOpenExportFormat, size = 11, action = true)
+            }
+        } // if (outputOnly)
+        } // !outputAdvanced
 
         // ================= 1 · 颗粒 · 光晕 =================
         // 原来这块叫「影调」，与顶部页签「影调」撞名（那边是 Layer 2 的色温/曝光）。
         // 改名之后，折叠头上那个 %.2f× 才是能被读懂的读数：它就是颗粒的有效值。
         Section("颗粒 · 光晕", "grain", 1, 1 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 1 else 1,
             trailing = { Label("%.2f×".format(minOf(grain * grainOwn, StockGrain.MAX)), color = Dv.label3, size = 10.5f) }) {
             SwitchRow("移除防光晕层", antihalationRemoved, onAntihalation)
             // 1× 是"这支胶片本来的颗粒"，大于 1 才是加浓。有效值夹在 2.0（引擎上限）。
@@ -1036,115 +1123,9 @@ fun FormatTab(
             }
         }
 
-        // ================= 6 · 解码曲线 =================
-        Section("解码曲线", "decode", 6, 6 in open, ::toggle,
-            trailing = {
-                if (!sceneCurve.isIdentity) {
-                    Label(if (sceneApplied) "已应用" else "待应用",
-                        color = if (sceneApplied) Dv.accent else Orange, size = 10.5f)
-                }
-            }) {
-            Text(
-                "调整进入胶片前的动态范围，松手后自动按原片重算。",
-                color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp,
-                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp)
-            )
-            // [r49.3] 「拖了没反应」的另一半原因：主图默认开着自动曝光，它会把整体
-            // 亮度重新配平到中灰。于是「场景曝光」表现为胶片吃到的光量变了（高光余量、
-            // 颗粒、光晕跟着变），画面中灰却还是那个中灰 —— 看着就像滑杆没用。
-            // 这一句必须写在这里，否则用户永远以为是功能坏了。
-            if (!sceneSupported) {
-                // RAW 走引擎 LibRaw 解码，像素从头到尾没进过 Java 堆，这条曲线在
-                // 宿主侧无从下手。以前这里照样给三个能拖的滑杆，拖完点「应用」也只是
-                // 把整张图重新导入一遍 —— 用户看到的就是「解码曲线完全没有效果」。
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Dv.rTile))
-                    .background(Orange.copy(alpha = 0.08f))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("当前 RAW 照片不支持解码曲线，请导入 JPEG / PNG 后使用。",
-                        color = Dv.orangeLight, fontSize = 11.sp, lineHeight = 14.sp)
-                }
-            } else {
-            Text(
-                "自动曝光会平衡整体亮度；场景曝光改变进光量，阴影/高光调整影调形状。",
-                color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
-                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp)
-            )
-            ParamBlock("场景曝光", "%+.1f EV".format(sceneCurve.ev), note = "−3…+3") {
-                TickerSlider(
-                    value = sceneCurve.ev,
-                    onValueChange = { onSceneCurve(sceneCurve.copy(ev = it)) },
-                    onValueChangeFinished = onSceneCommit,
-                    valueRange = -3f..3f, snapStep = 0.1f, majorStep = 1f,
-                    reduceMotion = reduceMotion, default = 0f)
-            }
-            ParamBlock("阴影", "%.2f".format(sceneCurve.shadow), note = "0–1") {
-                TickerSlider(
-                    value = sceneCurve.shadow,
-                    onValueChange = { onSceneCurve(sceneCurve.copy(shadow = it)) },
-                    onValueChangeFinished = onSceneCommit,
-                    valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f,
-                    reduceMotion = reduceMotion, default = 0f)
-            }
-            ParamBlock("高光", "%.2f".format(sceneCurve.highlight), note = "0–1") {
-                TickerSlider(
-                    value = sceneCurve.highlight,
-                    onValueChange = { onSceneCurve(sceneCurve.copy(highlight = it)) },
-                    onValueChangeFinished = onSceneCommit,
-                    valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f,
-                    reduceMotion = reduceMotion, default = 0f)
-            }
-            Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    when {
-                        sceneCurve.isIdentity -> "与原片一致"
-                        sceneApplied -> "已按此曲线重算"
-                        else -> "松手即生效；若没变，点右侧重算"
-                    },
-                    color = if (sceneApplied) Dv.label3 else Orange, fontSize = 11.sp,
-                    modifier = Modifier.weight(1f)
-                )
-                // 松手已经自动重算，这个按钮是"手动再跑一遍"的兜底（例如上次重算失败）
-                DvMiniButton("重算") { onApplySceneCurve() }
-            }
-            }   // sceneSupported
-        }
-
-        // ================= 3 · 叠片 =================
-        Section("叠片", "composite", 3, 3 in open, ::toggle,
-            trailing = { if (pairActive) Label("半格组", color = Orange, size = 10.5f) }) {
-            Text(
-                "两张画面放进同一格底片：双曝是两次曝光的光相加，半格组是同一格里并排两格 18×24",
-                color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp,
-                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 6.dp)
-            )
-            CompositeRow("双重曝光", "第二张的光叠在现在这张上", "选择第二张", compositeBusy, onDoubleExposure)
-            CompositeRow("半格组", "左右两格，共用这支胶片与相纸", if (pairActive) "重选第二张" else "选择第二张",
-                compositeBusy, onHalfFramePair)
-            if (pairActive) {
-                Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("半格组开启中 · 片幅已锁 135 半格", color = Dv.accent, fontSize = 11.sp,
-                        modifier = Modifier.weight(1f))
-                    Text("退出", color = Dv.label2, fontSize = 11.sp,
-                        modifier = Modifier.clip(androidx.compose.foundation.shape.CircleShape)
-                            .iosTap(pressDim = 0.6f, haptic = true) { onPairOff() }
-                            .padding(horizontal = 12.dp, vertical = 6.dp))
-                }
-            }
-            if (canUndoComposite) {
-                Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("想回到叠片之前那张？", color = Dv.label3, fontSize = 11.sp,
-                        modifier = Modifier.weight(1f))
-                    Text("撤销叠片", color = Dv.label2, fontSize = 11.sp,
-                        modifier = Modifier.clip(androidx.compose.foundation.shape.CircleShape)
-                            .iosTap(pressDim = 0.6f, haptic = true) { onUndoComposite() }
-                            .padding(horizontal = 12.dp, vertical = 6.dp))
-                }
-            }
-        }
-
         // ================= 2 · 片边 =================
         Section("片边", "overscan", 2, 2 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 2 else 2,
             trailing = { DvToggle(overscanActive, onOverscanActive, desc = "片边") }) {
             if (!overscanActive) {
                 Text("开启后按所选片幅重排画面：片门、齿孔、片基上的厂商边码都会出现",
@@ -1230,6 +1211,22 @@ fun FormatTab(
                             else -> it
                         }
                     })
+                // [r171.9.102] Shuffle：每按一次给漏光新位置与形态；「相机自带」回到掷骰子前。
+                Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("漏光骰子", color = Dv.label2, fontSize = Dv.Type.body.sp)
+                        Text("换一个漏光位置与形态，不动片边", color = Dv.label3, fontSize = 11.sp)
+                    }
+                    DvChip("掷骰子", false, onShuffleLeak, size = 11, action = true)
+                    Spacer(Modifier.width(6.dp))
+                    if (canRestoreCameraLeak) {
+                        DvChip("相机自带", false, onRestoreCameraLeak, size = 11, action = true)
+                    } else {
+                        Text("相机自带", color = Dv.label3, fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp))
+                    }
+                }
                 EnumRow("片门", listOf("auto", "square", "rounded", "eared", "shouldered", "kicked"),
                     overscanGate, onOverscanGate)
                 EnumRow("齿孔", listOf("white", "black"), overscanHoles, onOverscanHoles)
@@ -1271,21 +1268,58 @@ fun FormatTab(
                 }
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("随机种子", color = Dv.label2, fontSize = 13.sp)
-                        Text("换一卷新的片基：片边纹理与帧号都会重排", color = Dv.label3, fontSize = 11.sp)
+                        Text("随机片边", color = Dv.label2, fontSize = 13.sp)
+                        Text("换一卷新片基：两套引擎的片边纹理、帧号与漏光一起重排", color = Dv.label3, fontSize = 11.sp)
                     }
                     Box(Modifier.clip(RoundedCornerShape(Dv.rChip))
                         .background(Dv.accentSoft)
                         .iosTap(pressScale = 0.95f, pressDim = 0.8f, haptic = true) { onReseed() }
                         .padding(horizontal = 14.dp, vertical = 7.dp)) {
-                        Text("换卷", color = Dv.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("重掷", color = Dv.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
 
+
+        // ================= 3 · 叠片 =================
+        Section("叠片", "composite", 3, 3 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 3 else 3,
+            trailing = { if (pairActive) Label("半格组", color = Orange, size = 10.5f) }) {
+            Text(
+                "两张画面放进同一格底片：双曝是两次曝光的光相加，半格组是同一格里并排两格 18×24",
+                color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp,
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 6.dp)
+            )
+            CompositeRow("双重曝光", "第二张的光叠在现在这张上", "选择第二张", compositeBusy, onDoubleExposure)
+            CompositeRow("半格组", "左右两格，共用这支胶片与相纸", if (pairActive) "重选第二张" else "选择第二张",
+                compositeBusy, onHalfFramePair)
+            if (pairActive) {
+                Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("半格组开启中 · 片幅已锁 135 半格", color = Dv.accent, fontSize = 11.sp,
+                        modifier = Modifier.weight(1f))
+                    Text("退出", color = Dv.label2, fontSize = 11.sp,
+                        modifier = Modifier.clip(androidx.compose.foundation.shape.CircleShape)
+                            .iosTap(pressDim = 0.6f, haptic = true) { onPairOff() }
+                            .padding(horizontal = 12.dp, vertical = 6.dp))
+                }
+            }
+            if (canUndoComposite) {
+                Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("想回到叠片之前那张？", color = Dv.label3, fontSize = 11.sp,
+                        modifier = Modifier.weight(1f))
+                    Text("撤销叠片", color = Dv.label2, fontSize = 11.sp,
+                        modifier = Modifier.clip(androidx.compose.foundation.shape.CircleShape)
+                            .iosTap(pressDim = 0.6f, haptic = true) { onUndoComposite() }
+                            .padding(horizontal = 12.dp, vertical = 6.dp))
+                }
+            }
+        }
+
+
         // ================= 3 · 日期后背 =================
         Section("日期后背", "date back", 4, 4 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 4 else 4,
             trailing = { DvToggle(dateBack.active, { applyDate(dateBack.copy(active = it)) }, desc = "日期后背") }) {
             if (!dateBack.active) {
                 Text("相机在底片上烧的日期。可印在画面角落，也可印在齿孔之间（需片边）",
@@ -1378,6 +1412,7 @@ fun FormatTab(
         // 引擎的 print_exposure 是「少曝光更亮」，这里换算成摄影习惯的「档」，往右更亮。
         val brightStops = (-Math.log(darkroom.exposure.toDouble()) / Math.log(2.0)).toFloat()
         Section("暗房", "enlarger", 5, 5 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 5 else 5,
             trailing = { Label("%+.1f 档".format(brightStops), color = Dv.label3, size = 10.5f) }) {
             Text("同一张底片换相纸、拨滤色片 —— 真实暗房里颜色就是这样变的",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
@@ -1487,9 +1522,85 @@ fun FormatTab(
                     modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 2.dp))
             }
         }
+        // ================= 6 · 解码曲线 =================
+        Section("解码曲线", "decode", 6, 6 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 6 else 6,
+            trailing = {
+                if (!sceneCurve.isIdentity) {
+                    Label(if (sceneApplied) "已应用" else "待应用",
+                        color = if (sceneApplied) Dv.accent else Orange, size = 10.5f)
+                }
+            }) {
+            Text(
+                "调整进入胶片前的动态范围，松手后自动按原片重算。",
+                color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp,
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp)
+            )
+            // [r49.3] 「拖了没反应」的另一半原因：主图默认开着自动曝光，它会把整体
+            // 亮度重新配平到中灰。于是「场景曝光」表现为胶片吃到的光量变了（高光余量、
+            // 颗粒、光晕跟着变），画面中灰却还是那个中灰 —— 看着就像滑杆没用。
+            // 这一句必须写在这里，否则用户永远以为是功能坏了。
+            if (!sceneSupported) {
+                // RAW 走引擎 LibRaw 解码，像素从头到尾没进过 Java 堆，这条曲线在
+                // 宿主侧无从下手。以前这里照样给三个能拖的滑杆，拖完点「应用」也只是
+                // 把整张图重新导入一遍 —— 用户看到的就是「解码曲线完全没有效果」。
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Dv.rTile))
+                    .background(Orange.copy(alpha = 0.08f))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("当前 RAW 照片不支持解码曲线，请导入 JPEG / PNG 后使用。",
+                        color = Dv.orangeLight, fontSize = 11.sp, lineHeight = 14.sp)
+                }
+            } else {
+            Text(
+                "自动曝光会平衡整体亮度；场景曝光改变进光量，阴影/高光调整影调形状。",
+                color = Dv.label3, fontSize = 11.sp, lineHeight = 13.sp,
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp)
+            )
+            ParamBlock("场景曝光", "%+.1f EV".format(sceneCurve.ev), note = "−3…+3") {
+                TickerSlider(
+                    value = sceneCurve.ev,
+                    onValueChange = { onSceneCurve(sceneCurve.copy(ev = it)) },
+                    onValueChangeFinished = onSceneCommit,
+                    valueRange = -3f..3f, snapStep = 0.1f, majorStep = 1f,
+                    reduceMotion = reduceMotion, default = 0f)
+            }
+            ParamBlock("阴影", "%.2f".format(sceneCurve.shadow), note = "0–1") {
+                TickerSlider(
+                    value = sceneCurve.shadow,
+                    onValueChange = { onSceneCurve(sceneCurve.copy(shadow = it)) },
+                    onValueChangeFinished = onSceneCommit,
+                    valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f,
+                    reduceMotion = reduceMotion, default = 0f)
+            }
+            ParamBlock("高光", "%.2f".format(sceneCurve.highlight), note = "0–1") {
+                TickerSlider(
+                    value = sceneCurve.highlight,
+                    onValueChange = { onSceneCurve(sceneCurve.copy(highlight = it)) },
+                    onValueChangeFinished = onSceneCommit,
+                    valueRange = 0f..1f, snapStep = 0.05f, majorStep = 0.5f,
+                    reduceMotion = reduceMotion, default = 0f)
+            }
+            Row(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when {
+                        sceneCurve.isIdentity -> "与原片一致"
+                        sceneApplied -> "已按此曲线重算"
+                        else -> "松手即生效；若没变，点右侧重算"
+                    },
+                    color = if (sceneApplied) Dv.label3 else Orange, fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                // 松手已经自动重算，这个按钮是"手动再跑一遍"的兜底（例如上次重算失败）
+                DvMiniButton("重算") { onApplySceneCurve() }
+            }
+            }   // sceneSupported
+        }
+
 
         // ================= 5 · 胶片细节 =================
         Section("胶片细节", "couplers", 7, 7 in open, ::toggle,
+        displayIndex = if (outputAdvanced) 7 else 7,
             trailing = { Label("%.2f×".format(darkroom.glare), color = Dv.label3, size = 10.5f) }) {
             // ===== [r38] 负片反差（density_curve_gamma）=====
             //
@@ -1549,7 +1660,9 @@ fun FormatTab(
 
         // ================= 6 · 相机 =================
         Section("相机", "camera", 8, 8 in open, ::toggle,
-            trailing = { Label(CAMERA_FILTERS.firstOrNull { it.first == camera.filter }?.second ?: "无",
+        displayIndex = if (outputAdvanced) 8 else 8,
+            // [第 9 轮 P0-5] 中立项写「无滤色片」，不再只写「无」被误读成空态
+            trailing = { Label(CAMERA_FILTERS.firstOrNull { it.first == camera.filter }?.second ?: "无滤色片",
                 color = Dv.label3, size = 10.5f) }) {
             ParamRow("镜头滤色片", "")
             ChipScroller(CAMERA_FILTERS.map { it.first to it.second }, CAMERA_FILTERS.indexOfFirst { it.first == camera.filter },
@@ -1679,8 +1792,8 @@ private fun <T> ChipScroller(items: List<Pair<T, String>>, selectedIndex: Int, o
     // 全在，行高最多多出 30dp。
     androidx.compose.foundation.layout.FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items.forEachIndexed { i, (_, label) ->
             DvChip(label, i == selectedIndex, { onSelect(i) }, size = size)
@@ -1704,11 +1817,8 @@ private fun EnumRow(
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
             options.forEach { o ->
                 if (o in disabled) {
-                    Box(Modifier.padding(end = 6.dp).clip(RoundedCornerShape(Dv.rChip))
-                        .border(1.dp, Dv.separator.copy(alpha = 0.6f), RoundedCornerShape(Dv.rChip))
-                        .padding(horizontal = 12.dp, vertical = 9.dp)) {
-                        Text(display(o), color = Dv.label3, fontSize = 11.sp)
-                    }
+                    Text(display(o), color = Dv.label3.copy(alpha = 0.5f), fontSize = 13.sp,
+                        modifier = Modifier.padding(start = 12.dp, end = 14.dp))
                 } else {
                     DvChip(display(o), current == o, { onSelect(o) }, size = 11)
                 }
@@ -1750,15 +1860,7 @@ private fun CompositeRow(
             Text(title, color = Dv.label1, fontSize = Dv.Type.body.sp, letterSpacing = 0.2.sp)
             Text(desc, color = Dv.label3, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Box(
-            Modifier.clip(RoundedCornerShape(Dv.rTile))
-                .background(if (busy) Dv.accentDim else Dv.accent.copy(alpha = 0.16f))
-                .iosTap(pressDim = 0.7f, haptic = true) { if (!busy) onClick() }
-                .padding(horizontal = 12.dp, vertical = 7.dp)
-        ) {
-            Text(if (busy) "处理中…" else action,
-                color = if (busy) Dv.label2 else Dv.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-        }
+        DvActionKey(if (busy) "处理中…" else action, onClick = onClick, enabled = !busy)
     }
 }
 
@@ -1877,11 +1979,8 @@ private fun DiffusionStructureBlock(
                     color = Dv.label3, fontSize = 11.sp,
                     modifier = Modifier.padding(start = Dv.Space.gutter))
                 Spacer(Modifier.height(7.dp))
-                Row(Modifier.fillMaxWidth()) {
-                    listOf("核", "晕", "泛光").forEachIndexed { i, n ->
-                        DvChip("$n ${pct[i]}%", i == layer, { layer = i }, size = 10)
-                    }
-                }
+                DvChipGroup(listOf("核 ${pct[0]}%", "晕 ${pct[1]}%", "泛光 ${pct[2]}%"),
+                    layer, { layer = it }, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
                 ParamBlock("这一层多重", "%.2f".format(intensity),
                     note = "0–4 · 三层比的是配比，不是亮度") {

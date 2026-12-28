@@ -22,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -43,7 +44,8 @@ import java.util.Locale
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 
-val Orange = Dv.accent
+// 第 1 轮裁定 1.b：组合外顶层 val 会在类加载时锁死夜色，改为 getter 随 DvTheme.blend 连续插值。
+val Orange get() = Dv.accent
 
 // ===== 导出选项 =====
 /**
@@ -125,17 +127,15 @@ data class ProgressStep(val label: String, var done: Boolean = false, var active
 // iOS 分段胶囊：父级用 panel 分组背景，选中项橙色填充（选中态不单靠颜色，仍保留文字与字重）
 @Composable
 fun SegChip(label: String, sel: Boolean, onClick: () -> Unit) {
-    // [r148.2] 选中从"琥珀实心胶囊"改成 14% 淡底 + 琥珀字。
-    // 一整排实心琥珀块在暗底上是三四个发光的色块，比内容还抢眼；淡底
-    // 足够交代"选的是这个"，也让一整页只有主按钮是一块实色。
+    // [第 7 轮 §2] 导出弹层选中态去桃色/橙色：选中 = panelTop 填充 + label 文字 +
+    // 1dp track 描边；未选中 = 透明 + label3；橙色只留给读数（accentText）。
+    val shape = RoundedCornerShape(0.dp)
     Box(Modifier.iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) { onClick() }
-        .clip(androidx.compose.foundation.shape.CircleShape)
-        .background(if (sel) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
+        .clip(shape)
+        .background(if (sel) Dv.panelTop else Color.Transparent)
+        .border(1.dp, if (sel) Dv.track else Color.Transparent, shape)
         .padding(horizontal = 12.dp, vertical = 7.dp)) {
-        // [r114] 选中 = 琥珀实心胶囊 + 深褐字（13:1）。
-        // 这条反色关系只对"有色实心面"成立：琥珀上的字必须是 accentInk，不能用白 ——
-        // 白字在琥珀上只有 2.1:1，r111 那次白底白字的翻车就是同一种错。
-        Text(label, color = if (sel) Dv.accent else Dv.label2, fontSize = 12.sp, maxLines = 1,
+        Text(label, color = if (sel) Dv.label else Dv.label3, fontSize = 12.sp, maxLines = 1,
              softWrap = false,
              overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
              fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal)
@@ -197,10 +197,11 @@ private fun SegTrack(
     // [r148.2] 分段轨不再有凹槽。5% 黑在近黑面板上是空的、玻璃内阴影又
     // 在格与格之间压出一道脏边。现在只有一圈 1px 发丝边：它界定的是一组
     // 互斥选项，不是一个"凹进去的容器"。
+    // [第 7 轮 §2] 平直轨：只一圈 1dp track 界定互斥组，不再画圆角凹槽。
     Row(modifier
-        .clip(RoundedCornerShape(Dv.rChip))
-        .background(Dv.root)
-        .border(1.dp, Dv.separator.copy(alpha = 0.7f), RoundedCornerShape(Dv.rChip))
+        .clip(RoundedCornerShape(0.dp))
+        .background(Color.Transparent)
+        .border(1.dp, Dv.track, RoundedCornerShape(0.dp))
         .padding(2.dp),
         verticalAlignment = Alignment.CenterVertically, content = content)
 }
@@ -233,16 +234,12 @@ private fun SegCell(
     // 胶囊弧线外面，被 track 的 clip 削掉一角，看起来就是"橙色的边显示不全"。
     // 现在首格左上/左下、末格右上/右下用同一档大圆角（同样会被 coerce 到半高），
     // 与外轨平行；中间格保持 4dp。
-    val endRadius = Dv.rChip
-    val shape = RoundedCornerShape(
-        topStart = if (first) endRadius else 4.dp,
-        bottomStart = if (first) endRadius else 4.dp,
-        topEnd = if (last) endRadius else 4.dp,
-        bottomEnd = if (last) endRadius else 4.dp,
-    )
+    // [第 7 轮 §2] 平直分段格：选中 = panelTop + label + 1dp track，未选中透明 + label3。
+    val shape = RoundedCornerShape(0.dp)
     Column(
         modifier.clip(shape)
-            .background(if (sel) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
+            .background(if (sel) Dv.panelTop else Color.Transparent)
+            .border(1.dp, if (sel) Dv.track else Color.Transparent, shape)
             .iosTap(enabled = enabled, pressScale = 0.95f, pressDim = 0.85f, haptic = true, onClick = onClick)
             .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -250,9 +247,9 @@ private fun SegCell(
         Text(
             label, maxLines = 1, softWrap = false,
             color = when {
-                sel -> Dv.accent
+                sel -> Dv.label
                 !enabled -> Dv.label4
-                else -> Dv.label2
+                else -> Dv.label3
             },
             fontSize = 10.sp,
             fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
@@ -262,7 +259,7 @@ private fun SegCell(
         Text(
             sub, maxLines = 1, softWrap = false,
             color = when {
-                sel -> Dv.accent.copy(alpha = 0.62f)
+                sel -> Dv.label2
                 !enabled -> Dv.label4
                 else -> Dv.label3
             },
@@ -375,11 +372,26 @@ fun ExportPanel(
     //
     // 现在：内容先录成一个采样源，顶栏浮在它上面。滚动时表单从玻璃底下穿过，
     // 这才是用户要的"照应下一层"。
-    Box(Modifier.weight(1f).fillMaxWidth()) {
-    val expSrc = rememberLiquidSource()
-    Box(Modifier.fillMaxSize().liquidSource(expSrc)) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-        .padding(top = 66.dp)) {
+    // [第 7 轮 §2] 平面 header + 滚动内容：返回 + 标题 + 源片尺寸直接排在平底上，
+    // 不再叠圆角胶囊导航栏与液态玻璃采样源。
+    Column(Modifier.weight(1f).fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().height(52.dp).padding(horizontal = Dv.Space.gutter),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.height(38.dp).padding(end = 10.dp)
+                .iosTap(pressScale = 0.94f, pressDim = 0.85f, haptic = true) { onClose() },
+                contentAlignment = Alignment.Center) {
+                Text("←", color = Dv.label1, fontSize = 20.sp)
+            }
+            Text("导出", color = Dv.label1, fontSize = 18.sp, fontFamily = Dv.serif,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Normal)
+            Spacer(Modifier.weight(1f))
+            Mono("源片 $imgName", color = Dv.label3, size = 11f, maxLines = 1)
+        }
+        // [第 9 轮 P0-1] 固定顶栏与滚动视口物理分离
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
 
         // ---------- 配方（一行横滑）----------
         // 五个配方在 289dp 宽里放不下，横滑是必然的 —— 但右端必须**淡出**而不是切一刀，
@@ -392,15 +404,15 @@ fun ExportPanel(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 recipes.forEach { r ->
                     val sel = format == r.format && color == r.color
-                    Box(Modifier.clip(RoundedCornerShape(Dv.rTile))
-                        .background(if (sel) Dv.accentSoft else Color.Transparent)
-                        .border(1.dp, if (sel) Dv.accent.copy(alpha = 0.55f) else Dv.separator,
-                            RoundedCornerShape(Dv.rTile))
+                    val shape = RoundedCornerShape(0.dp)
+                    Box(Modifier.clip(shape)
+                        .background(if (sel) Dv.panelTop else Color.Transparent)
+                        .border(1.dp, if (sel) Dv.track else Color.Transparent, shape)
                         .iosTap(pressScale = 0.95f, pressDim = 0.85f, haptic = true) {
                             format = r.format; color = r.color
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp)) {
-                        Text(r.name, color = if (sel) Dv.accent else Dv.label2, fontSize = 11.sp,
+                        Text(r.name, color = if (sel) Dv.label else Dv.label3, fontSize = 11.sp,
                             fontWeight = if (sel) androidx.compose.ui.text.font.FontWeight.SemiBold
                                          else androidx.compose.ui.text.font.FontWeight.Normal,
                             maxLines = 1)
@@ -513,11 +525,11 @@ fun ExportPanel(
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 NameToken.values().forEach { t ->
                     val on = t in tokens
+                    val shape = RoundedCornerShape(0.dp)
                     Box(
-                        Modifier.weight(1f).clip(RoundedCornerShape(Dv.rTile))
-                            .background(if (on) Dv.accentSoft else Dv.panel)
-                            .border(1.dp, if (on) Dv.accent.copy(alpha = 0.50f) else Dv.separator,
-                                RoundedCornerShape(Dv.rTile))
+                        Modifier.weight(1f).clip(shape)
+                            .background(if (on) Dv.panelTop else Color.Transparent)
+                            .border(1.dp, if (on) Dv.track else Color.Transparent, shape)
                             .clickable {
                                 // 至少留一项：关到最后一个时不动（与上游 NamingRule.toggle 同规则）
                                 tokens = if (on) { if (tokens.size > 1) tokens - t else tokens }
@@ -526,7 +538,7 @@ fun ExportPanel(
                             .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(t.label, color = if (on) Dv.accent else Dv.label2, fontSize = 11.sp,
+                        Text(t.label, color = if (on) Dv.label else Dv.label3, fontSize = 11.sp,
                             maxLines = 1,
                             fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold
                                          else androidx.compose.ui.text.font.FontWeight.Normal)
@@ -549,19 +561,10 @@ fun ExportPanel(
 
         }
         }
-        // ↑ 滚动区到此为止（两次：内层 Column + 外层采样 Box）
-        // ---------- 顶栏：浮在内容之上 ----------
-        DvScreenBar(
-            "导出",
-            // 源片真实像素尺寸：比"IMG_xxxxx · 1张"那种当场编的编号有信息量
-            meta = "源片 $imgName",
-            liquid = expSrc,
-            onBack = onClose,
-        )
         }
+        // ↑ 滚动区到此为止（内层 Column + 外层 Box + 平面 header Column）
         // ---------- 摘要 + 导出（钉在底部，不随内容滚走）----------
-        // 一行实况 + 一整条主按钮：一根手指按得到，不用瞄、也不用先滚到底。
-        Hairline(alpha = 0.07f)
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Dv.track))
         Column(Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 10.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("${format.label} · $color · $effSize",
@@ -577,18 +580,21 @@ fun ExportPanel(
                     color = Dv.label3, fontSize = 11.sp, maxLines = 1)
             }
             Spacer(Modifier.height(9.dp))
-            Box(Modifier.fillMaxWidth().height(46.dp)
-                .iosTap(pressScale = 0.985f, pressDim = 0.9f, haptic = true) {
-                    if (showing) return@iosTap
-                    showing = true
-                    onExport(format, color, EXPORT_SIZES[size], quality, saveDest, stem) { showing = false }
+            // [第 7 轮 §2] 底部主操作 = 主界面导出键同款 skin_export_key 52dp；
+            // 分享这一路次操作用 accentText 文字按钮，不再画通栏橙色矩形。
+            fun triggerExport() {
+                if (showing) return
+                showing = true
+                onExport(format, color, EXPORT_SIZES[size], quality, saveDest, stem) { showing = false }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically) {
+                if (saveDest == 2 && !showing) {
+                    DvGhostButton("导出并共享") { triggerExport() }
+                    Spacer(Modifier.width(14.dp))
                 }
-                .clip(RoundedCornerShape(Dv.rTile))
-                .background(if (showing) Dv.accent.copy(alpha = 0.55f) else Orange),
-                contentAlignment = Alignment.Center) {
-                Text(if (showing) "冲洗中…" else if (saveDest == 2) "导出并共享" else "导出",
-                    color = Dv.accentInk, fontSize = 15.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, letterSpacing = 0.8.sp)
+                DvPrimaryButton(if (showing) "冲洗中…" else "导出", enabled = !showing,
+                    exportStyle = true) { triggerExport() }
             }
         }
     }
@@ -855,7 +861,8 @@ object Exporter {
     ): Pair<Boolean, String> {
         var ext = format.ext
         try {
-            var bytes: ByteArray
+            var bytes: ByteArray? = null
+            var streamWriter: ((java.io.OutputStream) -> Boolean)? = null
             when (format) {
                 ExportFormat.JPEG -> {
                     val bos = ByteArrayOutputStream()
@@ -875,16 +882,24 @@ object Exporter {
                 // （`r * 257`），只是把 256 个码值拉开成 65536 个空格，
                 // 信息量一点没多。渲染结果本来就是 rgba16（Frame16），
                 // 只有全尺寸且没被缩放时才用它，才是真正的 16 位无损。
+                // [r171.9.107] 改成流式写：不再一次分配 72 MB 整份字节数组。
                 ExportFormat.TIFF -> {
                     val f16 = frame16
-                    bytes = if (f16 != null && f16.w == bmp.width && f16.h == bmp.height) {
-                        tiffEncode16(f16, iccFor(colorSpace))
+                    val icc = iccFor(colorSpace)
+                    streamWriter = if (f16 != null && f16.w == bmp.width && f16.h == bmp.height) {
+                        { os -> tiff16ToStream(f16, icc, os) }
                     } else {
-                        tiffEncode(bmp, 16, iccFor(colorSpace))
+                        { os -> tiff16FromBitmapToStream(bmp, icc, os) }
                     }
                 }
                 ExportFormat.UHDR_JPEG -> bytes = ByteArray(0) // 不应走到：HDR JPEG 走独立渲染+封装分支
                 ExportFormat.HEIF -> bytes = ByteArray(0)      // 不应走到：HEIF 由 HeifExport 编码
+            }
+            fun writeTo(os: java.io.OutputStream): Boolean {
+                val sw = streamWriter
+                if (sw != null) return sw(os)
+                os.write(bytes!!)
+                return true
             }
             val name = "$imgName.$ext"
             if (saveToPhotos) {
@@ -905,7 +920,8 @@ object Exporter {
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false to ext
                 // 流打不开就提前返回了，catch 分支管不到 —— 那行 IS_PENDING=1 的占位
                 // 会永远留在相册里（别的应用看不见，用户也删不掉），必须自己清掉。
-                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: run {
+                val wrote = resolver.openOutputStream(uri)?.use { writeTo(it) } ?: false
+                if (!wrote) {
                     if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
                     return false to ext
                 }
@@ -916,7 +932,7 @@ object Exporter {
             } else {
                 val dir = ctx.getExternalFilesDir(null)?.let { File(it, "Deyva") } ?: return false to ext
                 dir.mkdirs()
-                FileOutputStream(uniqueFile(dir, name, ext)).use { it.write(bytes) }
+                FileOutputStream(uniqueFile(dir, name, ext)).use { if (!writeTo(it)) return false to ext }
             }
             return true to ext
         } catch (e: Exception) {
@@ -987,7 +1003,17 @@ object Exporter {
      * 4000×3000 的 16 位 TIFF 是 72 MB：`readBytes()` 一次就把堆吃满，
      * 紧接着 `saveBytes` 还要再拿一份 —— 实测必 OOM。
      */
-    fun saveTiff16(ctx: Context, frame: Frame16, saveToPhotos: Boolean, name: String): Boolean {
+    fun saveTiff16(ctx: Context, frame: Frame16, saveToPhotos: Boolean, name: String): Boolean =
+        saveTiff16Stream(ctx, saveToPhotos, name) { tiff16ToStream(frame, null, it) }
+
+    /** 已做开源色彩/深度虚化后处理时，从 8-bit 成片流式写 16-bit TIFF。 */
+    fun saveTiff16FromBitmap(ctx: Context, bmp: Bitmap, saveToPhotos: Boolean, name: String): Boolean =
+        saveTiff16Stream(ctx, saveToPhotos, name) { tiff16FromBitmapToStream(bmp, null, it) }
+
+    private fun saveTiff16Stream(
+        ctx: Context, saveToPhotos: Boolean, name: String,
+        write: (java.io.OutputStream) -> Boolean
+    ): Boolean {
         return try {
             if (saveToPhotos) {
                 val values = ContentValues().apply {
@@ -1005,7 +1031,7 @@ object Exporter {
                 }
                 val resolver = ctx.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-                val ok = resolver.openOutputStream(uri)?.use { os -> tiff16ToStream(frame, null, os) } ?: false
+                val ok = resolver.openOutputStream(uri)?.use { os -> write(os) } ?: false
                 if (!ok) {
                     if (Build.VERSION.SDK_INT >= 29) runCatching { resolver.delete(uri, null, null) }
                     return false
@@ -1018,7 +1044,7 @@ object Exporter {
             } else {
                 val dir = ctx.getExternalFilesDir(null)?.let { File(it, "Deyva") } ?: return false
                 dir.mkdirs()
-                FileOutputStream(uniqueFile(dir, name, "tif")).use { os -> tiff16ToStream(frame, null, os) }
+                FileOutputStream(uniqueFile(dir, name, "tif")).use { os -> write(os) }
                 true
             }
         } catch (e: Exception) {
@@ -1195,8 +1221,54 @@ object Exporter {
         if (w <= 0 || h <= 0) return false
         val src = frame.px
         if (src.size < w * h * 4) return false
-        val spp = 3; val bps = 16
+        val spp = 3
         val stripBytes = w * h * spp * 2
+        writeTiff16Header(out, w, h, icc, stripBytes)
+        val rowBuf = ByteBuffer.allocate(w * spp * 2).order(ByteOrder.LITTLE_ENDIAN)
+        var i = 0
+        for (y in 0 until h) {
+            rowBuf.clear()
+            for (x in 0 until w) {
+                rowBuf.putShort(src[i]); rowBuf.putShort(src[i + 1]); rowBuf.putShort(src[i + 2])
+                i += 4
+            }
+            out.write(rowBuf.array(), 0, w * spp * 2)
+        }
+        if (icc != null) out.write(icc)
+        out.flush()
+        return true
+    }
+
+    /**
+     * 从已完成后处理的 8-bit 成片流式写 16-bit TIFF。
+     * 开源色彩 / 深度虚化只在 8-bit 域实现，此时不能拿原始 Frame16（会整张漏效果），
+     * 也不必先在内存里展开 100 MB 的 ShortArray —— 按行带升 16 位直接写盘。
+     */
+    fun tiff16FromBitmapToStream(bmp: Bitmap, icc: ByteArray?, out: java.io.OutputStream): Boolean {
+        val w = bmp.width; val h = bmp.height
+        if (w <= 0 || h <= 0) return false
+        val spp = 3
+        writeTiff16Header(out, w, h, icc, w * h * spp * 2)
+        val row = IntArray(w)
+        val rowBuf = ByteBuffer.allocate(w * spp * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            rowBuf.clear()
+            for (x in 0 until w) {
+                val c = row[x]
+                rowBuf.putShort((((c shr 16) and 0xFF) * 257).toShort())
+                rowBuf.putShort((((c shr 8) and 0xFF) * 257).toShort())
+                rowBuf.putShort(((c and 0xFF) * 257).toShort())
+            }
+            out.write(rowBuf.array(), 0, w * spp * 2)
+        }
+        if (icc != null) out.write(icc)
+        out.flush()
+        return true
+    }
+
+    private fun writeTiff16Header(out: java.io.OutputStream, w: Int, h: Int, icc: ByteArray?, stripBytes: Int) {
+        val spp = 3; val bps = 16
         val nEntries = 13 + (if (icc != null) 1 else 0)
         val ifdOffset = 8
         val bitsOffset = ifdOffset + 2 + 12 * nEntries + 4
@@ -1223,20 +1295,6 @@ object Exporter {
         head.putShort(bps.toShort()); head.putShort(bps.toShort()); head.putShort(bps.toShort())
         head.putInt(72); head.putInt(1); head.putInt(72); head.putInt(1)
         out.write(head.array(), 0, dataOffset)
-
-        val rowBuf = ByteBuffer.allocate(w * spp * 2).order(ByteOrder.LITTLE_ENDIAN)
-        var i = 0
-        for (y in 0 until h) {
-            rowBuf.clear()
-            for (x in 0 until w) {
-                rowBuf.putShort(src[i]); rowBuf.putShort(src[i + 1]); rowBuf.putShort(src[i + 2])
-                i += 4
-            }
-            out.write(rowBuf.array(), 0, w * spp * 2)
-        }
-        if (icc != null) out.write(icc)
-        out.flush()
-        return true
     }
 
     private fun tiffEncode16(frame: Frame16, icc: ByteArray? = null): ByteArray {

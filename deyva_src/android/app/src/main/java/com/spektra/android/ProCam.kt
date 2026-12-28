@@ -116,48 +116,49 @@ class CamLook(
     val hudEdge: Color,
 )
 
-/** 纸：米白、暖灰、发丝边、浅投影。 */
+/** 相纸：银盐暖白、焙褐字、赭色发丝边、暖投影。 */
 val CamLight = CamLook(
     dark = false,
-    page = Color(0xFFF7F4EC),      // 米白相纸
-    card = Color(0xFFFFFFFF),
-    sunken = Color(0xFFDDD6C9),    // 雾青灰槽
-    edge = Color(0x1A000000),
-    ink = Color(0xFF1C1916),       // 近黑暖调
-    ink2 = Color(0xFF6B6459),
-    ink3 = Color(0xFF9A9488),
-    amber = Color(0xFF9A5F08),     // 深琥珀（AA 4.76:1）
-    glass = Color(0xE8F7F4EC),
-    glassEdge = Color(0x66FFFFFF),
-    glassInk = Color(0xFF1C1916),
-    glassInk2 = Color(0xFF6B6459),
-    histogramWell = Color(0xFFDDD6C9),
-    histInk = Color(0xFF1C1916),
-    shadowTint = Color(0x3D2B2118),
-    hud = Color(0xA6F7F4EC),
-    hudEdge = Color(0x59FFFFFF),
+    // [r171.9.95] 与 Dv 银盐相纸同步：把 r94 抽掉的温度还给相机页
+    page = Color(0xFFF3E9D9),      // 银盐相纸
+    card = Color(0xFFFBF3E6),
+    sunken = Color(0xFFE9DAC3),
+    edge = Color(0x266B4A2B),
+    ink = Color(0xFF2A1C12),
+    ink2 = Color(0xFF5C4634),
+    ink3 = Color(0xFF755A43),
+    amber = Color(0xFF8A4708),     // 深琥珀（AA 5.4:1）
+    glass = Color(0xE8F3E9D9),
+    glassEdge = Color(0x406B4A2B),
+    glassInk = Color(0xFF2A1C12),
+    glassInk2 = Color(0xFF5C4634),
+    histogramWell = Color(0xFFE9DAC3),
+    histInk = Color(0xFF2A1C12),
+    shadowTint = Color(0x244A2E16),
+    hud = Color(0xA6F3E9D9),
+    hudEdge = Color(0x406B4A2B),
 )
 
-/** 机背：近黑、白 8% 描边、弱发光。 */
+/** 机背：暖炭片基、钨丝光描边、安全灯琥珀。 */
 val CamDark = CamLook(
     dark = true,
-    page = Color(0xFF0B0A08),      // 暖黑片基
-    card = Color(0xFF181612),      // 暖石墨
-    sunken = Color(0xFF12100D),
-    edge = Color(0x1FFFFFFF),
-    ink = Color(0xFFF4F1E9),       // 暖白
-    ink2 = Color(0xFFADA79C),
-    ink3 = Color(0xFF8D867B),
-    amber = Color(0xFFF2B544),     // 新琥珀
-    glass = Color(0x8C0B0A08),
-    glassEdge = Color(0x24FFFFFF),
-    glassInk = Color(0xFFF4F1E9),
-    glassInk2 = Color(0xB0F4F1E9),
-    histogramWell = Color(0x40000000),
-    histInk = Color(0xFFFFFFFF),
-    shadowTint = Color(0xE6000000),
-    hud = Color(0x5E0B0A08),
-    hudEdge = Color(0x1FFFFFFF),
+    page = Color(0xFF15100C),      // 暖炭片基
+    card = Color(0xFF211913),
+    sunken = Color(0xFF18110C),
+    edge = Color(0x26FFDDA8),
+    ink = Color(0xFFF7EDE0),
+    ink2 = Color(0xFFD4BEAA),
+    ink3 = Color(0xFFAD937C),
+    amber = Color(0xFFE9A444),     // 暗房安全灯琥珀
+    glass = Color(0x8C15100C),
+    glassEdge = Color(0x26FFDDA8),
+    glassInk = Color(0xFFF7EDE0),
+    glassInk2 = Color(0xB0F7EDE0),
+    histogramWell = Color(0x400A0502),
+    histInk = Color(0xFFFFF1D6),
+    shadowTint = Color(0xE60A0502),
+    hud = Color(0x5E15100C),
+    hudEdge = Color(0x26FFDDA8),
 )
 
 // ================================================================ 取景卡
@@ -174,7 +175,7 @@ fun CamFinder(look: CamLook, modifier: Modifier, content: @Composable BoxScope.(
     Box(
         modifier
             .shadow(
-                elevation = if (look.dark) 18.dp else 26.dp,
+                elevation = if (look.dark) 18.dp else 22.dp,
                 shape = shape, clip = false,
                 ambientColor = look.shadowTint, spotColor = look.shadowTint,
             )
@@ -182,6 +183,10 @@ fun CamFinder(look: CamLook, modifier: Modifier, content: @Composable BoxScope.(
                 elevation = 2.dp, shape = shape, clip = false,
                 ambientColor = look.shadowTint, spotColor = look.shadowTint,
             )
+            // [r171.9.92] 日光态补一圈 1px 暖灰外沿：黑取景面压在米白纸上时，
+            // 单靠投影边界太硬，发丝边把它收成一块嵌进去的玻璃。
+            .then(if (look.dark) Modifier
+                  else Modifier.border(1.dp, Color(0x2E000000), shape))
             .clip(shape)
             .background(Color(0xFF050506)),
     ) {
@@ -192,8 +197,8 @@ fun CamFinder(look: CamLook, modifier: Modifier, content: @Composable BoxScope.(
                 drawContent()
                 val w = 1.dp.toPx()
                 drawRoundRect(
-                    color = if (look.dark) Color.White.copy(alpha = 0.10f)
-                    else Color.White.copy(alpha = 0.55f),
+                    color = if (look.dark) Color(0xFFFFF1D6).copy(alpha = 0.10f)
+                    else Color(0xFFFFF1D6).copy(alpha = 0.38f),
                     topLeft = Offset(w / 2f, w / 2f),
                     size = Size(size.width - w, size.height - w),
                     cornerRadius = CornerRadius(27.dp.toPx()),
@@ -221,7 +226,7 @@ fun CamOverlayCard(
         Box(
             Modifier.matchParentSize().background(
                 Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = if (look.dark) 0.10f else 0.24f), Color.Transparent),
+                    listOf(Color(0xFFFFF1D6).copy(alpha = if (look.dark) 0.10f else 0.24f), Color.Transparent),
                 )
             )
         )
@@ -336,13 +341,13 @@ fun CamReadout(
                 fontFeatureSettings = Dv.TABULAR,
                 shadow = if (look.dark) {
                     androidx.compose.ui.graphics.Shadow(
-                        Color.Black.copy(alpha = 0.55f),
+                        Color(0xFF140A03).copy(alpha = 0.55f),
                         Offset(0f, 0.5f),
                         blurRadius = 3f,
                     )
                 } else {
                     androidx.compose.ui.graphics.Shadow(
-                        Color.White.copy(alpha = 0.7f),
+                        Color(0xFFFFF1D6).copy(alpha = 0.7f),
                         Offset(0f, 0.5f),
                         blurRadius = 3f,
                     )
@@ -420,8 +425,8 @@ fun CamZoomStrip(
     Row(
         Modifier
             .horizontalScroll(rememberScrollState())
-            .clip(RoundedCornerShape(16.dp))
-            .background(look.hud)
+            // [r171.9.93] 焦段槽走机加工凹槽，档位键走微拉丝 + 琥珀铭牌
+            .instrumentWell(16.dp, base = look.hud, depth = 0.10f)
             .border(1.dp, look.hudEdge, RoundedCornerShape(16.dp))
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -435,6 +440,7 @@ fun CamZoomStrip(
                     .width(if (lab.length > 3) 46.dp else 38.dp)
                     .clip(RoundedCornerShape(11.dp))
                     .background(if (on) look.amber else Color.Transparent)
+                    .then(if (on) Modifier.machinedOverlay(11.dp, grain = false) else Modifier)
                     .iosTap(haptic = false) { onPick(k) },
                 contentAlignment = Alignment.Center,
             ) {
@@ -471,7 +477,8 @@ fun CamShutterSelector(
             .shadow(4.dp, shape, clip = false, ambientColor = look.shadowTint, spotColor = look.shadowTint)
             .clip(shape)
             .background(Color(0xF7F5EFFF))
-            .border(1.dp, Color.White.copy(alpha = 0.9f), shape)
+            .border(1.dp, Color(0xFFFFF1D6).copy(alpha = 0.9f), shape)
+            .machinedOverlay(9.dp)
             .iosTap(pressScale = 0.96f, pressDim = 0.9f, haptic = true, onClick = onAuto),
         contentAlignment = Alignment.Center,
     ) {
@@ -532,6 +539,7 @@ fun CamPillKey(
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(50)
+    var pressed by remember { mutableStateOf(false) }
     Box(
         modifier
             // 立体感三件套（r142，照参考图）：外投影 + 上亮下暗的渐变 + 顶部一道
@@ -543,7 +551,10 @@ fun CamPillKey(
             .clip(shape)
             .background(Brush.verticalGradient(domeFill(look, on)))
             .border(1.dp, if (on) look.amber.copy(alpha = 0.7f) else rimInk(look), shape)
-            .iosTap(pressScale = 0.95f, pressDim = 0.8f, haptic = true, onClick = onClick),
+            // [r171.9.93] 追加机加工微拉丝 + 内沿倒角 + 按压受光翻转
+            .machinedOverlay(50.dp, pressed = pressed)
+            .iosTap(pressScale = 0.95f, pressDim = 0.8f, haptic = true,
+                onPressedChange = { pressed = it }, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         // r158.1：**胶囊里不画任何高光弧**。渐变(domeFill)+描边(rimInk)+投影已经
@@ -562,6 +573,7 @@ fun CamRoundKey(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    var pressed by remember { mutableStateOf(false) }
     Box(
         Modifier
             .size(size)
@@ -572,7 +584,10 @@ fun CamRoundKey(
             .clip(CircleShape)
             .background(Brush.verticalGradient(domeFill(look, on)))
             .border(1.dp, if (on) look.amber.copy(alpha = 0.7f) else rimInk(look), CircleShape)
-            .iosTap(pressScale = 0.93f, pressDim = 0.8f, haptic = true, onClick = onClick),
+            // [r171.9.93] 同心机加工内刻环 + 微拉丝 + 按压材质翻转
+            .machinedOverlay(100.dp, pressed = pressed)
+            .iosTap(pressScale = 0.93f, pressDim = 0.8f, haptic = true,
+                onPressedChange = { pressed = it }, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         // 顶部高光弧：圆键的"磨过的边"
@@ -580,7 +595,7 @@ fun CamRoundKey(
             Modifier.matchParentSize().drawWithContent {
                 drawContent()
                 drawArc(
-                    color = Color.White.copy(alpha = if (look.dark) 0.16f else 0.85f),
+                    color = Color(0xFFFFF1D6).copy(alpha = if (look.dark) 0.16f else 0.55f),
                     startAngle = 195f, sweepAngle = 150f, useCenter = false,
                     topLeft = Offset(1.dp.toPx(), 1.dp.toPx()),
                     size = Size(this.size.width - 2.dp.toPx(), this.size.height - 2.dp.toPx()),
@@ -597,16 +612,17 @@ fun CamRoundKey(
  * 这是"凸面"最省事的表达；平涂的背景无论加多少投影都还是"贴纸"。
  */
 private fun domeFill(look: CamLook, on: Boolean): List<Color> = if (look.dark) {
-    if (on) listOf(Color(0xFF39393E), Color(0xFF1E1E21))
-    else listOf(Color(0xFF2B2B2F), Color(0xFF141416))
+    if (on) listOf(Color(0xFF463425), Color(0xFF241A12))
+    else listOf(Color(0xFF36271C), Color(0xFF1A120C))
 } else {
-    if (on) listOf(Color(0xFFFFFFFF), Color(0xFFF3EDDB))
-    else listOf(Color(0xFFFFFFFF), Color(0xFFF8F5EE))
+    // [r171.9.92] 日光键面降白：原 #FFFFFF 在米白页面上刺眼，改纸白阶梯
+    if (on) listOf(Color(0xFFFBF3E6), Color(0xFFEBDCC4))
+    else listOf(Color(0xFFF8EEDD), Color(0xFFEDE0CB))
 }
 
-/** 键的描边：浅色用白（比键面还亮一点），深色用白 12%。 */
+/** 键的描边：深色用白 13%；日光用暖灰发丝（白描边在柔白键面上等于没有）。 */
 private fun rimInk(look: CamLook): Color =
-    if (look.dark) Color.White.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.95f)
+    if (look.dark) Color(0xFFFFF1D6).copy(alpha = 0.13f) else Color(0x2E6B4726)
 
 /**
  * 档位格 —— 三格步进器（r142）。
@@ -763,7 +779,7 @@ fun CamRailRow(
             }
             .clip(shape)
             .background(look.sunken)
-            .border(1.dp, if (look.dark) look.edge else Color(0x0D000000), shape)
+            .border(1.dp, if (look.dark) look.edge else Color(0x26000000), shape)
             .padding(horizontal = 6.dp, vertical = 5.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -835,8 +851,10 @@ fun CamRailRow(
                         Box(
                             Modifier.weight(1f).height(38.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (on) look.amber else Color.White.copy(alpha = 0.07f))
-                                .border(1.dp, if (on) Color.Transparent else look.edge, RoundedCornerShape(8.dp))
+                                .background(if (on) look.amber else look.sunken)
+                                .border(1.dp, if (on) Color.Transparent
+                                        else if (look.dark) look.edge else Color(0x26000000),
+                                    RoundedCornerShape(8.dp))
                                 .iosTap(haptic = false) {
                                     onIndexNow.value(k); fineOpen = false; Feel.detent(ctx)
                                 },
@@ -920,6 +938,7 @@ private fun RailDots(look: CamLook, index: Float, count: Int, modifier: Modifier
 @Composable
 fun CamBigShutter(look: CamLook, enabled: Boolean, onClick: () -> Unit) {
     val scale by animateFloatAsState(if (enabled) 1f else 0.94f, label = "shutScale")
+    var pressed by remember { mutableStateOf(false) }
     Box(
         Modifier
             .size(84.dp)
@@ -937,18 +956,20 @@ fun CamBigShutter(look: CamLook, enabled: Boolean, onClick: () -> Unit) {
             .clip(CircleShape)
             .background(
                 Brush.verticalGradient(
-                    if (look.dark) listOf(Color(0xFF3E3E45), Color(0xFF232327))
-                    else listOf(Color(0xFFFFFFFF), Color(0xFFF1ECE1))
+                    if (look.dark) listOf(Color(0xFF3B2D22), Color(0xFF211913))
+                    else listOf(Color(0xFFFFF8ED), Color(0xFFF3E9D9))
                 )
             )
             .border(
                 1.dp,
-                if (look.dark) Color.White.copy(alpha = 0.24f) else Color.White,
+                if (look.dark) Color(0xFFFFF1D6).copy(alpha = 0.24f) else Color(0xFFFFF8ED),
                 CircleShape,
             )
+            // [r171.9.93] 快门盘同心机加工：微拉丝 + 内沿倒角 + 按压翻转
+            .machinedOverlay(100.dp, pressed = pressed)
             .iosTap(
                 enabled = enabled, pressScale = 0.94f, pressDim = 0.9f, haptic = true,
-                onClick = onClick,
+                onPressedChange = { pressed = it }, onClick = onClick,
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -957,7 +978,7 @@ fun CamBigShutter(look: CamLook, enabled: Boolean, onClick: () -> Unit) {
             Modifier.matchParentSize().drawWithContent {
                 drawContent()
                 drawArc(
-                    color = Color.White.copy(alpha = if (look.dark) 0.18f else 0.95f),
+                    color = Color(0xFFFFF1D6).copy(alpha = if (look.dark) 0.18f else 0.95f),
                     startAngle = 200f, sweepAngle = 140f, useCenter = false,
                     topLeft = Offset(1.5.dp.toPx(), 1.5.dp.toPx()),
                     size = Size(this.size.width - 3.dp.toPx(), this.size.height - 3.dp.toPx()),
@@ -970,16 +991,26 @@ fun CamBigShutter(look: CamLook, enabled: Boolean, onClick: () -> Unit) {
             Modifier.fillMaxSize().padding(7.dp)
                 .border(
                     1.dp,
-                    if (look.dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f),
+                    if (look.dark) Color(0xFFFFF1D6).copy(alpha = 0.08f) else Color(0xFF140A03).copy(alpha = 0.06f),
                     CircleShape,
                 )
         )
         // r159：去掉"快门"二字（大圆键无需文字标签，全世界相机都是图形语言）。
         // 换成一个同心圆快门符号：外环 + 中心实心点，比文字更快识别。
         Canvas(Modifier.size(26.dp)) {
-            drawCircle(look.ink, radius = size.minDimension * 0.42f,
-                style = Stroke(1.6.dp.toPx()))
-            drawCircle(look.ink, radius = size.minDimension * 0.16f)
+            val r = size.minDimension
+            drawCircle(look.ink, radius = r * 0.42f, style = Stroke(1.6.dp.toPx()))
+            drawCircle(look.ink, radius = r * 0.16f)
+            // [r171.9.93] 快门刻印：外圈 4 枚 45° 刻点 + 内细环
+            drawCircle(look.ink.copy(alpha = 0.35f), radius = r * 0.32f,
+                style = Stroke(0.7.dp.toPx()))
+            for (k in 0 until 4) {
+                val a = Math.toRadians((45.0 + k * 90.0))
+                val cx = center.x + r * 0.48f * kotlin.math.cos(a).toFloat()
+                val cy = center.y + r * 0.48f * kotlin.math.sin(a).toFloat()
+                drawCircle(look.ink.copy(alpha = 0.45f), radius = 0.9.dp.toPx(),
+                    center = Offset(cx, cy))
+            }
         }
     }
 }
@@ -1006,30 +1037,27 @@ fun CamSegment(
     modifier: Modifier = Modifier,
 ) {
     val n = labels.size.coerceAtLeast(1)
-    val shape = RoundedCornerShape(50)
+    // [r171.9.97] 分段槽与滑块统一 14dp / 11dp 圆角矩形，跟顶栏、按钮、轨卡同一家族；
+    // 去掉底部镜面亮带与双层描边（原来读起来像一条倒影），改成哑光暖凹槽 + 两层暖光滑块。
     BoxWithConstraintsCompat(
         modifier
             .height(44.dp)
-            .clip(shape)
-            .background(if (look.dark) Color(0xFF141416) else Color(0xFFE2DFD6))
-            .border(1.dp, if (look.dark) look.edge else Color(0x0A000000), shape)
+            .instrumentWell(14.dp, base = if (look.dark) Color(0xFF120C08) else look.sunken, depth = 0.08f)
             .padding(3.dp)
     ) { w ->
         val segW = w / n
         val pos by animateFloatAsState(index.toFloat(), label = "segPos")
-        // 滑块：白底 + 投影（浅色），浅白 12% + 描边（深色）
         Box(
             Modifier
                 .width(segW)
                 .fillMaxHeight()
                 .offset(x = segW * pos)
-                .shadow(
-                    elevation = if (look.dark) 0.dp else 2.dp, shape = shape, clip = false,
-                    ambientColor = look.shadowTint, spotColor = look.shadowTint,
+                .instrumentSurface(
+                    radius = 11.dp,
+                    base = if (look.dark) Color(0xFF2B2018) else look.card,
+                    rim = if (look.dark) Dv.accent.copy(alpha = 0.36f)
+                          else Color(0xFF6B4726).copy(alpha = 0.24f),
                 )
-                .clip(shape)
-                .background(if (look.dark) Color(0xFF2B2B2E) else Color(0xFFFFFFFF))
-                .border(1.dp, if (look.dark) Color.White.copy(alpha = 0.10f) else Color.White, shape)
         )
         Row(Modifier.fillMaxSize()) {
             labels.forEachIndexed { k, label ->
@@ -1069,13 +1097,14 @@ private fun BoxWithConstraintsCompat(
 // ================================================================ 小图标
 
 /** 界面里自己画的小图标（不引图标库：一套 100KB 的字体只为几个形状）。 */
-enum class ProIcon { Camera, Grid, Film, Rolls, Sun, Moon, More, Close, Chevron, Timer, Flash, FlashAuto, Reset, Meter }
+enum class ProIcon { Camera, Grid, Film, Rolls, Sun, Moon, More, Close, Chevron, Timer, Flash, FlashAuto, Reset, Meter, FocusPeak }
 
 @Composable
 fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
     Canvas(modifier) {
         val b = size.minDimension
-        val w = (b * 0.075f).coerceAtLeast(1.05f)
+        // [r171.9.93] 相机图标刻印笔画统一收细，与 GlyphIcon 同一套激光刻线
+        val w = (b * 0.068f).coerceAtLeast(1.05f)
         when (kind) {
             ProIcon.Camera -> {
                 val h = b * 0.62f
@@ -1094,6 +1123,9 @@ fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
                 )
                 drawLine(tint, Offset(b * 0.60f, top - h * 0.13f), Offset(b * 0.60f, top), w)
                 drawCircle(tint, b * 0.155f, Offset(b * 0.5f, b * 0.52f), style = Stroke(w))
+                // 镜头内刻点 + 机身右侧指示窗
+                drawCircle(tint, w * 0.9f, Offset(b * 0.5f, b * 0.52f))
+                drawLine(tint, Offset(b * 0.80f, b * 0.44f), Offset(b * 0.80f, b * 0.56f), w * 0.65f)
             }
             ProIcon.Grid -> {
                 val p = b * 0.10f
@@ -1171,6 +1203,8 @@ fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
                 drawLine(tint, Offset(b * 0.5f, b * 0.56f), Offset(b * 0.5f, b * 0.38f), w)
                 drawLine(tint, Offset(b * 0.5f, b * 0.56f), Offset(b * 0.62f, b * 0.62f), w)
                 drawLine(tint, Offset(b * 0.38f, b * 0.16f), Offset(b * 0.62f, b * 0.16f), w)
+                // 12 点刻线
+                drawLine(tint, Offset(b * 0.5f, b * 0.26f), Offset(b * 0.5f, b * 0.32f), w * 0.6f)
             }
             ProIcon.Flash -> {
                 // 闪电：两段折线。上面宽、下面收尖，读起来是"电"不是"三角形"。
@@ -1214,6 +1248,14 @@ fun ProGlyph(kind: ProIcon, tint: Color, modifier: Modifier) {
                 val ay = b * 0.14f
                 drawLine(tint, Offset(ax, ay), Offset(ax - b * 0.16f, ay), w)
                 drawLine(tint, Offset(ax, ay), Offset(ax, ay + b * 0.16f), w)
+            }
+            ProIcon.FocusPeak -> {
+                drawCircle(tint, b * 0.19f, Offset(b * 0.5f, b * 0.5f), style = Stroke(w))
+                drawLine(tint, Offset(b * 0.5f, b * 0.18f), Offset(b * 0.5f, b * 0.36f), w)
+                drawLine(tint, Offset(b * 0.5f, b * 0.64f), Offset(b * 0.5f, b * 0.82f), w)
+                drawLine(tint, Offset(b * 0.18f, b * 0.5f), Offset(b * 0.36f, b * 0.5f), w)
+                drawLine(tint, Offset(b * 0.64f, b * 0.5f), Offset(b * 0.82f, b * 0.5f), w)
+                drawCircle(tint, w * 1.7f, Offset(b * 0.5f, b * 0.5f))
             }
             ProIcon.Meter -> {
                 // 测光：一个取景框 + 框里三个大小不同的点（矩阵/中央/点）

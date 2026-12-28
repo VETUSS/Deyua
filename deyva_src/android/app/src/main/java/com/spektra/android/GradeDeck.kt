@@ -1,5 +1,7 @@
 package com.spektra.android
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,11 +9,13 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,20 +24,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.Image
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,8 +79,8 @@ fun GradeDeck(
 
     val names = listOf("阴影", "中间调", "高光")
     val hints = listOf("暗部底色", "中灰反差", "亮部染色")
-    val grounds = listOf(Color(0xFF1A1A1A), Color(0xFF2B2B2B), Color(0xFF424242))
-    val washes = floatArrayOf(0.62f, 0.55f, 0.46f)
+    val grounds = listOf(Color(0xFF111112), Color(0xFF1E1E20), Color(0xFF303032))
+    val washes = floatArrayOf(0.78f, 0.70f, 0.60f)
     val caps = listOf(
         listOf(Color(0xFF000000), Color(0xFF616161)),
         listOf(Color(0xFF1F1F1F), Color(0xFF737373), Color(0xFFC7C7C7)),
@@ -78,11 +88,23 @@ fun GradeDeck(
     )
 
     val night = DvTheme.night.value
-    val cardFill = if (night) Dv.panelRaised else Color.White
-    val cardEdge = if (night) Color.White.copy(alpha = 0.065f) else Color.Black.copy(alpha = 0.08f)
-    val selectedFill = Dv.accent.copy(alpha = if (night) 0.15f else 0.12f)
-    val selectedEdge = Dv.accent.copy(alpha = if (night) 0.55f else 0.65f)
+    // [v2.9 §2.6] 平底块 + 1dp track 边 + 圆角 4dp；中性分段，无橙底/橙边
+    val cardFill = Color.Transparent
+    val cardEdge = Dv.track.copy(alpha = 0.55f)
+    val selectedFill = Dv.panelTop
+    val selectedEdge = Dv.track
     val accentInk = Dv.accentText
+
+    // [r171.9.89] 调色板的细节过渡：切档时底色/边框/盘底柔和接力，
+    // 拖动色盘与明暗条时白珠平滑鼓起带淡晕，与全 App 的 TickerSlider 同语言。
+    val selFillNow by animateColorAsState(selectedFill, Motion.fade(), label = "gradeSelFill")
+    val selEdgeNow by animateColorAsState(selectedEdge, Motion.fade(), label = "gradeSelEdge")
+    val groundNow by animateColorAsState(grounds[band], Motion.fade(), label = "gradeGround")
+    val washNow by animateFloatAsState(washes[band], Motion.fade(), label = "gradeWash")
+    var padPressing by remember { mutableStateOf(false) }
+    var capPressing by remember { mutableStateOf(false) }
+    val padKnob by animateFloatAsState(if (padPressing) 1.22f else 1f, Motion.settle(), label = "padKnob")
+    val capKnob by animateFloatAsState(if (capPressing) 1.15f else 1f, Motion.settle(), label = "capKnob")
 
     fun writeBand(b: Int, x: Float? = null, y: Float? = null, l: Float? = null) {
         val cur = curVals.value(b)
@@ -105,6 +127,9 @@ fun GradeDeck(
         abs(v.getOrElse(0) { 0f }) < 0.004f && abs(v.getOrElse(1) { 0f }) < 0.004f &&
             abs(v.getOrElse(2) { 0f }) < 0.004f
     }
+    val cardEdgeNow by animateColorAsState(
+        if (!allNeutral) selectedEdge.copy(alpha = 0.45f) else cardEdge,
+        Motion.fade(), label = "gradeCardEdge")
 
     fun castText(x: Float, y: Float): String {
         val hasX = abs(x) >= 0.005f
@@ -123,47 +148,25 @@ fun GradeDeck(
     val reading = listOfNotNull(castText(bx, by).takeIf { it.isNotEmpty() }, levelText.takeIf { it.isNotEmpty() })
         .joinToString(" · ").ifEmpty { "中性" }
 
-    val padShape = RoundedCornerShape(Dv.rTile)
-    val capShape = RoundedCornerShape(Dv.rChip)
-    val cardShape = RoundedCornerShape(Dv.rCard)
+    val padShape = RoundedCornerShape(4.dp)
+    val capShape = RoundedCornerShape(3.dp)
+    val cardShape = RoundedCornerShape(4.dp)
+    val thumbRes = if (night) R.drawable.skin_slider_thumb_night else R.drawable.skin_slider_thumb_day
 
     Column(
         modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp)
             .clip(cardShape).background(cardFill)
-            .border(1.dp, if (!allNeutral) selectedEdge.copy(alpha = 0.45f) else cardEdge, cardShape)
+            .border(1.dp, cardEdgeNow, cardShape)
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        // ① 三档切换
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            names.forEachIndexed { i, n ->
-                val sel = band == i
-                val dirty = (0..2).let { _ ->
-                    val v = values(i)
-                    abs(v.getOrElse(0) { 0f }) >= 0.004f || abs(v.getOrElse(1) { 0f }) >= 0.004f ||
-                        abs(v.getOrElse(2) { 0f }) >= 0.004f
-                }
-                Row(
-                    Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(Dv.rChip))
-                        .background(if (sel) selectedFill else Color.Transparent)
-                        .border(1.dp, if (sel) selectedEdge else cardEdge, RoundedCornerShape(Dv.rChip))
-                        .iosTap(pressDim = 0.82f, haptic = true) { band = i }
-                        .padding(horizontal = 6.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (dirty && !sel) {
-                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accent))
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    Text(n, color = if (sel) accentInk else Dv.label2, fontSize = 12.sp,
-                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
-                    if (dirty && sel) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accent))
-                    }
-                }
-            }
-        }
+        // ① 三档切换：[DvChip 暗舱键列 A] 整组 Bay + 选中滑片 Plate/Glow，非中性档保留琥珀点
+        val dirtyBands = (0..2).filter { i ->
+            val v = values(i)
+            abs(v.getOrElse(0) { 0f }) >= 0.004f || abs(v.getOrElse(1) { 0f }) >= 0.004f ||
+                abs(v.getOrElse(2) { 0f }) >= 0.004f
+        }.toSet()
+        DvChipGroup(names.toList(), band, { band = it },
+            modifier = Modifier.fillMaxWidth(), dots = dirtyBands)
 
         // 读数行：当前档名 / 一句人话读数 / 本档回中
         Row(
@@ -174,9 +177,12 @@ fun GradeDeck(
             Spacer(Modifier.width(6.dp))
             Text(hints[band], color = Dv.label3, fontSize = 11.sp)
             Spacer(Modifier.weight(1f))
-            Text(reading, color = if (bandDirty) accentInk else Dv.label3,
-                fontSize = 11.sp, fontWeight = if (bandDirty) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1)
+            RollingText(reading, up = true,
+                style = TextStyle(
+                    color = if (bandDirty) accentInk else Dv.label3,
+                    fontSize = 11.sp,
+                    fontWeight = if (bandDirty) FontWeight.SemiBold else FontWeight.Medium,
+                ))
             if (bandDirty) {
                 Spacer(Modifier.width(8.dp))
                 Text("回中", color = accentInk, fontSize = 11.sp, fontWeight = FontWeight.Medium,
@@ -189,10 +195,13 @@ fun GradeDeck(
             }
         }
 
-        // ② 色盘：横 = 冷暖，纵 = 绿品
+        // ② 色盘：横 = 冷暖，纵 = 绿品；21dp 滚花珠标
+        BoxWithConstraints(Modifier.fillMaxWidth().height(172.dp)) {
+        val halfW = (maxWidth - 32.dp) / 2f
+        val halfH = (172.dp - 32.dp) / 2f
         Canvas(
-            Modifier.fillMaxWidth().height(172.dp).clip(padShape)
-                .border(1.dp, Color.White.copy(alpha = 0.10f), padShape)
+            Modifier.matchParentSize().clip(padShape)
+                .border(1.dp, Dv.track.copy(alpha = 0.55f), padShape)
                 .pointerInput(band) {
                     fun setPad(p: Offset) {
                         val inset = 16.dp.toPx()
@@ -216,18 +225,18 @@ fun GradeDeck(
                         writeBand(band, x = x, y = y)
                     }
                     detectDragGestures(
-                        onDragStart = { p -> setPad(p); Haptics.tick(ctx) },
+                        onDragStart = { p -> padPressing = true; setPad(p); Haptics.tick(ctx) },
                         onDrag = { change, _ -> setPad(change.position); change.consume() },
-                        onDragEnd = { commit.value() },
-                        onDragCancel = { commit.value() },
+                        onDragEnd = { padPressing = false; commit.value() },
+                        onDragCancel = { padPressing = false; commit.value() },
                     )
                 }
         ) {
             val inset = 16.dp.toPx()
             val w = size.width
             val h = size.height
-            val wash = washes[band]
-            drawRect(color = grounds[band])
+            val wash = washNow
+            drawRect(color = groundNow)
             // 冷蓝 → 透明 → 暖橙（横向）；绿 → 透明 → 品红（纵向）
             drawRect(
                 brush = Brush.horizontalGradient(
@@ -258,21 +267,21 @@ fun GradeDeck(
             // 中心准星
             drawCircle(Color.White.copy(alpha = 0.80f), radius = 4.5.dp.toPx(),
                 center = Offset(w / 2f, h / 2f), style = Stroke(width = 1.4.dp.toPx()))
-            // 白珠游标
-            val kx = w / 2f + bx * (w / 2f - inset)
-            val ky = h / 2f - by * (h / 2f - inset)
-            drawCircle(Color.Black.copy(alpha = 0.30f), radius = 8.6.dp.toPx(),
-                center = Offset(kx, ky + 1.2.dp.toPx()))
-            drawCircle(Color.Black.copy(alpha = 0.16f), radius = 7.8.dp.toPx(),
-                center = Offset(kx, ky + 0.6.dp.toPx()))
-            drawCircle(Color.White, radius = 7.dp.toPx(), center = Offset(kx, ky))
-            drawCircle(Color.Black.copy(alpha = 0.28f), radius = 7.dp.toPx(),
-                center = Offset(kx, ky), style = Stroke(width = 1.dp.toPx()))
+        }
+        Image(
+            painterResource(thumbRes), contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(21.dp)
+                .offset(x = maxWidth / 2f + halfW * bx - 10.5.dp,
+                        y = 86.dp - halfH * by - 10.5.dp)
+                .graphicsLayer { scaleX = padKnob; scaleY = padKnob },
+        )
         }
 
-        // ③ 本档明暗胶囊
+        // ③ 本档明暗：2dp 凹槽 + 20dp 小滚花珠
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp).height(28.dp)) {
         Canvas(
-            Modifier.fillMaxWidth().padding(top = 8.dp).height(28.dp).clip(capShape)
+            Modifier.matchParentSize()
                 .pointerInput(band) {
                     fun setLevel(p: Offset) {
                         val h = size.height.toFloat()
@@ -292,28 +301,33 @@ fun GradeDeck(
                         writeBand(band, l = l)
                     }
                     detectDragGestures(
-                        onDragStart = { p -> setLevel(p); Haptics.tick(ctx) },
+                        onDragStart = { p -> capPressing = true; setLevel(p); Haptics.tick(ctx) },
                         onDrag = { change, _ -> setLevel(change.position); change.consume() },
-                        onDragEnd = { commit.value() },
-                        onDragCancel = { commit.value() },
+                        onDragEnd = { capPressing = false; commit.value() },
+                        onDragCancel = { capPressing = false; commit.value() },
                     )
                 }
         ) {
             val h = size.height
-            drawRect(brush = Brush.horizontalGradient(colors = caps[band]),
-                topLeft = Offset.Zero, size = size)
-            // 中间零位竖线
+            val railW = maxOf(size.width - 20.dp.toPx(), 1f)
+            val railY = (h - 2.dp.toPx()) / 2f
+            drawRoundRect(
+                color = if (night) Color(0xFF0C0C0E) else Color(0xFFCFC6BE),
+                topLeft = Offset(10.dp.toPx(), railY),
+                size = Size(railW, 2.dp.toPx()),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.dp.toPx()),
+            )
             drawRect(color = Color.White.copy(alpha = 0.35f),
                 topLeft = Offset(size.width / 2f - 0.5.dp.toPx(), h * 0.25f),
                 size = Size(1.dp.toPx(), h * 0.5f))
-            val usable = maxOf(size.width - h, 1f)
-            val kx = h / 2f + ((bl + 1f) / 2f) * usable
-            val r = (h - 4.dp.toPx()) / 2f
-            drawCircle(Color.Black.copy(alpha = 0.40f), radius = r + 1.dp.toPx(),
-                center = Offset(kx, h / 2f + 1.dp.toPx()))
-            drawCircle(Color.White, radius = r, center = Offset(kx, h / 2f))
-            drawCircle(Color.Black.copy(alpha = 0.22f), radius = r,
-                center = Offset(kx, h / 2f), style = Stroke(width = 0.8.dp.toPx()))
+        }
+        Image(
+            painterResource(thumbRes), contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(20.dp)
+                .offset(x = (maxWidth - 20.dp) * ((bl + 1f) / 2f), y = 4.dp)
+                .graphicsLayer { scaleX = capKnob; scaleY = capKnob },
+        )
         }
 
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {

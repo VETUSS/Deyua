@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -22,6 +24,7 @@ import androidx.compose.ui.geometry.Size as GeomSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -90,7 +93,7 @@ fun CamPageFrame(
                 trailing?.let { it() }
             }
             Spacer(Modifier.height(10.dp))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.06f)))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFFFFE6BF).copy(alpha = 0.06f)))
             Spacer(Modifier.height(8.dp))
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -120,10 +123,10 @@ fun PageChip(text: String, on: Boolean, enabled: Boolean = true, onClick: () -> 
     Box(
         Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(if (on) CamSkin.orange.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.06f))
+            .background(if (on) CamSkin.orange.copy(alpha = 0.9f) else Color(0xFFFFE6BF).copy(alpha = 0.06f))
             .border(
                 1.dp,
-                if (on) Color.Transparent else Color.White.copy(alpha = 0.08f),
+                if (on) Color.Transparent else Color(0xFFFFE6BF).copy(alpha = 0.08f),
                 RoundedCornerShape(8.dp),
             )
             .iosTap(enabled = enabled, haptic = false, onClick = { Feel.tap(ctx); onClick() })
@@ -173,6 +176,7 @@ fun LensPage(
     current: Lens?,
     onPick: (Lens) -> Unit,
     onBack: () -> Unit,
+    onRefresh: () -> Unit,
 ) {
     val back = lenses.filter { it.facing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK }
     val front = lenses.filter { it.facing != android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK }
@@ -195,7 +199,7 @@ fun LensPage(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(11.dp))
-                        .background(if (on) CamSkin.orange.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.035f))
+                        .background(if (on) CamSkin.orange.copy(alpha = 0.13f) else Color(0xFFFFE6BF).copy(alpha = 0.035f))
                         .iosTap(haptic = true) { onPick(l) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -239,6 +243,42 @@ fun LensPage(
         }
         section("后置", back)
         section("前置", front)
+
+        val ctx = LocalContext.current
+        var customId by remember { mutableStateOf("") }
+        Spacer(Modifier.height(8.dp))
+        Text("手动添加镜头 ID（数字，部分机型把镜头藏在系统列表外）",
+            color = CamSkin.inkFaint, fontSize = 8.5.sp)
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(
+                value = customId,
+                onValueChange = { customId = it.filter { c -> c.isDigit() }.take(3) },
+                singleLine = true,
+                textStyle = TextStyle(color = CamSkin.ink, fontSize = 11.sp),
+                modifier = Modifier.weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CamSkin.keyFace)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier.clip(RoundedCornerShape(8.dp)).background(CamSkin.orange)
+                    .iosTap { if (CamProbe.addCustomLensId(ctx, customId)) { customId = ""; onRefresh() } }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text("加入", color = CamSkin.bodyInk, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "恢复被禁用的镜头",
+            color = CamSkin.amber, fontSize = 9.sp,
+            modifier = Modifier.iosTap {
+                CamProbe.clearBlacklist(ctx)
+                onRefresh()
+            },
+        )
         Spacer(Modifier.height(12.dp))
     }
 }
@@ -536,125 +576,195 @@ private fun filmPackage(id: String, label: String): FilmPackage {
         ?: Regex("_(1600|3200|800|400|200|160|125|100|64|50)(?:_|$)").find(id)?.value
         ?: ""
     fun withSpeed(base: FilmPackage) = if (speed.isEmpty()) base else base.copy(code = speed)
-    // 黑白银盐：黑盒 + 白/红，型号数字很大
+    // [r171.9.96] 保留每支胶片独有的真实包装版式，色值统一压进暗房暖调区间：
+    // 奶油黄 / 琥珀金 / 赭红 / 橄榄绿 / 暖炭，避免冷蓝与高饱和色块破坏整体温度。
+    // 黑白银盐：暖炭盒 + 象牙 / 赭红，型号数字很大
     if (isBwFilm(id)) return withSpeed(when {
         id.contains("tri_x") || id.contains("trix") -> FilmPackage(
-            Color(0xFF1A1A1C), Color(0xFFE8E4DA), Color(0xFFC4342B), Color(0xFF151517), 3, "400")
+            Color(0xFF1C1612), Color(0xFFEDE0CC), Color(0xFFB94A36), Color(0xFF1A120C), 3, "400")
         id.contains("hp5") -> FilmPackage(
-            Color(0xFF1A1A1C), Color(0xFFD8D4CB), Color(0xFFB4241F), Color(0xFF151517), 3, "HP5")
+            Color(0xFF1C1612), Color(0xFFE2D4BC), Color(0xFFAE3F2D), Color(0xFF1A120C), 3, "HP5")
         id.contains("tmax") -> FilmPackage(
-            Color(0xFF202024), Color(0xFFBFC4CC), Color(0xFF4A6FA8), Color(0xFF151517), 3, "TM")
+            Color(0xFF201914), Color(0xFFD6CCBC), Color(0xFF7A5A3C), Color(0xFF1A120C), 3, "TM")
         else -> FilmPackage(
-            Color(0xFF1A1A1C), Color(0xFFD8D4CB), Color(0xFF8C8C93), Color(0xFF151517), 3, "BW")
+            Color(0xFF1C1612), Color(0xFFE2D4BC), Color(0xFF947C63), Color(0xFF1A120C), 3, "BW")
     })
-    // 电影卷 / Vision：橙盒 + 深灰条
+    // 电影卷 / Vision：琥珀橙盒 + 深焙斜条
     if (id == "kodak_2383" || id == "kodak_2393" || id.startsWith("kodak_vision3") ||
         id.startsWith("fujifilm_eterna") || id.startsWith("fujifilm_f_64d"))
-        return withSpeed(FilmPackage(Color(0xFFC8702A), Color(0xFFE8A24D), Color(0xFF2A2A2E), Color(0xFF1A1208), 2, "V3"))
-    // CineStill：黑盒红标
+        return withSpeed(FilmPackage(Color(0xFFC8702A), Color(0xFFE8A24D), Color(0xFF2C1C10), Color(0xFF1A1208), 2, "V3"))
+    // CineStill：暖炭盒 + 赭红竖标
     if (id.startsWith("cinestill"))
-        return withSpeed(FilmPackage(Color(0xFF151517), Color(0xFFC4342B), Color(0xFFE8E4DA), Color(0xFFFFFFFF), 1, "CS"))
-    // 反转片：黑盒 + 品牌色标
+        return withSpeed(FilmPackage(Color(0xFF17110D), Color(0xFFC44A32), Color(0xFFEDE0CC), Color(0xFFFFF4E4), 1, "CS"))
+    // 反转片：暖炭盒 + 品牌色标
     if (id.startsWith("fujifilm_velvia")) return withSpeed(FilmPackage(
-        Color(0xFF16181A), Color(0xFF4E9E5C), Color(0xFFE4C544), Color(0xFFFFFFFF), 2, "V"))
+        Color(0xFF17120E), Color(0xFF5B8C4A), Color(0xFFDFB44C), Color(0xFFFFF4E4), 2, "V"))
     if (id.startsWith("fujifilm_provia")) return withSpeed(FilmPackage(
-        Color(0xFF16181A), Color(0xFF5B8FC7), Color(0xFFE8E4DA), Color(0xFFFFFFFF), 2, "P"))
+        Color(0xFF17120E), Color(0xFF6E8A8E), Color(0xFFEDE0CC), Color(0xFFFFF4E4), 2, "P"))
     if (id.startsWith("kodak_ektachrome") || id.startsWith("kodak_kodachrome")) return withSpeed(FilmPackage(
-        Color(0xFF16181A), Color(0xFF3C6FB5), Color(0xFFE4C544), Color(0xFFFFFFFF), 2, "E"))
+        Color(0xFF17120E), Color(0xFF5C8086), Color(0xFFDFB44C), Color(0xFFFFF4E4), 2, "E"))
     // Kodak 负片：按系列分
     if (id.contains("portra")) return withSpeed(FilmPackage(
-        Color(0xFFE8D9A8), Color(0xFFC6A86A), Color(0xFF7A5E3C), Color(0xFF3A2C18), 0, "P"))
+        Color(0xFFE9D6A4), Color(0xFFB48B52), Color(0xFF6E4E2E), Color(0xFF2E1E0E), 0, "P"))
     if (id.contains("gold") || id.contains("ultramax")) return withSpeed(FilmPackage(
-        Color(0xFFE8B62A), Color(0xFFC4342B), Color(0xFFF0D98A), Color(0xFFFFFFFF), 1, "G"))
+        Color(0xFFE5AE32), Color(0xFFBE4830), Color(0xFFF0D98A), Color(0xFFFFF4E4), 1, "G"))
     if (id.contains("ektar")) return withSpeed(FilmPackage(
-        Color(0xFF1E4C7A), Color(0xFF5EA8C8), Color(0xFFE8E4DA), Color(0xFF0E2438), 0, "E100"))
+        Color(0xFF24485E), Color(0xFF78A2A6), Color(0xFFEDE0CC), Color(0xFF12242E), 0, "E100"))
     if (id.contains("supra") || id.contains("vrga")) return withSpeed(FilmPackage(
-        Color(0xFF2A2A2E), Color(0xFFB4342A), Color(0xFFE8E4DA), Color(0xFFFFFFFF), 1, "S"))
+        Color(0xFF2A1E16), Color(0xFFB94730), Color(0xFFEDE0CC), Color(0xFFFFF4E4), 1, "S"))
     if (id.startsWith("kodak")) return withSpeed(FilmPackage(
-        Color(0xFFE0C24A), Color(0xFFB4342A), Color(0xFFE8D98A), Color(0xFF2A2010), 0, "K"))
-    // Fujifilm 负片：绿盒
+        Color(0xFFDEC04E), Color(0xFFB4452C), Color(0xFFEDE0CC), Color(0xFF2A1C0E), 0, "K"))
+    // Fujifilm 负片：深橄榄绿盒
     if (id.startsWith("fujifilm")) return withSpeed(FilmPackage(
-        Color(0xFF2E7A4E), Color(0xFFE8E4DA), Color(0xFFC4342B), Color(0xFF10301C), 0, "F"))
-    return withSpeed(FilmPackage(Color(0xFFC9A227), Color(0xFF8C6A1E), Color(0xFFE8E4DA), Color(0xFF2A2010), 0, "—"))
+        Color(0xFF33704A), Color(0xFFEDE0CC), Color(0xFFBE4830), Color(0xFF12291A), 0, "F"))
+    return withSpeed(FilmPackage(Color(0xFFC9A227), Color(0xFF8C6A1E), Color(0xFFEDE0CC), Color(0xFF2A1C0E), 0, "—"))
+}
+
+/** 判断底色明暗，给包装上的印字自动选深焙 / 象牙色，保证对比度。 */
+private fun Color.isDarkFilm(): Boolean {
+    val r = (red * 255).toInt(); val g = (green * 255).toInt(); val b = (blue * 255).toInt()
+    return (r * 299 + g * 587 + b * 114) / 1000 < 138
 }
 
 /**
- * 24dp 的胶卷小图标，给底部那颗胶片圆键用（r155）。
+ * 半拟物胶片盒体（r171.9.96）：每支胶片专属的版式色带 + 暖光纸盒厚度 +
+ * 顶部黄铜卷轴柄 + 底部片门齿孔。主界面胶片卡、相机选片页、引擎二胶片卡共用，
+ * 不再是「一张白卡 + 一道细线」。
+ */
+private fun DrawScope.drawFilmBoxBody(pkg: FilmPackage, withSpool: Boolean = true) {
+    val w = size.width; val h = size.height
+    if (w <= 0f || h <= 0f) return
+    val r = androidx.compose.ui.geometry.CornerRadius(minOf(w, h) * 0.075f)
+    val px = 1.dp.toPx()
+    val bodyBrush = Brush.verticalGradient(
+        0f to lift(pkg.body, 0.14f),
+        0.45f to pkg.body,
+        1f to sink(pkg.body, 0.15f),
+    )
+    drawRoundRect(bodyBrush, topLeft = Offset.Zero, size = GeomSize(w, h), cornerRadius = r)
+
+    val bandBrush = Brush.verticalGradient(
+        0f to lift(pkg.band, 0.10f),
+        1f to sink(pkg.band, 0.09f),
+    )
+    val spoolH = if (withSpool) h * 0.075f else 0f
+    val top = spoolH + h * 0.06f
+    val bodyH = h - top - h * 0.10f
+    when (pkg.style) {
+        0 -> { // 横带（Portra / Kodak / Fuji）
+            drawRect(bandBrush, topLeft = Offset(0f, top + bodyH * 0.22f),
+                size = GeomSize(w, bodyH * 0.50f))
+            drawRect(pkg.band2, topLeft = Offset(0f, top + bodyH * 0.72f),
+                size = GeomSize(w, bodyH * 0.10f))
+        }
+        1 -> { // 竖带（Gold / CineStill / Supra）
+            drawRect(bandBrush, topLeft = Offset(0f, top),
+                size = GeomSize(w * 0.50f, bodyH * 0.88f))
+            drawRect(pkg.band2, topLeft = Offset(w * 0.50f, top),
+                size = GeomSize(w * 0.11f, bodyH * 0.88f))
+        }
+        2 -> { // 斜带（Vision / Velvia / Ektachrome）
+            drawRect(bandBrush, topLeft = Offset(0f, top + bodyH * 0.20f),
+                size = GeomSize(w, bodyH * 0.52f))
+            drawLine(pkg.band2, Offset(0f, top + bodyH * 0.78f),
+                Offset(w, top + bodyH * 0.44f), strokeWidth = bodyH * 0.10f)
+        }
+        else -> { // 黑白大字（Tri-X / HP5 / T-Max）
+            drawRect(bandBrush, topLeft = Offset(0f, top + bodyH * 0.14f),
+                size = GeomSize(w, bodyH * 0.58f))
+            drawRect(pkg.band2, topLeft = Offset(0f, top + bodyH * 0.74f),
+                size = GeomSize(w, bodyH * 0.11f))
+        }
+    }
+
+    // 盒体上下受光与内沿：纸盒有厚度，不是平涂色块
+    drawRoundRect(
+        brush = Brush.verticalGradient(
+            0f to Color(0xFFFFF3DF).copy(alpha = 0.34f),
+            0.35f to Color.Transparent,
+            1f to Color(0xFF2A1405).copy(alpha = 0.26f),
+        ),
+        topLeft = Offset(px * 0.5f, px * 0.5f),
+        size = GeomSize(w - px, h - px), cornerRadius = r,
+        style = Stroke(width = px),
+    )
+    drawRoundRect(
+        Color(0xFFFFF3DF).copy(alpha = 0.12f),
+        topLeft = Offset(px * 1.6f, px * 1.6f),
+        size = GeomSize(w - px * 3.2f, h - px * 3.2f),
+        cornerRadius = androidx.compose.ui.geometry.CornerRadius((r.x - px * 1.6f).coerceAtLeast(0f)),
+        style = Stroke(width = 0.6.dp.toPx()),
+    )
+
+    // 顶部卷轴柄：一小截黄铜，交代「这是一卷胶片」
+    if (withSpool) {
+        val sw = w * 0.18f
+        val sx = (w - sw) / 2f
+        drawRoundRect(
+            brush = Brush.verticalGradient(
+                0f to Color(0xFFF1D7A2),
+                0.5f to Color(0xFFC79A5B),
+                1f to Color(0xFF8A5E2C),
+            ),
+            topLeft = Offset(sx, 0f), size = GeomSize(sw, spoolH + 1.dp.toPx()),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5.dp.toPx()),
+        )
+    }
+    // 底部片门齿孔：细小圆角方孔
+    val pitch = 6.dp.toPx()
+    val n = (w / pitch).toInt().coerceIn(4, 10)
+    val holeW = minOf(2.4.dp.toPx(), pitch * 0.44f)
+    val startX = (w - (n - 1) * (pitch - holeW) - holeW) / 2f
+    val hy = h - 3.2.dp.toPx()
+    for (i in 0 until n) {
+        val hx = startX + i * (pitch - holeW)
+        drawRoundRect(
+            Color(0xFF2A1405).copy(alpha = 0.42f),
+            topLeft = Offset(hx, hy), size = GeomSize(holeW, holeW),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(holeW * 0.25f),
+        )
+    }
+}
+
+/**
+ * 24dp 的胶卷小图标，给底部那颗胶片圆键用（r155 / r171.9.96）。
  * 画的是当前这支胶片的真实包装色带，一眼可辨是哪一卷。
  */
 @Composable
 fun FilmBoxIcon(id: String, modifier: Modifier = Modifier) {
     val pkg = filmPackage(id, "")
     Canvas(modifier) {
-        val w = size.width; val h = size.height
-        val r = androidx.compose.ui.geometry.CornerRadius(2f)
-        drawRoundRect(pkg.body, topLeft = Offset(0f, h * 0.14f), size = GeomSize(w, h * 0.86f), cornerRadius = r)
-        drawRoundRect(pkg.band, topLeft = Offset(w * 0.10f, h * 0.30f), size = GeomSize(w * 0.80f, h * 0.40f), cornerRadius = r)
-        drawRect(pkg.band2, topLeft = Offset(w * 0.10f, h * 0.70f), size = GeomSize(w * 0.80f, h * 0.10f))
-        // 卷轴柄
-        drawRoundRect(Color(0xFFB8B8BE), topLeft = Offset(w * 0.38f, 0f), size = GeomSize(w * 0.24f, h * 0.16f), cornerRadius = r)
+        drawFilmBoxBody(pkg, withSpool = true)
     }
 }
 
 /**
- * 一支真实胶卷的盒子（r155）。
- *
- * 每支胶片有自己的包装：盒身色、标签色带、短代号、排版样式都不同。
- * 顶部卷轴柄、底部的片门齿孔让它是"一卷胶片"而不是一枚徽章。
- */
-/**
- * 一支胶片的包装盒画面（r157），主界面空状态格子复用。
- * 和相机选片页同一个 [filmPackage] 数据源 —— 两支胶片一眼分得开。
+ * 一支胶片的包装盒画面（r157 / r171.9.96），主界面空状态与引擎二胶片卡复用。
+ * 和相机选片页同一个 [filmPackage] 数据源 —— 每支胶片一眼分得开。
  */
 @Composable
 fun FilmPackageArt(id: String, modifier: Modifier = Modifier, showSpeed: Boolean = true) {
     val pkg = filmPackage(id, "")
     val speed = Regex("(?<!\\d)(50|100|160|200|400|800|1600|3200)(?!\\d)").find(id)?.value ?: ""
-    // 相纸没有感光度，用类别短标；胶片用速度数字。都不超过 4 字符。
     val mark = speed.ifEmpty { if (id.contains("endura")) "E" else if (id.contains("crystal")) "CA" else "P" }
+    val brandText = when {
+        id.startsWith("fujifilm") -> "FUJIFILM"
+        isBwFilm(id) -> "B&W"
+        id.contains("endura") || id.contains("crystal") -> "PAPER"
+        id.startsWith("cinestill") -> "CINESTILL"
+        else -> "KODAK"
+    }
+    val bandInk = if (pkg.band.isDarkFilm()) Color(0xFFFFF4E4) else Color(0xFF2A1C10)
     Box(modifier) {
-        Canvas(Modifier.fillMaxSize()) {
-            val w = size.width; val h = size.height
-            drawRoundRect(pkg.body, topLeft = Offset(0f, 0f), size = GeomSize(w, h),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.06f))
-            when (pkg.style) {
-                0 -> { // 横带（Kodak）
-                    drawRect(pkg.band, topLeft = Offset(0f, h * 0.26f), size = GeomSize(w, h * 0.44f))
-                    drawRect(pkg.band2, topLeft = Offset(0f, h * 0.70f), size = GeomSize(w, h * 0.09f))
-                }
-                1 -> { // 竖带
-                    drawRect(pkg.band, topLeft = Offset(0f, 0f), size = GeomSize(w * 0.48f, h))
-                    drawRect(pkg.band2, topLeft = Offset(w * 0.48f, 0f), size = GeomSize(w * 0.10f, h))
-                }
-                2 -> { // 斜带
-                    drawRect(pkg.band, topLeft = Offset(0f, h * 0.22f), size = GeomSize(w, h * 0.52f))
-                    drawLine(pkg.band2, Offset(0f, h * 0.74f), Offset(w, h * 0.46f), strokeWidth = h * 0.09f)
-                }
-                else -> { // 黑白大字
-                    drawRect(pkg.band, topLeft = Offset(0f, h * 0.18f), size = GeomSize(w, h * 0.58f))
-                    drawRect(pkg.band2, topLeft = Offset(0f, h * 0.76f), size = GeomSize(w, h * 0.10f))
-                }
-            }
+        Canvas(Modifier.fillMaxSize()) { drawFilmBoxBody(pkg, withSpool = true) }
+        Text(brandText, color = bandInk, fontSize = 7.sp, fontWeight = FontWeight.Black,
+            letterSpacing = 1.sp, maxLines = 1,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp))
+        if (showSpeed) {
+            Text(mark, color = bandInk, fontSize = 21.sp, fontWeight = FontWeight.Black,
+                fontFamily = Dv.mono, maxLines = 1,
+                modifier = Modifier.align(Alignment.Center))
         }
-        // r166：文字改用标准 Compose Text 叠层（和相机选片页同一做法）——
-        // Canvas 里手算 px/sp 会让 4 字母的 FILM 撑出边界；Text 自动按
-        // 容器宽度测量、居中、不溢出。
-        val brandText = when {
-            id.startsWith("fujifilm") -> "FUJIFILM"
-            isBwFilm(id) -> "B&W"
-            id.contains("endura") || id.contains("crystal") -> "PAPER"
-            id.startsWith("cinestill") -> "CINESTILL"
-            else -> "KODAK"
-        }
-        if (pkg.style != 1) {
-            Text(brandText, color = pkg.ink, fontSize = 8.sp, fontWeight = FontWeight.Black,
-                maxLines = 1, modifier = Modifier.align(Alignment.TopCenter).padding(top = 5.dp))
-        }
-        // 竖带样式：色带占了左半，标记放到右侧深色区，避免被白条切成两半。
-        Text(mark, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black,
-            maxLines = 1, modifier = Modifier.align(
-                if (pkg.style == 1) Alignment.CenterEnd else Alignment.Center
-            ).then(if (pkg.style == 1) Modifier.padding(end = 10.dp) else Modifier))
     }
 }
 
@@ -672,102 +782,54 @@ private fun FilmCartridge(id: String, label: String, selected: Boolean, onClick:
         id.startsWith("fujifilm_eterna") -> "VISION"
         else -> "KODAK"
     }
-    // 文字用标准 Compose Text 叠在 Canvas 上：sp/dp 正常布局、自动换行不溢出。
-    // 之前把文字画进 Canvas 时 px 与 sp 混用，导致 KODAK 被裁、型号截断。
+    // [r171.9.96] 恢复并升级每支胶片专属包装：盒身色、色带版式、卷轴柄、齿孔
+    // 与半拟物受光，全部暖调；文字用标准 Compose Text 叠层，自动收缩不溢出。
+    val pkg = filmPackage(id, label)
+    val bandInk = if (pkg.band.isDarkFilm()) Color(0xFFFFF4E4) else Color(0xFF2A1C10)
+    val brandLabel = when (brand) {
+        "CS" -> "CINESTILL"
+        "BW" -> "B&W"
+        "FUJI" -> "FUJIFILM"
+        "VISION" -> "VISION"
+        else -> "KODAK"
+    }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .width(112.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) CamSkin.orange.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.04f))
+            .background(if (selected) Color(0xFFE9A444).copy(alpha = 0.12f)
+                        else Color(0xFFFFF3DF).copy(alpha = 0.04f))
             .border(
                 if (selected) 2.dp else 1.dp,
-                if (selected) CamSkin.orange else Color.White.copy(alpha = 0.10f),
+                if (selected) Color(0xFFE9A444) else Color(0xFFFFE6BF).copy(alpha = 0.12f),
                 RoundedCornerShape(12.dp),
             )
             .iosTap(haptic = false) { Feel.tap(ctx); onClick() }
             .padding(vertical = 9.dp, horizontal = 6.dp),
     ) {
         Box(Modifier.fillMaxWidth().height(64.dp)) {
-            // 底：只画包装色块，不画字
-            Canvas(Modifier.fillMaxSize()) {
-                val w = size.width; val h = size.height
-                when (brand) {
-                    "CS" -> {
-                        drawCircle(Color(0xFFC0342C), radius = h * 0.46f,
-                            center = Offset(w * 0.60f, h * 0.52f))
-                    }
-                    "BW" -> {
-                        drawRect(Color(0xFFE8E4DA), topLeft = Offset(3f, 3f), size = GeomSize(w - 6f, h - 6f))
-                        drawRect(Color(0xFF1A1A1C), topLeft = Offset(5f, 5f), size = GeomSize(w - 10f, h - 10f))
-                        drawRect(Color(0xFFC4342B), topLeft = Offset(5f, h * 0.70f), size = GeomSize(w - 10f, h * 0.16f))
-                    }
-                    "FUJI" -> {
-                        drawRect(Color(0xFF2E7A4E), topLeft = Offset(2f, 2f), size = GeomSize(w - 4f, h - 4f))
-                        drawRect(Color.White, topLeft = Offset(2f, 2f), size = GeomSize(w - 4f, h * 0.20f))
-                        drawLine(Color(0xFFC03878), Offset(w * 0.44f, h - 2f), Offset(w * 0.80f, h * 0.24f), strokeWidth = h * 0.18f)
-                    }
-                    "VISION" -> {
-                        drawRect(Color(0xFFC8702A), topLeft = Offset(2f, 2f), size = GeomSize(w - 4f, h - 4f))
-                        drawLine(Color(0xFF2A2A2E), Offset(2f, h * 0.72f), Offset(w - 2f, h * 0.42f), strokeWidth = h * 0.22f)
-                    }
-                    else -> {
-                        val isPortra = id.contains("portra")
-                        val isEktar = id.contains("ektar")
-                        val isGold = id.contains("gold") || id.contains("ultramax")
-                        val top = if (isEktar) Color(0xFF1E4C7A) else if (isPortra) Color(0xFFE8D9A8)
-                                  else if (isGold) Color(0xFFE8B62A) else Color(0xFFD8C24A)
-                        val band = if (isEktar) Color(0xFF5EA8C8) else if (isPortra) Color(0xFF6A4E2E)
-                                   else if (isGold) Color(0xFFC4342B) else Color(0xFFB4342A)
-                        drawRect(top, topLeft = Offset(2f, 2f), size = GeomSize(w - 4f, h * 0.24f))
-                        drawRect(band, topLeft = Offset(2f, h * 0.30f), size = GeomSize(w - 4f, h * 0.44f))
-                        drawRect(Color(0xFFE8E4DA), topLeft = Offset(2f, h * 0.86f), size = GeomSize(w - 4f, h * 0.10f))
-                    }
-                }
-            }
-            // 文字叠层：全部用 dp/sp，自动按宽度收缩，不再溢出
-            when (brand) {
-                "CS" -> {
-                    Text("800T", color = Color(0xFFE8E4DA), fontSize = 7.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.TopStart).padding(start = 6.dp, top = 5.dp))
-                    Text("CineStill", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Black,
-                        modifier = Modifier.align(Alignment.Center).padding(start = 8.dp))
-                }
-                "BW" -> {
-                    Text(model, color = Color(0xFFE8E4DA), fontSize = 11.sp, fontWeight = FontWeight.Black,
-                        maxLines = 1, modifier = Modifier.align(Alignment.TopCenter).padding(top = 7.dp))
-                    Text(speed.ifEmpty { "400" }, color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp))
-                }
-                "FUJI" -> {
-                    Text("FUJIFILM", color = Color(0xFF1A5C36), fontSize = 6.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 2.dp))
-                    Text(model, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black,
-                        maxLines = 1, modifier = Modifier.align(Alignment.CenterStart).padding(start = 7.dp))
-                }
-                "VISION" -> {
-                    Text("VISION", color = Color(0xFF2A2010), fontSize = 6.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 2.dp))
-                    Text(speed.ifEmpty { "2383" }, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black,
-                        modifier = Modifier.align(Alignment.Center).padding(start = 8.dp))
-                }
-                else -> {
-                    val isPortra = id.contains("portra") || id.contains("gold") || id.contains("ultramax")
-                    Text("KODAK", color = if (isPortra) Color(0xFF2A2010) else Color.White,
-                        fontSize = 8.sp, fontWeight = FontWeight.Black,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 1.dp))
-                    Text(model, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Black,
-                        maxLines = 1, modifier = Modifier.align(Alignment.Center).padding(horizontal = 5.dp))
-                    Text(speed.ifEmpty { "400" }, color = Color(0xFF1A1A1C), fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 1.dp))
-                }
-            }
+            Canvas(Modifier.fillMaxSize()) { drawFilmBoxBody(pkg, withSpool = true) }
+            Text(
+                brandLabel, color = bandInk, fontSize = 6.5.sp, fontWeight = FontWeight.Black,
+                letterSpacing = 0.8.sp, maxLines = 1,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+            )
+            Text(
+                speed.ifEmpty { pkg.code }, color = bandInk, fontSize = 22.sp,
+                fontWeight = FontWeight.Black, fontFamily = Dv.mono,
+                maxLines = 1, modifier = Modifier.align(Alignment.Center),
+            )
+            Text(
+                model.take(14), color = bandInk.copy(alpha = 0.85f), fontSize = 6.5.sp,
+                fontWeight = FontWeight.Bold, letterSpacing = 0.3.sp, maxLines = 1,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp),
+            )
         }
         Spacer(Modifier.height(5.dp))
         Text(
-            label, color = if (selected) CamSkin.amber else CamSkin.ink,
-            fontSize = 10.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            label, color = if (selected) Color(0xFFF2B75E) else CamSkin.ink,
+            fontSize = 10.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
         )
     }
@@ -791,7 +853,7 @@ fun FilmPickerSheet(
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color(0xFF0A0502).copy(alpha = 0.55f))
             .iosTap(haptic = false) { onDismiss() },
         contentAlignment = Alignment.BottomCenter,
     ) {
@@ -799,8 +861,8 @@ fun FilmPickerSheet(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .background(Color(0xFF161618))
-                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .background(Color(0xFF211913))
+                .border(1.dp, Color(0xFFFFDDA8).copy(alpha = 0.10f), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .iosTap(haptic = false) { /* 吃掉点击，别穿透到背景关闭 */ }
                 .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 16.dp),
         ) {
@@ -819,7 +881,7 @@ fun FilmPickerSheet(
                 Spacer(Modifier.width(8.dp))
                 Box(
                     Modifier.size(28.dp).clip(RoundedCornerShape(14.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
+                        .background(Color(0xFFFFE6BF).copy(alpha = 0.08f))
                         .iosTap(haptic = false) { onDismiss() },
                     contentAlignment = Alignment.Center,
                 ) { Text("×", color = CamSkin.inkDim, fontSize = 16.sp) }
@@ -872,6 +934,26 @@ fun SettingsPage(
     onRolls: () -> Unit,
     onAdjust: () -> Unit,
     onLens: () -> Unit,
+    onBurst: () -> Unit,
+    burstCount: Int,
+    stackMode: Int,
+    stackCount: Int,
+    virtualAperture: Float,
+    onStackMode: (Int) -> Unit,
+    onStackCount: (Int) -> Unit,
+    onVirtualAperture: (Float) -> Unit,
+    livePhoto: Boolean,
+    onLivePhoto: (Boolean) -> Unit,
+    volumeKeyAction: Int,
+    saveGps: Boolean,
+    onVolumeKeyAction: (Int) -> Unit,
+    onSaveGps: (Boolean) -> Unit,
+    onBackup: () -> Unit,
+    onRestore: () -> Unit,
+    dcpNames: List<String>,
+    dcpSelected: String?,
+    onImportDcp: () -> Unit,
+    onSelectDcp: (String?) -> Unit,
     onBack: () -> Unit,
 ) {
     CamPageFrame(
@@ -889,8 +971,73 @@ fun SettingsPage(
             )
         }
 
+        PageSection("计算摄影", "多帧对齐融合：降噪/细节增强/多重曝光在快门后汇总成一张，不逐张进卷")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            PageChip("关", stackMode == Computational.OFF) { onStackMode(Computational.OFF) }
+            PageChip("降噪", stackMode == Computational.DENOISE) { onStackMode(Computational.DENOISE) }
+            PageChip("细节增强", stackMode == Computational.SUPER_RES) { onStackMode(Computational.SUPER_RES) }
+            PageChip("多重曝光", stackMode == Computational.MULTI_EXPOSURE) {
+                onStackMode(Computational.MULTI_EXPOSURE)
+            }
+        }
+        if (stackMode != Computational.OFF) {
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PageChip("$stackCount 帧", false) {
+                    onStackCount(if (stackCount >= 10) 2 else stackCount + 1)
+                }
+            }
+        }
+        // 纯高速连拍：和多帧共用同一个 burst 通道，放在这里避免再开一个重复分区。
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PageChip(
+                if (burstCount > 0) "停止连拍 $burstCount" else "高速连拍 10 张",
+                burstCount > 0,
+            ) { onBurst() }
+        }
+
+        PageSection("虚拟光圈", "按对焦距离模拟焦外渐虚；f 值越小越虚，0 = 关闭")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(0f, 2f, 2.8f, 4f, 5.6f).forEach { f ->
+                PageChip(if (f == 0f) "关" else "f/${f.toInt()}", virtualAperture == f) {
+                    onVirtualAperture(f)
+                }
+            }
+        }
+
+        PageSection("实况照片", "按快门前后各取一小段取景帧，封进 JPEG；HEIF 与计算摄影叠加时自动跳过")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PageChip("实况 ${if (livePhoto) "开" else "关"}", livePhoto) { onLivePhoto(!livePhoto) }
+        }
+
+        PageSection("备份", "只备份相机与实验偏好，不含胶卷和照片")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PageChip("备份设置", false) { onBackup() }
+            PageChip("还原设置", false) { onRestore() }
+        }
+
+        PageSection("操作", "音量键与位置只影响本机拍照；位置只写进 JPEG EXIF")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("原样" to 0, "快门" to 1, "曝光" to 2, "变焦" to 3).forEach { (label, v) ->
+                PageChip(label, volumeKeyAction == v) { onVolumeKeyAction(v) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PageChip("位置 ${if (saveGps) "写入" else "不写"}", saveGps) { onSaveGps(!saveGps) }
+        }
+
+        PageSection("相机色彩配置 DCP", "只作用于取景预览；导入的 DCP 不会随 APK 分发")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PageChip("导入 DCP", false) { onImportDcp() }
+            PageChip("关闭", dcpSelected == null) { onSelectDcp(null) }
+        }
+        dcpNames.forEach { name ->
+            PageChip(name.removeSuffix(".dcp").take(18), dcpSelected == name) { onSelectDcp(name) }
+        }
+
         PageSection("画幅与像素", "取景器按所选比例出流；画面只做等比裁切，永远不会变形")
-        val ratios = listOf(4f / 3f, 16f / 9f, 1f)
+        val ratios = listOf(4f / 3f, 16f / 9f, 1f, 65f / 24f, 21f / 9f)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ratios.forEach { r ->
                 PageChip(CamOpticsLabels.aspectLabel(r), abs(cfg.aspect - r) < 0.02f) { cfg.aspect = r }
@@ -977,9 +1124,6 @@ fun SettingsPage(
                 }
             }
         }
-        PageRow("前置镜像", "仅影响取景画面，已保存照片不受影响") {
-            DvToggle(checked = cfg.mirrorFront, onChange = { cfg.mirrorFront = it })
-        }
         val ctx = LocalContext.current
         PageRow("机械声", "开关、拨盘、快门都有声音，并与震动同步") {
             DvToggle(checked = sound, onChange = { onSound(it); Feel.toggle(ctx) })
@@ -1007,7 +1151,11 @@ fun SettingsPage(
             }
         }
         Spacer(Modifier.height(8.dp))
-        PageRow("取景镜像", "左右颠倒时打开（与 180° 组合可覆盖全部翻转）") {
+        PageSection("镜像", "只影响取景画面，已保存照片不受影响。两档是异或：只开一个才翻转")
+        PageRow("前置镜像", "默认开：前置像照镜子那样。多数手机出厂就是这个行为") {
+            DvToggle(checked = cfg.mirrorFront, onChange = { cfg.mirrorFront = it })
+        }
+        PageRow("取景额外翻转", "当前后摄都左右颠倒、且方向校正救不回来时再开") {
             DvToggle(checked = cfg.mirrorPreview, onChange = { cfg.mirrorPreview = it })
         }
 
@@ -1021,6 +1169,13 @@ fun SettingsPage(
         PageSection("输出")
         PageRow("保存到系统相册", "关闭后仅保存在应用内") {
             DvToggle(checked = cfg.saveGallery, onChange = { cfg.saveGallery = it })
+        }
+        PageRow("JPEG 质量", "底片是冲洗的输入，越高越保留影调余量；100 体积最大") {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(85, 90, 95, 100).forEach { q ->
+                    PageChip("$q", cfg.quality == q) { cfg.quality = q }
+                }
+            }
         }
 
         PageSection("厂商参数 · ${CamVendor.label}", "HAL 私有的开关，按实际探测结果给")

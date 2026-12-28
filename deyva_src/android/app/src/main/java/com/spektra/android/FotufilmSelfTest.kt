@@ -380,6 +380,98 @@ object FotufilmSelfTest {
         val base = FotufilmCfg()
         val t0 = System.currentTimeMillis()
 
+        // r171.9.68：验证 PhotonCamera 的 native stacker 库能在真机加载。
+        // 这一步只 touching class 初始化（System.loadLibrary + 一次 create/release 探针），
+        // 不跑实际堆栈；能加载说明 .so 与依赖 libomp 已随 APK 正确安装。
+        val photonOk = try {
+            com.hinnka.mycamera.processor.MultiFrameStacker.available
+        } catch (t: Throwable) {
+            false
+        }
+        log("photonNativeLib", if (photonOk) "loaded" else "UNAVAILABLE", "")
+
+        // Photon native DCP 解析器：用系统里那份测试 DCP 走一次 native 解析，
+        // 验证 DNG SDK 那条路径能读出色矩阵（不依赖自写的 TIFF 扫描）。
+        val dcpNative = runCatching {
+            val f = java.io.File("/sdcard/Download/test.dcp")
+            if (!f.exists()) "no-file"
+            else {
+                val json = com.hinnka.mycamera.raw.DcpNativeBridge.parseDcpToJson(f.absolutePath)
+                val o = org.json.JSONObject(json)
+                val hasMatrix = o.optJSONArray("colorMatrix1") != null ||
+                    o.optJSONArray("forwardMatrix1") != null
+                if (hasMatrix) "ok matrix=${o.optString("profileName")}" else "no-matrix"
+            }
+        }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message ?: ""}" }
+        log("photonDcpNative", dcpNative, "")
+
+        // r171.9.75：真正跑一次 Photon 原生多帧堆栈 —— 用同一张样图编码成 4 份
+        // JPEG 喂进去，验证 JPEG→YUV420→native stack→JPEG 整条链能出片。
+        val photonStack = try {
+            val ba = java.io.ByteArrayOutputStream()
+            src.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, ba)
+            val one = ba.toByteArray()
+            val t = System.currentTimeMillis()
+            val outBytes = com.hinnka.mycamera.processor.MultiFrameStacker
+                .stackJpegs(listOf(one, one, one, one), 1)
+            if (outBytes == null) "FAIL null"
+            else {
+                val out = android.graphics.BitmapFactory.decodeByteArray(outBytes, 0, outBytes.size)
+                "ok ${out?.width}x${out?.height} ${outBytes.size}B ${System.currentTimeMillis() - t}ms"
+            }
+        } catch (t: Throwable) {
+            "ERR ${t.javaClass.simpleName}: ${t.message ?: ""}"
+        }
+        log("photonStackRun", photonStack, "")
+
+        // r81：照搬的 Photon DnCNN 降噪 —— 验证 dncnn.tflite 能加载 + native 前后处理 + 推理出片。
+        val dnnProbe = try {
+            val t = System.currentTimeMillis()
+            val est = com.hinnka.mycamera.ml.DnCNNDenoiseEstimator(ctx)
+            val out = kotlinx.coroutines.runBlocking {
+                est.denoisePatchwise(src, strength = 0.5f)
+            }
+            est.close()
+            if (out == null) "FAIL null"
+            else "ok ${out.width}x${out.height} ${System.currentTimeMillis() - t}ms"
+        } catch (t: Throwable) {
+            "ERR ${t.javaClass.simpleName}: ${t.message ?: ""}"
+        }
+        log("photonDnnRun", dnnProbe, "")
+
+        // r81：照搬的 Photon 深度虚化 —— 验证 midas.tflite + OGL guided filter 出片。
+        val bokehProbe = try {
+            val t = System.currentTimeMillis()
+            val bp = com.hinnka.mycamera.processor.DepthBokehProcessor(ctx)
+            val out = kotlinx.coroutines.runBlocking {
+                bp.applyHighQualityBokeh("selftest", src, 0.5f, 0.5f, 2.8f)
+            }
+            bp.close()
+            "ok ${out.width}x${out.height} ${System.currentTimeMillis() - t}ms"
+        } catch (t: Throwable) {
+            "ERR ${t.javaClass.simpleName}: ${t.message ?: ""}"
+        }
+        log("photonBokehRun", bokehProbe, "")
+
+        // r82：验证观片台降噪入口的完整链路：样图→content Uri→DnDenoise→新片 Uri。
+        val dnUiProbe = try {
+            val dir = java.io.File(ctx.filesDir, "exports").apply { mkdirs() }
+            val f = java.io.File(dir, "dn_src_${System.currentTimeMillis()}.jpg")
+            f.outputStream().use { s -> src.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, s) }
+            val inUri = androidx.core.content.FileProvider.getUriForFile(
+                ctx, "${ctx.packageName}.fileprovider", f
+            )
+            val t = System.currentTimeMillis()
+            val outUri = kotlinx.coroutines.runBlocking {
+                DnDenoise.denoise(ctx, inUri)
+            }
+            if (outUri == null) "FAIL null"
+            else "ok $outUri ${System.currentTimeMillis() - t}ms"
+        } catch (t: Throwable) {
+            "ERR ${t.javaClass.simpleName}: ${t.message ?: ""}"
+        }
+        log("dnUiRun", dnUiProbe, "")
+
         fun probe(name: String, pre: FotufilmCfg = base, step: Int = 11, change: (FotufilmCfg) -> FotufilmCfg) {
             val a = FotufilmEngine.render(ctx, src, pre, 640) ?: return log(name, "RENDER_FAIL", FotufilmEngine.lastError)
             val b = FotufilmEngine.render(ctx, src, change(pre), 640) ?: return log(name, "RENDER_FAIL", FotufilmEngine.lastError)
@@ -684,7 +776,69 @@ object FotufilmSelfTest {
                 log("iccProbe", "iccSegments=$segs jpegBytes=${jpeg.size} saved=$ok", f.absolutePath)
             }
         }
+        runOss(ctx, src, base)
         Log.i(TAG, "fotutest DONE ${System.currentTimeMillis() - t0} ms")
+    }
+
+    /** r171.9.101：开源组件全项联动自测——每个控件单独扰动都应产生可测差异。 */
+    private fun runOss(ctx: Context, src: Bitmap, base: FotufilmCfg) {
+        val prevAllowed = FotoFilmDiffusion.shitsukanAllowed
+        FotoFilmDiffusion.shitsukanAllowed = true
+        try {
+            val sh = base.copy(diffusionFamily = "shitsukan", diffusionGrade = 0.32f)
+            val shBase = FotufilmEngine.render(ctx, src, sh, 640)
+            if (shBase == null) {
+                log("oss:shitsukan:base", "RENDER_FAIL", FotufilmEngine.lastError)
+            } else {
+                listOf<Pair<String, (FotufilmCfg) -> FotufilmCfg>>(
+                    "threshold" to { it.copy(shitsukanThreshold = 1.20f) },
+                    "softness" to { it.copy(shitsukanSoftness = 0.60f) },
+                    "bloomGain" to { it.copy(shitsukanBloomGain = 2.20f) },
+                    "radius" to { it.copy(shitsukanRadius = 2.20f) },
+                    "veil" to { it.copy(shitsukanVeil = 0.30f) },
+                    "blackSuppress" to { it.copy(shitsukanBlackSuppress = 0.10f) },
+                    "highlightStart" to { it.copy(shitsukanHighlightStart = 0.10f) },
+                    "desat" to { it.copy(shitsukanDesat = 0.90f) },
+                ).forEach { (name, mutate) ->
+                    val b = FotufilmEngine.render(ctx, src, mutate(sh), 640)
+                    log("oss:shitsukan:$name", if (b == null) "RENDER_FAIL" else "diff=%.3f".format(diff(shBase, b, 3)), "")
+                    b?.recycle()
+                }
+                shBase.recycle()
+            }
+        } finally {
+            FotoFilmDiffusion.shitsukanAllowed = prevAllowed
+        }
+
+        val st0 = OssState()
+        val ref = OssColorLab.apply(ctx, src, st0, emptyList())
+        fun colorProbe(name: String, st: OssState, bands: FloatArray? = null) {
+            val b = OssColorLab.apply(ctx, src, st, emptyList(), false, bands)
+            log("oss:color:$name", "diff=%.3f".format(diff(ref, b, 3)), if (b === ref) "NOOP" else "")
+            if (b !== ref) b.recycle()
+        }
+        colorProbe("oklabL", st0.copy(oklab = true, oklabL = 0.15f))
+        colorProbe("oklabC", st0.copy(oklab = true, oklabC = 1.60f))
+        colorProbe("oklabH", st0.copy(oklab = true, oklabH = 90f))
+        colorProbe("bird", st0.copy(bird = true, birdIndex = 2, birdStrength = 0.8f))
+        colorProbe("birdNoSkinProtect", st0.copy(bird = true, birdIndex = 2, birdStrength = 0.8f, skinProtect = false))
+        colorProbe("illuminantD50", st0.copy(illuminant = "D50", illuminantStrength = 1f))
+        colorProbe("illuminantA", st0.copy(illuminant = "A", illuminantStrength = 1f))
+        colorProbe("illuminantF11", st0.copy(illuminant = "F11", illuminantStrength = 1f))
+        val paperBands = FloatArray(31) { i -> if (i in 12..20) 0.85f else 0.08f }
+        colorProbe("paperBands", st0.copy(paperEnabled = true), paperBands)
+        val m = illuminantMatrix("A")
+        log("oss:illuminantMatrix:A", "finite=${m.all { it.isFinite() }}", "")
+        if (ref !== src) ref.recycle()
+        val prevModel = com.hinnka.mycamera.processor.DepthBokehProcessor.preferredModel
+        try {
+            com.hinnka.mycamera.processor.DepthBokehProcessor.preferredModel =
+                com.hinnka.mycamera.ml.DepthEstimator.MODEL_DEPTH_ANYTHING_V2
+            com.hinnka.mycamera.processor.DepthBokehProcessor.warmup()
+            log("oss:depth:DA-V2", com.hinnka.mycamera.processor.DepthBokehProcessor.modelStatus(), "")
+        } finally {
+            com.hinnka.mycamera.processor.DepthBokehProcessor.preferredModel = prevModel
+        }
     }
 
     private fun log(name: String, result: String, extra: String?) {

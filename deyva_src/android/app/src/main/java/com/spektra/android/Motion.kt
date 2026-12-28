@@ -138,6 +138,13 @@ object Motion {
     fun <T> pressDown(): FiniteAnimationSpec<T> = spring(dampingRatio = 1f, stiffness = Spring.StiffnessHigh)
 
     /**
+     * 游标 / 刻度的连续化（r171.9.89）：极硬临界阻尼，1~2 帧抹平离散档位之间的
+     * 硬跳，既不拖泥带水也不"一格一格蹦"。和 [pressDown] 的区别只是它尊重 reduce。
+     */
+    fun <T> detent(reduce: Boolean = Motion.reduce): FiniteAnimationSpec<T> =
+        if (reduce) snap() else spring(dampingRatio = 1f, stiffness = Spring.StiffnessHigh)
+
+    /**
      * 抬起：中等刚度 + 0.72 阻尼。
      *
      * 0.72 是有意的：过冲幅度约 4%，在 0.96 的缩放上等于 1.5 个物理像素 ——

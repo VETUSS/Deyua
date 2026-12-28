@@ -27,6 +27,10 @@ import androidx.compose.foundation.border
 import androidx.core.content.FileProvider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -60,19 +64,30 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -100,7 +115,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runBlocking
 import androidx.compose.runtime.snapshotFlow
+import com.hinnka.mycamera.ml.DepthEstimator
+import com.hinnka.mycamera.processor.DepthBokehProcessor
+import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.sin
 
 // 全局渲染互斥锁：主预览渲染与缩略图渲染共享同一 Vulkan GPU，
 // 必须串行执行，否则并发 setParams/renderToBitmap 会互相抢占导致 10 倍降速
@@ -516,7 +537,52 @@ private val RAW_EXTS = listOf("dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "
 // 「导入文件」放行的普通位图扩展名（SAF 给的是任意文件，得自己挡一道）
 private val RASTER_EXTS = listOf("jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp")
 
+/**
+ * 深度虚化并发闸门：导出 / 批量冲洗期间挂起后台预览虚化。
+ * DA-V2 是 99 MB CPU 推理 + 每次新建 EGL 上下文的离屏 PSF，和 Vulkan 全尺寸渲染
+ * 同时跑会把 Adreno 的显存/上下文打爆，表现为导出时 `VkResult -4`（设备丢失）。
+ * 导出线程自己调用的 [applyPhotoDepthBokeh] 不受此闸门限制。
+ */
+object DepthBokehGuard {
+    @Volatile
+    var busy = false
+}
+
+/** 照片编辑链路的深度虚化：MiDaS / Depth Anything V2 均内置随包，预览与导出共用同一套参数。 */
+private fun applyPhotoDepthBokeh(ctx: Context, b: Bitmap, st: OssState): Bitmap {
+    if (!st.depthBokeh) return b
+    return runBlocking(Dispatchers.IO) {
+        runCatching {
+            DepthBokehProcessor.warmup(ctx.applicationContext)
+            DepthBokehProcessor.forPhotos(ctx).applyHighQualityBokeh(
+                null, b, st.depthFocusX, st.depthFocusY, st.depthAperture
+            )
+        }.getOrElse { t ->
+            Diagnostics.log("oss", "深度虚化失败：${t.message}")
+            b
+        }
+    }
+}
+
+/** 漏光骰子前的状态，供「相机自带」一键还原（r171.9.102）。 */
+private data class LeakShuffleBackup(
+    val frameSeed: Int,
+    val leakKind: String,
+    val leaks: Float,
+    val rebateFrameSeed: Float,
+    val rebateLeaks: Float,
+)
+
 class MainActivity : ComponentActivity() {
+
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+        ) {
+            if (CameraKeys.onVolume?.invoke(keyCode) == true) return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
     private val pendingImport = mutableStateOf<Uri?>(null)
     // [r48] 从系统分享面板进来的图。先落在缓存里，等引擎就绪再交给导入流程 ——
     // 冷启动时分享过来的图比引擎初始化快，直接塞进 pendingImport 会撞上"引擎未就绪"。
@@ -657,12 +723,16 @@ class MainActivity : ComponentActivity() {
                     scrim = Color.Black,
                 ),
             ) {
+                // [r171.9.98] 开源字体总开关：Glow Sans SC Condensed 作为中文正文，
+                // Barlow Semi Condensed 接管数字读数；关闭时维持系统字体。
+                ProvideTextStyle(TextStyle(fontFamily = Dv.sans)) {
                 SpektraScreen(
                     onPickPhoto = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     onPickFile = { filePicker.launch(arrayOf("*/*")) },
                     pendingImport = pendingImport,
                     pendingShare = pendingShare,
                 )
+                }
             }
         }
         // 只在"真正新开"时处理分享：转屏/进程恢复时 onCreate 会再跑一遍，
@@ -821,7 +891,9 @@ fun SpektraScreen(
     // 并且用 rememberSaveable 扛住观片台横竖切换带来的 Activity 重建。
     var formatOpen by rememberSaveable(stateSaver = listSaver(
         save = { it.toList() }, restore = { it.toSet() }
-    )) { mutableStateOf(setOf(0)) }
+    // [第 34 轮] 默认展开「00 画幅」+「02 片边」：正式版「调校」页直接可见片边开关，
+    // 不再需要钻进「高级调校」二级页才能找到；其余 01/03–08 仍在高级调校按旧序排列。
+    )) { mutableStateOf(setOf(0, 2)) }
     var debrisOpen by rememberSaveable { mutableStateOf(false) }
     // [r171.9.24] 「调校」页的滚动位置。和 formatOpen 同一个理由：放大照片时
     // 页签内容整棵被移出组合（收起态不画内容），rememberScrollState 会跟着丢，
@@ -935,7 +1007,56 @@ fun SpektraScreen(
     // 拍摄数据行（RFC-033）：`1/250 F5.6 A +0.3 24mm`，style=data 时印这一行。
     var photoDataLine by remember { mutableStateOf("") }
     var renderTick by remember { mutableIntStateOf(0) }
+    var overscanFrameNumber by remember { mutableIntStateOf(0) }     // 0 = 用随机种子（引擎语义）
     var section by remember { mutableIntStateOf(0) }   // 0=胶片 1=相纸
+
+    // [r171.9.102] 上游 SpektraLab 2.4.1 / iOS 1.4.0 的「漏光骰子（Shuffle）」与
+    // 「相机自带（Camera's Own）」。骰子只重掷漏光的位置与形态（overscan_frame_seed
+    // + overscan_leak_kind，宿主 rebate 用 rfr），不动片边纹理与帧号；「相机自带」
+    // 还原到本次掷骰子前的漏光。两套引擎一起掷，切引擎时不脱节。
+    var leakBackup by remember { mutableStateOf<LeakShuffleBackup?>(null) }
+    fun shuffleLeak() {
+        if (leakBackup == null) leakBackup = LeakShuffleBackup(
+            frameSeed = overscanFrameSeed,
+            leakKind = overscanLeakKind,
+            leaks = overscanLeaks,
+            rebateFrameSeed = fotuCfg.rebateFrameSeed,
+            rebateLeaks = fotuCfg.rebateLeaks,
+        )
+        overscanFrameSeed = 1 + (Math.random() * 1e6).toInt()
+        val kinds = arrayOf("auto", "band", "wash", "spot")
+        overscanLeakKind = kinds[(Math.random() * kinds.size).toInt()]
+        if (overscanLeaks <= 0.01f) overscanLeaks = 0.8f
+        fotuCfg = fotuCfg.copy(
+            rebateFrameSeed = 1f + (Math.random() * 999f).toFloat(),
+            rebateLeaks = if (fotuCfg.rebateLeaks <= 0.01f) 0.8f else fotuCfg.rebateLeaks,
+        )
+        fotuCommit()
+        renderTick++
+    }
+    fun restoreCameraLeak() {
+        val b = leakBackup ?: return
+        overscanFrameSeed = b.frameSeed
+        overscanLeakKind = b.leakKind
+        overscanLeaks = b.leaks
+        fotuCfg = fotuCfg.copy(rebateFrameSeed = b.rebateFrameSeed, rebateLeaks = b.rebateLeaks)
+        fotuCommit()
+        leakBackup = null
+        renderTick++
+    }
+    /** 随机片边：换一卷新片基，两套引擎的片边纹理、帧号与漏光种子一起重排。 */
+    fun shuffleEdge() {
+        overscanCameraSeed = 1 + (Math.random() * 1e6).toInt()
+        overscanFrameSeed = 1 + (Math.random() * 1e6).toInt()
+        overscanFrameNumber = 0
+        fotuCfg = fotuCfg.copy(
+            rebateCamSeed = 1f + (Math.random() * 999f).toFloat(),
+            rebateFrameSeed = 1f + (Math.random() * 999f).toFloat(),
+            rebateFrameNo = 0f,
+        )
+        fotuCommit()
+        renderTick++
+    }
     var thumbReq by remember { mutableIntStateOf(0) }  // 缩略图渲染请求版本号，用于取消过期的缩略图渲染
 
     // [r33] previewBase 是引擎冲洗出来的原图，preview 是套过 Layer 2 之后真正显示的那张。
@@ -1008,6 +1129,8 @@ fun SpektraScreen(
     var showCamera by remember { mutableStateOf(false) }
     // [r50] 已导出胶片：底部状态栏的片条按钮打开；live 页叠在它上面（同一个窗口，返回逐级）
     var showExports by remember { mutableStateOf(false) }
+    // [第11轮] 调色 6 组已直接释放到调色主页；仅保留出片「高级调校」二级页
+    var advancedOpen by remember { mutableStateOf(false) }
     var livePair by remember { mutableStateOf<Pair<ExportRecord, Int>?>(null) }
     var exportsTick by remember { mutableIntStateOf(0) }
     var exportsCount by remember { mutableIntStateOf(0) }
@@ -1143,7 +1266,6 @@ fun SpektraScreen(
     var cameraCrop by remember { mutableStateOf<HasselbladCrop.Rect?>(null) }
     // ===== 片边 / 日期补全（r11，第 3 批）=====
     var overscanFNumber by remember { mutableFloatStateOf(0f) }      // 0 = 不印光圈
-    var overscanFrameNumber by remember { mutableIntStateOf(0) }     // 0 = 用随机种子（引擎语义）
     // 日期距画框边缘的距离（mm，仅 placement=frame 有效）。**默认必须等于引擎默认值**
     // 3.0 / 2.4（params.hpp:237），否则一传 0 就把日期贴到边角上，等于改变了现有出片。
     var dateInsetX by remember { mutableFloatStateOf(3f) }
@@ -2223,8 +2345,15 @@ fun SpektraScreen(
                 ne.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
             }
             if (s == 0L) { Diagnostics.log("heal", "重新打开图片失败：${ne.lastError()}"); return }
+            // 设备已丢失的旧引擎放后台守护线程释放：不再占着整套 VkDevice/显存池，
+            // 又不会因卡死的旧 session 阻塞这次自愈。
+            val old = engine
             engine = ne
             neToFree = null
+            if (old != null) Thread {
+                runCatching { old.destroy() }
+                Diagnostics.log("heal", "旧引擎已释放")
+            }.apply { isDaemon = true; name = "dv-old-engine-release" }.start()
             session = s
             renderGate = java.util.concurrent.locks.ReentrantLock()
             Diagnostics.log("heal", "自愈完成 ${System.currentTimeMillis() - t0}ms，会话已换新")
@@ -2544,6 +2673,7 @@ fun SpektraScreen(
         val cfgNow = fotuCfg
         batchRunning = true; batchStop = false
         batchStates = photos.map { "等待" }
+        DepthBokehGuard.busy = true
         Thread {
             var ok = 0
             val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
@@ -2554,9 +2684,13 @@ fun SpektraScreen(
                     val src = decodeFotuSource(ctx, uri) ?: throw IllegalStateException("解不开")
                     val out = FotufilmEngine.render(ctx, src, cfgNow)
                         ?: throw IllegalStateException(FotufilmEngine.lastError ?: "冲洗失败")
+                    val graded = OssColorLab.applyFromPrefs(ctx, out, fullRes = true)
+                    if (graded !== out) out.recycle()
+                    var finalBmp = applyPhotoDepthBokeh(ctx, graded, OssPrefs.load(ctx))
+                    if (finalBmp !== graded) graded.recycle()
                     val nm = "DeyvaFoto_${stamp.format(java.util.Date())}_${i + 1}"
-                    val saved = saveJpegToGallery(ctx, out, nm)
-                    out.recycle()
+                    val saved = saveJpegToGallery(ctx, finalBmp, nm)
+                    finalBmp.recycle()
                     if (!saved) throw IllegalStateException("写入失败")
                     ok++
                     mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "已保存" } }
@@ -2564,11 +2698,12 @@ fun SpektraScreen(
                     Diagnostics.log("batch", "FotoFilm 第 ${i + 1} 张失败: ${t.message}")
                     mainHandler.post {
                         batchStates = batchStates.toMutableList()
-                            .also { it[i] = "失败：${t.message?.take(20)}" }
+                            .also { it[i] = "失败：${t.message?.take(48)}" }
                     }
                 }
             }
             mainHandler.post {
+                DepthBokehGuard.busy = false
                 batchRunning = false
                 status = "批量冲洗完成（FotoFilm）：$ok / ${photos.size} 张"
             }
@@ -2587,26 +2722,32 @@ fun SpektraScreen(
         val sceneNow = sceneCurve
         batchRunning = true; batchStop = false
         batchStates = photos.map { "等待" }
+        DepthBokehGuard.busy = true
         Thread {
             var ok = 0
-            photos.forEachIndexed { i, uri ->
-                if (batchStop) return@forEachIndexed
-                mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "冲洗中…" } }
+            // [r171.9.104] 批量用独立引擎，和主界面预览互不抢同一个 VkDevice；
+            // 连续冲洗多张高分辨率照片时，显存不会在旧 device 里逐张累积。
+            var curEng: SpektraEngine = runCatching {
+                SpektraEngine(ctx).let { if (it.initError == null) it else { it.destroy(); eng0 } }
+            }.getOrDefault(eng0)
+            var ownsEng = curEng !== eng0
+
+            fun renderOne(e: SpektraEngine, uri: Uri, index: Int) {
                 var sess = 0L
                 try {
-                    val px0 = decodePhotoToFloat(ctx, uri) ?: throw IllegalArgumentException("解不开")
+                    val px0 = decodePhotoToFloat(ctx, uri, e) ?: throw IllegalArgumentException("解不开")
                     val px = if (sceneNow.isIdentity) px0
                              else Triple(SceneCurve.apply(px0.first, sceneNow), px0.second, px0.third)
                     sess = withEngineGate(60000L, "batch open") {
-                        eng0.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
+                        e.open(px.first, px.second, px.third, 3, "{\"preview_long_edge\":1280}")
                     } ?: 0L
-                    if (sess == 0L) throw IllegalStateException("打开失败")
+                    if (sess == 0L) throw IllegalStateException(e.lastError() ?: "打开失败")
                     val frame = withEngineGate(90000L, "batch render") {
-                        eng0.setParams(sess, delta)
+                        e.setParams(sess, delta)
                         // 测光失败不该让这张作废（例如自动测光被关掉）：照当前曝光继续
-                        runCatching { eng0.solve(sess, "exposure") }
+                        runCatching { e.solve(sess, "exposure") }
                         try {
-                            eng0.renderFrame(sess, "full")
+                            e.renderFrame(sess, "full")
                         } catch (t: Throwable) {
                             // [r171.12] 片边画布是一整块 3×float 的 SSBO，128 MiB 的
                             // Adreno（8 Gen 3 这一代）只装得下约 11 MP。full 档按源图
@@ -2614,16 +2755,17 @@ fun SpektraScreen(
                             // `spk_overscan_canvas: buffer exceeds maxStorageBufferRange`。
                             // 单张导出早就有预算判定，批量这条一直没算过账 —— 这里补上：
                             // 按同一套预算退回 live 档重渲一次。
-                            val area = overscanRatios(eng0, sess, px.second, px.third,
+                            if (GpuBudget.isDeviceLost(t.message)) throw t
+                            val area = overscanRatios(e, sess, px.second, px.third,
                                 overscanActive && !forceNoOverscan).area
-                            val plan = GpuBudget.planExport(eng0, px.second, px.third, 1.0, area, 0)
+                            val plan = GpuBudget.planExport(e, px.second, px.third, 1.0, area, 0)
                                 ?: throw t
                             Diagnostics.log("batch", "full 渲染失败（${t.message}），" +
                                 "按 ${plan.liveEdge} 长边重渲：${plan.note ?: "预算退回"}")
                             runCatching {
-                                eng0.setParams(sess, "{\"preview_long_edge\":${plan.liveEdge}}")
+                                e.setParams(sess, "{\"preview_long_edge\":${plan.liveEdge}}")
                             }
-                            eng0.renderFrame(sess, plan.tier)
+                            e.renderFrame(sess, plan.tier)
                         }
                     } ?: throw IllegalStateException("渲染失败")
                     // 影调（Layer 2）与主界面同一份配置，批量出的图和单张导出一致。
@@ -2639,22 +2781,64 @@ fun SpektraScreen(
                     } else runCatching { Layer2.apply16(frame.px, frame.w, frame.h, toneNow) }.getOrNull()
                     val bmp: android.graphics.Bitmap = toned
                         ?: (frame.toBitmap() ?: throw IllegalStateException("转换失败"))
-                    val nm = "Deyva_${java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())}_${i + 1}"
-                    val saved = saveJpegToGallery(ctx, bmp, nm)
-                    bmp.recycle()
+                    val graded = OssColorLab.applyFromPrefs(ctx, bmp, fullRes = true)
+                    if (graded !== bmp) bmp.recycle()
+                    var finalBmp = applyPhotoDepthBokeh(ctx, graded, OssPrefs.load(ctx))
+                    if (finalBmp !== graded) graded.recycle()
+                    val nm = "Deyva_${java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())}_${index + 1}"
+                    val saved = saveJpegToGallery(ctx, finalBmp, nm)
+                    finalBmp.recycle()
                     if (!saved) throw IllegalStateException("写入失败")
+                } finally {
+                    if (sess != 0L) runCatching { e.sessionRelease(sess) }
+                }
+            }
+
+            photos.forEachIndexed { i, uri ->
+                if (batchStop) return@forEachIndexed
+                mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "冲洗中…" } }
+                var lastErr: String? = null
+                try {
+                    renderOne(curEng, uri, i)
                     ok++
                     mainHandler.post { batchStates = batchStates.toMutableList().also { it[i] = "已保存" } }
                 } catch (t: Throwable) {
-                    Diagnostics.log("batch", "第 ${i + 1} 张失败: ${t.message}")
-                    mainHandler.post {
-                        batchStates = batchStates.toMutableList().also { it[i] = "失败：${t.message?.take(20)}" }
+                    lastErr = t.message
+                    // VkResult -4 是这颗 VkDevice 坏了，同一 device 上怎么降档都没用，
+                    // 只能重建引擎后按同一设置重试这一张（与单张导出同口径）。
+                    if (GpuBudget.isDeviceLost(lastErr)) {
+                        Diagnostics.log("batch", "第 ${i + 1} 张设备丢失（$lastErr），重建引擎后重试")
+                        if (ownsEng) runCatching { curEng.destroy() }
+                        val ne = runCatching {
+                            SpektraEngine(ctx).let { if (it.initError == null) it else { it.destroy(); null } }
+                        }.getOrNull()
+                        if (ne != null) {
+                            curEng = ne; ownsEng = true
+                            try {
+                                renderOne(curEng, uri, i)
+                                ok++
+                                mainHandler.post {
+                                    batchStates = batchStates.toMutableList().also { it[i] = "已保存" }
+                                }
+                                return@forEachIndexed
+                            } catch (t2: Throwable) {
+                                lastErr = t2.message
+                                Diagnostics.log("batch", "第 ${i + 1} 张重建后仍失败: $lastErr")
+                            }
+                        } else {
+                            curEng = eng0; ownsEng = false
+                            Diagnostics.log("batch", "第 ${i + 1} 张重建引擎失败，退回主引擎")
+                        }
                     }
-                } finally {
-                    if (sess != 0L) runCatching { eng0.sessionRelease(sess) }
+                    Diagnostics.log("batch", "第 ${i + 1} 张失败: $lastErr")
+                    mainHandler.post {
+                        batchStates = batchStates.toMutableList().also { it[i] = "失败：${lastErr?.take(48)}" }
+                    }
                 }
             }
+            if (ownsEng) runCatching { curEng.destroy() }
             mainHandler.post {
+                DepthBokehGuard.busy = false
                 batchRunning = false
                 status = "批量冲洗完成：$ok / ${photos.size} 张"
             }
@@ -2672,7 +2856,7 @@ fun SpektraScreen(
         Thread {
             try {
                 // 第二张按 sRGB 解码；RAW 的第一张先落到显示空间，两张才好相加
-                val second = decodePhotoToFloat(ctx, uri) ?: throw IllegalArgumentException("第二张解不开")
+                val second = decodePhotoToFloat(ctx, uri, engine) ?: throw IllegalArgumentException("第二张解不开")
                 val first = if (photoIsRaw) {
                     val b = makeThumb(cur.first, cur.second, cur.third, 3000, true)
                         ?: throw IllegalArgumentException("第一张转显示空间失败")
@@ -2722,6 +2906,8 @@ fun SpektraScreen(
     val pending = pendingImport.value
     // 主渲染优先：导入/切换时置 true，缩略图渲染让位，避免缩略图抢锁饿死主渲染(25s超时)
     var importBusy by remember { mutableStateOf(false) }
+    // 引擎一当前真正持有会话并渲染过的源片：切引擎时靠它判断"这张图引擎一认不认得"。
+    var deyvaSrcUri by remember { mutableStateOf<Uri?>(null) }
     LaunchedEffect(pending) {
         if (pending != null) {
             status = "正在解码照片…"
@@ -2790,12 +2976,12 @@ fun SpektraScreen(
                             // 引擎的 LibRaw 万一解不了这张 DNG，就退回同一帧的 JPEG ——
                             // 让"按 RAW 冲洗"最多是没赚到，而不是整张冲不出来。
                             val sib = pending.fileSibling("jpg") ?: pending.fileSibling("heic")
-                            decoded = (sib?.let { decodePhotoToFloat(ctx, it) })
-                                ?: decodePhotoToFloat(ctx, pending)
+                            decoded = (sib?.let { decodePhotoToFloat(ctx, it, eng) })
+                                ?: decodePhotoToFloat(ctx, pending, eng)
                                 ?: throw IllegalArgumentException("无法解码所选图片")
                         }
                     } else {
-                        decoded = decodePhotoToFloat(ctx, pending)
+                        decoded = decodePhotoToFloat(ctx, pending, eng)
                             ?: throw IllegalArgumentException("无法解码所选图片")
                     }
                     // 解码曲线：只对栅格照片做（RAW 的像素在 native 会话里，拿不到 Java 数组）。
@@ -2900,6 +3086,7 @@ fun SpektraScreen(
                     // 失败时保留上一帧，不要把画面清空成转圈（转圈会让人以为整个 App 挂了）
                     if (b != null) {
                         previewBase = b
+                        deyvaSrcUri = pending
                         renderedEv = exposureEv
                         // [r25] 色相诊断：把「原图」与「冲洗后」的平均色相并排打出来。
                         // 用户反馈"绿叶冲洗后变黄绿"时，这一行能直接回答是引擎把绿推向了黄
@@ -2936,8 +3123,23 @@ fun SpektraScreen(
                     status = "导入失败：${t.message}"
                     Diagnostics.log("import", "异常: ${t.message}")
                 }
-                finally { importBusy = false }
+                finally {
+                    importBusy = false
+                    // 消费掉这次导入：不清空的话，再点同一张图时 Uri 值与旧状态相等，
+                    // LaunchedEffect(pending) 不会重启，用户看到的就是"点了没反应 / 认不到图"。
+                    pendingImport.value = null
+                }
             }
+        }
+    }
+    // 从引擎二切回引擎一时对齐源片：导入流程本身与引擎无关，但引擎二预览期间若发生
+    // 资源竞争导致引擎一没开成会话，previewBase 还停在上一张；这里按 srcUri 补一次导入，
+    // 保证切过去一定看得到当前这张照片。
+    LaunchedEffect(engineKind, srcUri, deyvaSrcUri) {
+        if (engineKind == EngineKind.DEYVA && srcUri != null &&
+            deyvaSrcUri != srcUri && !importBusy) {
+            Diagnostics.log("import", "切引擎对齐：引擎一重新认领 $srcUri")
+            pendingImport.value = srcUri
         }
     }
     // 缩略图懒加载：依赖 section + 当前胶片/相纸，切胶片/切相纸都会让组合 key 失效而重渲（色调反映 胶片×相纸）。
@@ -3003,7 +3205,7 @@ fun SpektraScreen(
         // 更新。这里让它把手上的事做完，新一轮在闸门上排队即可（松手频率本来就低）。
         withContext(Dispatchers.Default + kotlinx.coroutines.NonCancellable) {
             try {
-                val px0 = decodePhotoToFloat(ctx, u) ?: throw IllegalStateException("解不开原片")
+                val px0 = decodePhotoToFloat(ctx, u, eng0) ?: throw IllegalStateException("解不开原片")
                 val px = if (cfg.isIdentity) px0
                          else Triple(SceneCurve.apply(px0.first, cfg), px0.second, px0.third)
                 // 「原图」始终是未套曲线的原片
@@ -3153,6 +3355,179 @@ fun SpektraScreen(
     //   · 导出从最右的角落移到控制台右上（拇指自然落点），重置/更多收成图标。
     // 所有状态与回调一字未改，只换了摆放方式。
     var showMore by remember { mutableStateOf(false) }
+    // [r171.9.98] 开源组件实验室：所有接入的开源项目都从这里开关与调参。
+    var showOssLab by remember { mutableStateOf(false) }
+    var ossState by remember { mutableStateOf(OssPrefs.load(ctx)) }
+    var ossLibRev by remember { mutableIntStateOf(OssLibrary.value()) }
+    val ossImported by remember(ossLibRev) { mutableStateOf(SpectralImports.list(ctx)) }
+    val ossPaperBands by remember(ossState, ossLibRev) {
+        mutableStateOf(
+            if (ossState.paperEnabled && ossState.selectedPaperId.isNotBlank())
+                ExternalPaperStore.list(ctx).firstOrNull { it.id == ossState.selectedPaperId }?.bands
+            else null
+        )
+    }
+    fun onOssLibraryChange() { ossLibRev++ }
+    LaunchedEffect(ossState.fontMode, ossState.shitsukan, ossState.depthModel) {
+        OssFont.mode.value = ossState.fontMode
+        FotoFilmDiffusion.shitsukanAllowed = ossState.shitsukan
+        DepthBokehProcessor.preferredModel = if (ossState.depthModel == OssPrefs.DEPTH_ANYTHING_V2)
+            DepthEstimator.MODEL_DEPTH_ANYTHING_V2 else DepthEstimator.MODEL_MIDAS
+        // 99 MB 的 DA-V2 首次 mmap + Interpreter 构建在 CPU 上要数秒，绝不能占主线程
+        launch(Dispatchers.IO) { DepthBokehProcessor.warmup(ctx.applicationContext) }
+    }
+    /** 开源色彩后处理：只有任一色彩开关打开时才分配新 Bitmap；导出走原分辨率行带。 */
+    fun ossGrade(b: Bitmap, fullRes: Boolean = false): Bitmap =
+        if (OssColorLab.active(ossState, ossImported, ossPaperBands))
+            OssColorLab.apply(ctx, b, ossState, ossImported, fullRes, ossPaperBands)
+        else b
+
+    // [r171.9.105] 深度虚化：与相机页共用同一全局深度模型单例，照片编辑链路有独立离屏
+    // OglBokehProcessor。预览异步算以免卡 UI，导出在后台线程同步算，保证预览与成品一致。
+    val ossScope = rememberCoroutineScope()
+    var depthBokehSeq by remember { mutableIntStateOf(0) }
+    var depthFocusBusy by remember { mutableStateOf(false) }
+    var depthFocusReadout by remember { mutableStateOf<String?>(null) }
+    var depthFocusHintAt by remember { mutableLongStateOf(0L) }
+
+    // [r171.9.100] 三处开源面板共享状态：引擎一、引擎二、更多页任一处改动，
+    // 都立刻按未后处理的预览底图重合成，不重跑整条引擎渲染链。
+    var ossRev by remember { mutableIntStateOf(0) }
+    var fotuJumpLens by remember { mutableIntStateOf(0) }
+    var previewRaw by remember { mutableStateOf<Bitmap?>(null) }
+    // 同一张底图 + 同一套开源参数只跑一次深度虚化；避免预览链路重复触发时
+    // 反复把 99 MB 深度模型 + 离屏 PSF 叠到 Vulkan 渲染上（导出失败的主因之一）。
+    var depthBokehLastSrc by remember { mutableStateOf<Bitmap?>(null) }
+    var depthBokehLastSig by remember { mutableStateOf("") }
+    var depthBokehLastResult by remember { mutableStateOf<Bitmap?>(null) }
+    var depthBokehInFlight by remember { mutableStateOf(false) }
+    fun setPreview(b: Bitmap) {
+        val stNow = ossState
+        val sig = "$stNow|$depthBokehSeq|$ossLibRev"
+        val samePending = depthBokehLastSrc === b && depthBokehLastSig == sig
+        previewRaw = b
+        if (samePending && depthBokehInFlight) return
+        val graded = ossGrade(b, fullRes = false)
+        preview = graded
+        if (!stNow.depthBokeh || DepthBokehGuard.busy) return
+        if (samePending) {
+            depthBokehLastResult?.let { if (!it.isRecycled) preview = it }
+            return
+        }
+        depthBokehLastSrc = b
+        depthBokehLastSig = sig
+        depthBokehLastResult = null
+        depthBokehInFlight = true
+        val mySeq = ++depthBokehSeq
+        ossScope.launch(Dispatchers.IO) {
+            if (DepthBokehGuard.busy) {
+                withContext(Dispatchers.Main) {
+                    depthBokehInFlight = false
+                    depthBokehLastSrc = null
+                }
+                return@launch
+            }
+            val res = runCatching {
+                DepthBokehProcessor.warmup(ctx.applicationContext)
+                DepthBokehProcessor.forPhotos(ctx).applyHighQualityBokeh(
+                    null, graded, stNow.depthFocusX, stNow.depthFocusY, stNow.depthAperture
+                )
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                depthFocusBusy = false
+                depthBokehInFlight = false
+                if (res == null) {
+                    depthBokehLastSrc = null
+                    return@withContext
+                }
+                if (mySeq == depthBokehSeq && preview === graded) {
+                    preview = res
+                    depthBokehLastResult = res
+                    val fd = DepthBokehProcessor.lastFocusDepth
+                    val hintAt = System.currentTimeMillis()
+                    depthFocusHintAt = hintAt
+                    depthFocusReadout = "焦点已锁定 · 相对深度 %s · f/%s".format(
+                        Locale.US,
+                        if (fd == null) "待测" else "%.2f".format(Locale.US, fd),
+                        "%.1f".format(Locale.US, stNow.depthAperture)
+                    )
+                    launch {
+                        delay(3400)
+                        if (depthFocusHintAt == hintAt) depthFocusReadout = null
+                    }
+                    Diagnostics.log(
+                        "oss",
+                        "深度虚化预览已更新 · 焦点(%s,%s) · %s · f/%s".format(
+                            Locale.US,
+                            "%.2f".format(Locale.US, stNow.depthFocusX),
+                            "%.2f".format(Locale.US, stNow.depthFocusY),
+                            DepthBokehProcessor.modelStatus(),
+                            "%.1f".format(Locale.US, stNow.depthAperture),
+                        )
+                    )
+                }
+            }
+        }
+    }
+    fun onOssChange(next: OssState) {
+        val modelChanged = next.depthModel != ossState.depthModel
+        ossState = next
+        ossRev++
+        // 切换深度模型后立即按新模型重算虚化，不用等下一次改参数
+        if (modelChanged && next.depthBokeh) {
+            DepthBokehProcessor.preferredModel = if (next.depthModel == OssPrefs.DEPTH_ANYTHING_V2)
+                DepthEstimator.MODEL_DEPTH_ANYTHING_V2 else DepthEstimator.MODEL_MIDAS
+            ossScope.launch(Dispatchers.IO) {
+                DepthBokehProcessor.warmup(ctx.applicationContext)
+                withContext(Dispatchers.Main) {
+                    depthBokehSeq++
+                    previewRaw?.let { setPreview(it) }
+                }
+            }
+        }
+    }
+    fun onDepthBokehRefresh() {
+        depthBokehSeq++
+        val raw = previewRaw ?: return
+        setPreview(raw)
+    }
+
+    /** 照片上点选 / 拖动准星：commit=false 只挪准星，抬手才跑一次深度分析。 */
+    fun setDepthFocus(u: Float, v: Float, commit: Boolean) {
+        val cu = u.coerceIn(0f, 1f)
+        val cv = v.coerceIn(0f, 1f)
+        val next = ossState.copy(
+            depthFocusX = cu, depthFocusY = cv,
+            depthTapFocus = true, depthBokeh = true,
+        )
+        if (commit) {
+            depthFocusBusy = true
+            val hintAt = System.currentTimeMillis()
+            depthFocusHintAt = hintAt
+            depthFocusReadout = null
+            onOssChange(next)     // ossRev++ → setPreview → 深度模型按新焦点重算一次
+            OssPrefs.save(ctx, next)
+            ossScope.launch {
+                delay(3400)
+                if (depthFocusHintAt == hintAt) depthFocusReadout = null
+            }
+        } else {
+            ossState = next
+        }
+    }
+    fun applyOssPaper(p: ExternalPaper) {
+        if (FotufilmCatalog.film(p.filmId)?.id == p.filmId) {
+            fotuCfg = fotuCfg.copy(
+                filmId = p.filmId,
+                exposureEv = p.exposureEv,
+                printCorrection = p.contrast,
+                grain = p.grain.coerceIn(0f, 3f),
+                halation = p.halation.coerceIn(0f, 3f),
+            )
+        }
+        ossRev++
+        status = "已应用相纸包：${p.name}"
+    }
     // [r171.9.28] 引擎选择表：这是"使用习惯"，和照片/配方都无关，放「更多」第一格。
     var showEngine by remember { mutableStateOf(false) }
     // [r171.9.52] 捐赠：更新后首次进入弹一次（按 versionCode），更多表里常驻入口。
@@ -3160,23 +3535,16 @@ fun SpektraScreen(
     var showDonate by remember { mutableStateOf(shouldShowDonate(ctxHere)) }
     var showDonateSheet by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
-    val sheetFrac = remember { Animatable(0.58f) }
-    // [r123] **布局档位**：和 sheetFrac 分开。
-    //
-    // sheetFrac 跟手指走（面板高度每帧都在变）；layFrac 只在**吸附到档位**时才动。
-    // 舞台高度、照片尺寸、倒影折痕全部读 layFrac —— 也就是"拖面板的时候，面板
-    // 后面那张纸一动不动"。
-    //
-    // 为什么必须分开：拖拽时玻璃在移动，如果背后的照片和倒影同时也在改尺寸，
-    // 玻璃里的内容就跟着一起缩放，看上去就是"液态玻璃透过来的内容在闪"。
-    // 物理上玻璃划过的是**一张静止的纸**，纸不该跟着手走。
-    val layFrac = remember { Animatable(0.58f) }
+    // 第 2 轮规格 §2.2：固定三档 PEEK 0.14 / HALF 0.46 / FULL 0.88。
+    // 默认档：h/w > 1.1（竖图）→ PEEK，横图/方图 → HALF。
+    val sheetFrac = remember {
+        Animatable(if (preview?.let { it.height > it.width * 1.1f } == true) 0.14f else 0.46f)
+    }
+    val layFrac = remember {
+        Animatable(if (preview?.let { it.height > it.width * 1.1f } == true) 0.14f else 0.46f)
+    }
     // 第一次进来把手是琥珀色的（"这里可以拖"），动过一次就变回普通白
     var sheetHint by remember { mutableStateOf(true) }
-    // [r171.9.24] 放大照片时面板会自动收到底（给照片让位）。这里记着**收之前停在
-    // 哪一档** —— 用户把面板重新拉上来时回到那一档，而不是永远落在默认半开档。
-    // 他刚才正是在那个高度里调片边/暗房，位置本身就是上下文。
-    var sheetRestore by remember { mutableStateOf<Float?>(null) }
     val sheetScope = rememberCoroutineScope()
 
     // 已导出胶片条数：给"更多"里的入口显示数量；每次导出后由导出线程 +1
@@ -3255,23 +3623,33 @@ fun SpektraScreen(
     var fotuSrcCacheUri by remember { mutableStateOf<Uri?>(null) }
     val fotuGradeWork = remember { arrayOfNulls<Bitmap>(1) }
     val fotuGradeToken = remember { java.util.concurrent.atomic.AtomicReference<Any?>(null) }
+    val fotuBaseToken = remember { java.util.concurrent.atomic.AtomicReference<Any?>(null) }
+    val fotuPreciseToken = remember { java.util.concurrent.atomic.AtomicReference<Any?>(null) }
 
     // ① 底片：非分级参数（或换图）→ 宿主出图。去掉了分级，所以拖调色板不会进这里。
-    LaunchedEffect(engineKind, fotuBaseCfg, srcUri, previewBase) {
+    //   关键：不要拿 previewBase 当 key（本条根本不用它的内容）—— 以前引擎一每渲完一帧
+    //   就让这条整帧重冲一次，同一次导入白跑两遍 CPU 宿主，还和引擎一并发抢内存。
+    //   importBusy 期间整条让位，等引擎一会话建好再开跑。
+    LaunchedEffect(engineKind, fotuBaseCfg, srcUri, importBusy) {
         if (engineKind != EngineKind.FOTU) return@LaunchedEffect
+        if (importBusy) return@LaunchedEffect
+        val token = Any()
+        fotuBaseToken.set(token)
         val uri = srcUri ?: run {
             fotuBasePreview = null
             preview = null
             toneHist = null
             return@LaunchedEffect
         }
-        delay(160)
+        val cfgNow = fotuBaseCfg
+        delay(60)
+        if (fotuBaseToken.get() !== token || engineKind != EngineKind.FOTU) return@LaunchedEffect
         status = "FotoFilm 正在冲洗…"
         val src = withContext(Dispatchers.IO) {
             val cached = fotuSrcCache
             if (cached != null && !cached.isRecycled && fotuSrcCacheUri == uri) cached
             else {
-                val fresh = decodeFotuSource(ctx, uri, maxEdge = 1600)
+                val fresh = decodeFotuSource(ctx, uri, maxEdge = FOTU_PREVIEW_EDGE)
                 if (fresh != null) {
                     if (cached != null && cached !== previewBase && cached !== preview && !cached.isRecycled) {
                         runCatching { cached.recycle() }
@@ -3282,29 +3660,25 @@ fun SpektraScreen(
                 fresh
             }
         }
+        if (fotuBaseToken.get() !== token || engineKind != EngineKind.FOTU) return@LaunchedEffect
         if (src == null) {
             status = "FotoFilm：读不到这张图"
             return@LaunchedEffect
         }
         val t0 = System.currentTimeMillis()
-        // 预览只要长边 1600：宿主直接按 maxEdge 输出，不用把 4000×3000 整帧读进堆再缩。
-        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, fotuBaseCfg, 1600) }
+        // 预览长边直接锁 1400（与画布一致）：宿主按 maxEdge 出图，不再"渲 1600 再缩 1400"。
+        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, cfgNow, FOTU_PREVIEW_EDGE) }
+        if (fotuBaseToken.get() !== token || engineKind != EngineKind.FOTU) {
+            out?.recycle()
+            return@LaunchedEffect
+        }
         if (out == null) {
             status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
             Diagnostics.log("fotu", "预览失败：${FotufilmEngine.lastError}")
             return@LaunchedEffect
         }
-        Diagnostics.log("fotu", "预览 ${out.width}x${out.height} 用 ${System.currentTimeMillis() - t0} ms 胶片=${fotuBaseCfg.filmId}")
-        val base = withContext(Dispatchers.Default) {
-            val b = out
-            val s = minOf(1f, 1400f / maxOf(b.width, b.height))
-            if (s < 1f) {
-                val small = Bitmap.createScaledBitmap(b, (b.width * s).toInt(), (b.height * s).toInt(), true)
-                b.recycle()   // 整帧 48 MB，缩完就还回去，否则下一次冲洗又要多一份
-                small
-            } else b
-        }
-        fotuBasePreview = base
+        Diagnostics.log("fotu", "预览 ${out.width}x${out.height} 用 ${System.currentTimeMillis() - t0} ms 胶片=${cfgNow.filmId}")
+        fotuBasePreview = out
         status = "FotoFilm · " + (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)
     }
 
@@ -3313,7 +3687,7 @@ fun SpektraScreen(
         if (engineKind != EngineKind.FOTU) return@LaunchedEffect
         val base = fotuBasePreview ?: return@LaunchedEffect
         if (fotuGradePacked == null) {
-            preview = base
+            setPreview(base)
             fotuPreviewRev++
             return@LaunchedEffect
         }
@@ -3328,35 +3702,34 @@ fun SpektraScreen(
             out
         }
         if (res == null || fotuGradeToken.get() !== token) return@LaunchedEffect
-        preview = res
+        setPreview(res)
         fotuPreviewRev++
     }
 
     // ③ 精确：分级之后再叠了东西（强度 / 边框 / 片边 / 日期 / 水印 / 选区）时，
     //    松手后由宿主整帧重冲一枚带分级的成片盖回；拖的过程先看查表近似。
-    LaunchedEffect(engineKind, fotuCfg, srcUri, previewBase) {
-        if (engineKind != EngineKind.FOTU) return@LaunchedEffect
+    LaunchedEffect(engineKind, fotuCfg, srcUri, importBusy) {
+        if (engineKind != EngineKind.FOTU || importBusy) return@LaunchedEffect
         if (FotoFilmGrade.isNeutral(fotuCfg) || FotoFilmGrade.plainOutput(fotuCfg)) return@LaunchedEffect
         val uri = srcUri ?: return@LaunchedEffect
+        val token = Any()
+        fotuPreciseToken.set(token)
         delay(240)
+        if (fotuPreciseToken.get() !== token || engineKind != EngineKind.FOTU) return@LaunchedEffect
         val cfgSnap = fotuCfg
         val src = withContext(Dispatchers.IO) {
             val cached = fotuSrcCache
             if (cached != null && !cached.isRecycled && fotuSrcCacheUri == uri) cached
-            else decodeFotuSource(ctx, uri, maxEdge = 1600)
+            else decodeFotuSource(ctx, uri, maxEdge = FOTU_PREVIEW_EDGE)
         } ?: return@LaunchedEffect
-        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, cfgSnap, 1600) }
-        if (out == null) return@LaunchedEffect
-        val res = withContext(Dispatchers.Default) {
-            val s = minOf(1f, 1400f / maxOf(out.width, out.height))
-            if (s < 1f) {
-                val small = Bitmap.createScaledBitmap(out, (out.width * s).toInt(), (out.height * s).toInt(), true)
-                out.recycle()
-                small
-            } else out
+        if (fotuPreciseToken.get() !== token || engineKind != EngineKind.FOTU) return@LaunchedEffect
+        val out = withContext(Dispatchers.Default) { FotufilmEngine.render(ctx, src, cfgSnap, FOTU_PREVIEW_EDGE) }
+        if (fotuPreciseToken.get() !== token || engineKind != EngineKind.FOTU) {
+            out?.recycle()
+            return@LaunchedEffect
         }
-        if (fotuCfg != cfgSnap) { res.recycle(); return@LaunchedEffect }
-        preview = res
+        if (out == null) return@LaunchedEffect
+        setPreview(out)
         fotuPreviewRev++
         status = "FotoFilm · " + (FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId)
     }
@@ -3376,7 +3749,7 @@ fun SpektraScreen(
             toneToken.set(me)
             delay(16)
             if (toneNow.isIdentity) {
-                preview = base
+                setPreview(base)
                 toneHist = withContext(Dispatchers.Default) { Layer2.histogram(base) }
                 // 回到"没调色"就等于回到了 8 bit 原图的零成本路径，降档状态要一起清掉，
                 // 否则下次刚拖第一下就出半分辨率，看着像坏了
@@ -3402,12 +3775,20 @@ fun SpektraScreen(
             if (r == null) return@collect          // 过期帧：不更新画面，也不动降档状态
             val ms = (System.nanoTime() - t0) / 1_000_000
             toneMs.set(ms)
-            preview = r.first
+            setPreview(r.first)
             toneHist = r.second
             // 迟滞：慢才降、明显快了才升，避免在阈值附近来回跳（每跳一次画面清晰度都会变）
             if (step == 1 && ms > 26) toneFast = true
             else if (step == 2 && ms < 12) toneFast = false
         }
+    }
+
+    // [r171.9.100] 开源面板任一开关 / 参数变化：立刻按当前预览底图重合成，
+    // 不重跑胶片引擎、不打断正在拖动的影调曲线。
+    LaunchedEffect(ossRev) {
+        if (ossRev == 0) return@LaunchedEffect
+        val raw = previewRaw ?: return@LaunchedEffect
+        setPreview(raw)
     }
 
     // ---- 真 HDR 预览（r149.8）----
@@ -3471,65 +3852,26 @@ fun SpektraScreen(
         BoxWithConstraints(Modifier.fillMaxSize().padding(pad)) {
             val maxH = maxHeight
             val maxHPx = with(LocalDensity.current) { maxH.toPx() }
-            // 三档高度。全开档不是固定的 0.9 —— 屏幕矮的机器上那样会把画面压成一条缝，
-            // 所以按"顶栏 56 + 画面至少 150dp"倒算，再夹在 0.62…0.90 之间。
+            // 第 2 轮规格 §2.2：控制台三个固定停靠档（相对屏高）
             val peekFrac = 0.14f
-            // [r107] 半开档不再写死 0.58，它跟着照片的比例走。
-            //
-            // 主预览是 ContentScale.Fit，所以"照片能占多大"完全由舞台的短边决定，而同一个
-            // 比例对横图是浪费、对竖图是损失：
-            //   横图 3:2 —— 393dp 宽只要 262dp 高就能满宽显示，而 0.58 给的舞台有 302dp，
-            //               40dp 全是黑边。抬面板 45dp，照片一个像素都不少。
-            //   竖图 2:3 —— 受高度限制，舞台每多 1dp 照片就宽 1.5dp。面板从 0.58 压到
-            //               0.46，照片面积 +38%。
-            // 所以档位由内容算：让舞台刚好装下满宽的照片，横图自动抬高、竖图自动压低，
-            // 方图和 4:5 落在中间。夹在 0.46…0.66，保证面板永远装得下它自己的内容。
-            val imgR = preview?.let { it.width.toFloat() / it.height.toFloat() } ?: 1.5f
-            // [r123] 舞台只需要"装下满宽的照片"。这里是唯一一处算这个数的地方，
-            // 之前写死 `maxWidth - 8` 和 `+16`，和真正画照片时的内边距（左右 5.5、
-            // 上下 8）对不上，横图会多留一截，于是照片上下各空一条、面板却被这
-            // 条空白挤小 —— 用户说的"横图上下空白太多、面板被压缩"就是这个。
-            val topHdp = with(LocalDensity.current) { topH.toDp() }
-            val needStageH = (maxWidth - 11.dp) / imgR + 16.dp
-            // [r123] 上限 0.62 → 0.80。
-            //
-            // 0.62 是按竖图定的（竖图舞台永远受高度限制，面板不必让更多）。
-            // 横图正好相反：照片越扁，舞台需要的越少，剩下的全该给面板 ——
-            // 用户的诉求是"面板调节空间太小"，这就是那 18 个百分点。
-            // 下限 0.40 保留：再低面板自己的内容（页签 + 两行参数）就装不下了。
-            val autoHalf = (1f - (topHdp + needStageH + 10.dp) / maxH).coerceIn(0.40f, 0.80f)
-            val halfFrac = autoHalf
-
-            // [r107] 自动让位只在"用户还没表过态"时生效。他手动拖过一次面板，就说明
-            // 他有自己的打算（比如想全屏看图），此后换图也不再挪这个档位 ——
-            // 自动布局最忌抢控制权。
-            var sheetPinned by remember { mutableStateOf(false) }
-            var sheetFitted by remember { mutableStateOf(false) }
-
-            val fullFrac = ((maxH - 53.dp - 140.dp) / maxH).coerceIn(0.60f, 0.92f)
-            // [r123.2] "收起"的分界。低于它面板只留把手/片名/工具/导出。
-            //
-            // 它同时是**无级停留的下限**：低于这个高度装不下内容，停在 0.2 会是
-            // 一张只有片名的空卡片，所以一旦松手落到这以下，就一路收到底。
-            val collapseFrac = 0.28f
-            // [r123.2] 三档不再是"落点"，只剩两个用途：点把手循环、导入后自动落位。
-            // 手指拖出来的位置一律按无级处理（见 settleSheet）。
-            // [r118] 面板落位：弹簧 + 手指速度，阈值压到 0.0002。
-            //
-            // 这里有三个错，前两版各修了一个、结果都不对：
-            //
-            //  1. **r117 换成了 tween**，理由是"弹簧末尾会回弹"。回弹确实难看，
-            //     但 tween 的代价更大：它从**零速**起步。手指还在往上滑的时候松手，
-            //     面板会先"刹住"再匀速滑过去 —— 用户读到的是"卡了一下"。
-            //     正确的修法是把阻尼调到 0.92（几乎没有过冲）而不是丢掉速度。
-            //
-            //  2. **visibilityThreshold 默认 0.01**。sheetFrac 是 0~1 的分数，0.01
-            //     在 2856px 的屏上等于 28px ≈ 10dp —— 每次吸附都停在离目标 10dp
-            //     的地方，看起来"关不严 / 展不开"。这个默认值是给像素类数值的，
-            //     用分数当单位必须自己给。
-            //
-            //  3. 速度没传进去。`initialVelocity` 的单位是「值/秒」，所以 px/s 要
-            //     除以屏高、并且取负（vy 向下为正，而 frac 向下是变小）。
+            val halfFrac = 0.46f
+            // [第2轮裁定 F1] FULL 按「舞台顶 + 40dp 胶囊行 + 96dp 最小照片区」反解，
+            // 不再写死 0.88（写死时控制台上沿低于舞台顶，照片被压成 70px 细条）。
+            val statusBarH = pad.calculateTopPadding()
+            val screenH = maxH + statusBarH
+            // 状态栏 + TopBar 顶 8dp + TopBar 高 52dp + TopBar 底 8dp（本机 ≈108dp）
+            val stageTop = statusBarH + 8.dp +
+                with(LocalDensity.current) { maxOf(topH.toFloat(), 52.dp.toPx()).toDp() } + 8.dp
+            val fullFrac = minOf(0.88f, 1f - (stageTop + 40.dp + 96.dp) / screenH)
+            val docks = floatArrayOf(peekFrac, halfFrac, fullFrac)
+            // 默认档：h/w > 1.1（竖图）→ PEEK，横图/方图 → HALF
+            val portraitPreview = preview?.let { it.height.toFloat() > it.width.toFloat() * 1.1f } == true
+            val defaultFrac: Float = if (portraitPreview) peekFrac else halfFrac
+            fun dockIndex(f: Float): Int = when {
+                f < (peekFrac + halfFrac) / 2f -> 0
+                f < (halfFrac + fullFrac) / 2f -> 1
+                else -> 2
+            }
             val sheetSpring = spring<Float>(
                 dampingRatio = 0.92f,
                 stiffness = Spring.StiffnessMediumLow,
@@ -3537,130 +3879,50 @@ fun SpektraScreen(
             )
             fun animTo(target: Float, vy: Float = 0f) {
                 sheetScope.launch {
-                    sheetFrac.animateTo(
-                        targetValue = target,
-                        animationSpec = sheetSpring,
-                        initialVelocity = -vy / maxHPx,
-                    )
+                    sheetFrac.animateTo(target, sheetSpring, initialVelocity = -vy / maxHPx)
                 }
-                // [r123] 布局档位跟着**同一条弹簧**走，但不吃手指速度：
-                // 舞台和照片是"事后让位"，让得平稳一点比跟得快要紧。
                 sheetScope.launch { layFrac.animateTo(target, sheetSpring) }
             }
-
-            // [r107] 首次布局直接落位、不播动画（否则冷启动能看见面板自己动一下）；
-            // 之后只在换照片 / 改画幅 / 开关片边时，把半开档重新对到照片需要的高度。
-            //
-            // ---------------------------------------------------------------- r136
-            // 用户的原话："我把面板拉到上面，好腾出位置选下面的选项，结果我一点，
-            // 它就跳回去了。像影调里的曲线，我把面板拉大一点，一调曲线它就自动归位。"
-            //
-            // 上面那行注释（"只在换照片 / 改画幅 / 开关片边时"）写的是意图，
-            // 但 key 里多塞了两样东西，意图就漏了：
-            //
-            //  · `imgR` 是 **preview 的宽高比**，不是"哪张片"。引擎每次重新冲洗都可能
-            //    换一档工作分辨率（heal 分级、缩略图让位、曲线重算），比例只要差
-            //    一点点就是一次新的 effect —— 调一根曲线，面板被拽回半开档。
-            //  · `photoBmp` 是 Bitmap 引用，同理，任何一次重建都算"变了"。
-            //
-            // 正确的 key 是**身份**：哪张片（srcUri）、什么画幅、有没有片边。
-            // 参数变化不是换片，面板高度不该理会它们。
-            //
-            // 第二条规矩更重要：**自动让位只许往上抬，不许往下拽。**
-            // 用户把面板拉到 0.85 是为了看更多选项，这个高度是他亲手定的；
-            // 只要照片还装得下（当前高度 ≥ 照片档），就一个像素都不动。
-            // 只有"面板矮到会把照片压扁"这一种情况，才自动上抬给他让位。
-            LaunchedEffect(srcUri, formatIdx, overscanActive, preview != null) {
-                if (!sheetFitted) {
-                    sheetFitted = true
-                    sheetFrac.snapTo(halfFrac)
-                    layFrac.snapTo(halfFrac)
-                    return@LaunchedEffect
-                }
-                // 换照片 = 换内容，"用户拖过就不再自动让位"的结论作废（r123）。
-                // 但作废只意味着"允许重新算一次该多高"，不等于可以把他拉下来。
-                sheetPinned = false
-                // 面板已经收到 peek 档（用户在专心看图）时不要打搅他
-                if (kotlin.math.abs(sheetFrac.value - peekFrac) < 0.02f) return@LaunchedEffect
-                // 已经比照片档高 = 照片没被压到，不需要让位。这是 r136 的核心一行。
-                if (sheetFrac.value >= halfFrac - 0.005f) return@LaunchedEffect
-                // 换照片/改画幅后的自动落位是新的意图，旧的"收起前高度"作废
-                sheetRestore = null
-                sheetFrac.animateTo(halfFrac, sheetSpring)
-                layFrac.animateTo(halfFrac, sheetSpring)
+            // [第 38 轮] 首次布局与「换照片」落默认档；用户手动无极停好的位置必须保持，
+            // 开关片边 / 改画幅 / 调任何参数都不再重置停靠高度（此前 overscanActive 与
+            // formatIdx 在 key 里，一开片边就把控制台弹回默认档）。
+            LaunchedEffect(srcUri) {
+                sheetFrac.snapTo(defaultFrac)
+                layFrac.snapTo(defaultFrac)
             }
-            // [r104] 松手要带走手指的速度。
-            //
-            // 这条结论仍然成立（只取"离哪一档最近"会变成"拖不动、它自己弹回来"），
-            // 只是 r123.2 之后不再拿它去找档位 —— 见下面的 settleSheet。
             val sheetVt = remember { androidx.compose.ui.input.pointer.util.VelocityTracker() }
-            // [r123.2] 松手**不再吸附档位** —— 停在松手处，也就是"无级停留"。
-            //
-            // r118 那套是：把速度按 0.22s 投影成一个落点，再在三个档位里找最近的。
-            // 三档之间跨度 40% 屏高，于是拖到一半松手会被拽走一大截 —— 用户说的
-            // "停留的位置不跟手"就是它。档位本身不是错的，错在**手指拖出来的位置
-            // 也要被它管着**。
-            //
-            // 现在只留两处还带吸附，都是"你没有直接指定高度"的场合：
-            //   · 导入/换照片后自动落位（按照片满宽算出来的那一档，见 autoHalf）；
-            //   · 点把手循环 peek → 照片档 → 全开。
-            // 手指拖出来的高度，手指说了算。
-            //
-            // 惯性只留一点点：0.10s 的投影，甩一下还能多滑一小段，但不改变"停在
-            // 哪里"这件事。低于 collapseFrac 一律收到底 —— 那个高度装不下内容，
-            // 停在 0.2 会是一张只有把手和片名的空卡片。
-            val settleSheet: (Float) -> Unit = { vy ->   // px/s，向下为正
-                sheetPinned = true
-                val raw = sheetFrac.value - vy * 0.10f / maxHPx
-                // [r171.9.24] 从"被放大照片收到底"的状态拉上来时，回到收起前那一档。
-                // 只认**往上拉**（raw 已越过 collapseFrac）：继续往下甩仍然是收到底。
-                // 落点就用记下来的那一档，不吃这一甩的投影 —— 用户要的是"回到原处"，
-                // 甩多快都该落回同一个高度；想再高一点，再拉一次就是。
-                val saved = sheetRestore
-                val target = when {
-                    raw < collapseFrac -> peekFrac
-                    saved != null -> saved.coerceIn(collapseFrac, fullFrac)
-                    else -> raw.coerceAtMost(fullFrac)
+            val pxPerDp = with(LocalDensity.current) { 1.dp.toPx() }
+            // [第 11 轮] 无极停：松手停在拖动到的任意高度，不再吸附 PEEK/HALF/FULL 三档；
+            // 仅在上下限内钳制，避免橡胶余量把控制台留在边界外。
+            val settleSheet: (Float) -> Unit = { _ ->
+                val target = sheetFrac.value.coerceIn(peekFrac, fullFrac)
+                sheetScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    sheetFrac.snapTo(target)
+                    layFrac.snapTo(target)
                 }
-                if (target > collapseFrac) sheetRestore = null
-                // 速度不再二次交给弹簧：投影已经算过一遍，再叠 initialVelocity
-                // 会冲过目标一大段再弹回来 —— 那又变成"面板自己动"了。
-                sheetScope.launch { sheetFrac.animateTo(target, sheetSpring) }
-                // 舞台事后让位：照片按新的面板高度重新装一次（同一条弹簧，同一时刻落定）
-                sheetScope.launch { layFrac.animateTo(target, sheetSpring) }
+                sheetHint = false
             }
-            // [r118] 点把手改成**按档位循环**：peek → half → full → peek。
-            //
-            // 原来是 `if (>0.35f) peek else half` —— 全开档点一下直接掉到 peek，
-            // 跨两档、300dp 以上，用户想从全开回到半开时过不去。三档循环是
-            // iOS 地图/音乐那些可拖动面板的通行做法，也更符合"我在翻页"的预期。
+            // 点把手三档循环：PEEK → HALF → FULL → PEEK
             val toggleSheet: () -> Unit = {
-                val cur = sheetFrac.value
-                val saved = sheetRestore
-                val next = if (cur < collapseFrac && saved != null) saved.coerceAtMost(fullFrac)
-                else when {
-                    cur < (peekFrac + halfFrac) / 2f -> halfFrac
-                    cur < (halfFrac + fullFrac) / 2f -> fullFrac
-                    else -> peekFrac
-                }
-                if (next > collapseFrac) sheetRestore = null
-                animTo(next)
+                sheetHint = false
+                animTo(docks[(dockIndex(sheetFrac.value) + 1) % 3])
             }
+            // 拖动 1:1 + 边界余量 0.25× 橡胶阻尼；UNDISPATCHED 同步写入，不触发重组
             val dragSheet: (Float) -> Unit = { dy ->
                 sheetHint = false
-                // [r118] 这一个 `CoroutineStart.UNDISPATCHED` 是"拖起来发抖"的根治点。
-                //
-                // 原来每个 move 事件都 `launch { sheetFrac.snapTo(...) }`。Animatable
-                // 的 snapTo 要进 MutatorMutex —— 后一个协程会**取消**前一个。手指
-                // 120Hz 报点、协程调度跟不上时，取消/重启会攒出延迟：面板落后手指
-                // 一两帧，松手瞬间再跳一下补齐。手感上就是"黏、抖、最后弹一下"。
-                //
-                // UNDISPATCHED 让协程同步执行到第一个挂起点，snapTo 当场把值写进去，
-                // 不入调度队列、也不会互相取消。同一次报点内值就生效。
+                val raw = sheetFrac.value - dy / maxHPx
+                val damped = when {
+                    raw < peekFrac -> peekFrac + (raw - peekFrac) * 0.25f
+                    raw > fullFrac -> fullFrac + (raw - fullFrac) * 0.25f
+                    else -> raw
+                }
+                val clamped = damped.coerceIn(peekFrac - 0.03f, fullFrac + 0.03f)
                 sheetScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                    sheetFrac.snapTo((sheetFrac.value - dy / maxHPx).coerceIn(peekFrac * 0.92f, fullFrac))
+                    sheetFrac.snapTo(clamped)
+                    layFrac.snapTo(clamped)
                 }
             }
+            val collapsed by remember { derivedStateOf { sheetFrac.value < (peekFrac + halfFrac) / 2f } }
             // [r26] 打开诊断日志时顺手量一次当前成片的色相。
             // 导入那条只在换照片时打一次；用户要是"换了胶片再看绿"，就得有按需测一次的
             // 入口，否则为了拿一行日志还要重导一遍同一张照片。tag 里带当前胶片/相纸。
@@ -3676,14 +3938,6 @@ fun SpektraScreen(
                 }
                 showLog = true
             }
-            // [r123.2] 收起的判定改用 derivedStateOf：只在**跨过阈值**那一帧重组。
-            //
-            // 原来写的是 `val collapsed = sheetFrac.value < 0.32f`，这一行读在组合体里，
-            // 于是面板每动一个像素，整棵子树就重组一次；再加上 Column 上那句
-            // `.height(sheetH)`（sheetH 同样读在组合期）—— 拖动时是"每帧全屏重组 +
-            // 每帧全屏重排"。用户说的"滑动的时候不跟手"就是这个，不是手势采样不准。
-            // 手势那条链路（snapTo + UNDISPATCHED）其实一直是 1:1 的。
-            val collapsed by remember { derivedStateOf { sheetFrac.value < collapseFrac } }
             // [r123.2] 面板高度不再在组合期算。见下面 Column 上的 Modifier.layout。
             // 「冲洗中」只在这两件事真的在进行时出现：某一步被标记为 active，或导入/重冲正在跑。
             // 旧的判定是 `progress.any { !it.done } && session != 0` —— 冷启动时那五步本来就
@@ -3703,11 +3957,10 @@ fun SpektraScreen(
             }
             // [r122] 空状态从测试帧取色也是错的 —— 那会在地板上留一圈暖色晕。
             // 没有照片时，房间的光就是纸色。
-            val roomTint = remember(tintSrc, photoBmp) {
+            // 第 1 轮裁定 1.b：remember 里捕获 Dv.stage 会把色值钉死，加入 blend 作 key。
+            val roomTint = remember(tintSrc, photoBmp, DvTheme.blend.value) {
                 if (photoBmp == null) Dv.stage else photoTint(tintSrc)
-            }
-
-            // [r110] 满屏底衬。放在最底层、铺满整屏 —— 包括顶栏和面板那两块。
+            }            // [r110] 满屏底衬。放在最底层、铺满整屏 —— 包括顶栏和面板那两块。
             // 它取的是**已经冲好**的那一帧（previewBase），不是实时预览 preview：
             // 拖影调滑杆时 preview 每秒变 60 次，拿它做底衬等于每帧重建一次 22px 缩略图。
             // previewBase 一次冲洗只变一次，成本可以忽略，而且"房间的光"本来就该
@@ -3769,32 +4022,21 @@ fun SpektraScreen(
             Column(Modifier.fillMaxSize()) {
                 // [r123] 顶栏**挪出 Column、最后画**（见这个 Column 之后）。
                 // 这里只留它的高度：舞台从顶栏下沿开始，和以前一致。
-                Spacer(Modifier.height(with(lden0) { maxOf(topH.toFloat(), 58.dp.toPx()).toDp() }))
-                // ---------- 画面舞台：一张照片，别的什么都没有 ----------
-                // [r110] 这里不再画背景。舞台是**透明的**，底下就是满屏的照片底衬
-                // （见上面的 PhotoBackdrop）—— 照片周围那圈光因此是照片自己的颜色，
-                // 而且一直延伸到顶栏和面板后面，屏幕上没有一块地方是"死的黑"。
+                // TopBar 底 + 8dp；状态栏区域由 Scaffold padding 让开，保持 stage 色
+                val topSpacer = with(lden0) { maxOf(topH.toFloat(), 52.dp.toPx()).toDp() } + 8.dp
+                Spacer(Modifier.height(topSpacer))
+                // ---------- 画面舞台：舞台高度恒定，照片随 sheetFrac 在 graphicsLayer 内等比缩放 ----------
                 Box(
                     Modifier.weight(1f).fillMaxWidth()
                         .onSizeChanged { prevW = it.width; prevH = it.height }
-                        // 手势 1:1 直接操纵：缩放围绕图片中心（保持居中），平移被限制在照片边界内（不露黑底）
                         .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
                             val ns = (scaleAnim.value * zoom).coerceIn(1f, 4f)
-                            // [r115] 一放大就让位。
+                            // 一放大就让位到 PEEK
                             if (kotlin.math.abs(zoom - 1f) > 0.02f && ns > 1.06f &&
                                 sheetFrac.value > peekFrac + 0.02f
                             ) {
-                                sheetPinned = false
-                                // [r171.9.24] 记住让位前的高度，拉回来时回到这里
-                                if (sheetRestore == null && sheetFrac.value > collapseFrac)
-                                    sheetRestore = sheetFrac.value
                                 animTo(peekFrac)
                             }
-                            // [r171.9.8] 和 r118 的 dragSheet 同型的不跟手：
-                            // 原来每个 move 都 `launch { snapTo }`，Animatable 的
-                            // MutatorMutex 会取消前一个协程，值落后手指一两帧、松手补一跳。
-                            // UNDISPATCHED 让 snapTo 当场写入；pan 先算成局部值，
-                            // 不再读协程里已过期的 panAnim.value 累加。
                             val panNow = panAnim.value
                             animScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                                 scaleAnim.snapTo(ns)
@@ -3806,18 +4048,14 @@ fun SpektraScreen(
                                     val pw = dw * ns; val ph = dh * ns
                                     val mx = maxOf(0f, (pw - prevW) / 2f)
                                     val my = maxOf(0f, (ph - prevH) / 2f)
-                                    panAnim.snapTo(Offset((panNow.x + pan.x * mul).coerceIn(-mx, mx), (panNow.y + pan.y * mul).coerceIn(-my, my)))
+                                    panAnim.snapTo(Offset(
+                                        (panNow.x + pan.x * mul).coerceIn(-mx, mx),
+                                        (panNow.y + pan.y * mul).coerceIn(-my, my)))
                                 }
                             }
                         } }
-                        // 长按看原图 + 双击弹簧缩放（可中断：手指再次落下即打断，从当前值继续）
-                        // [r171.9.8] 原来 onPress 一按下就 showOriginal=true，导致每次
-                        // 拖照片都先闪成原图再闪回 —— 这就是"触摸发飘"的直接来源之一。
-                        // 改成按住超过 300ms 才算长按；拖动/短按根本不切画面。
                         .pointerInput(Unit) { detectTapGestures(
                             onPress = {
-                                // [r171.9.8] 按下瞬间不再切原图 —— 只在 onLongPress
-                                // 真正判定长按后才切，抬手这里一律还原。
                                 tryAwaitRelease()
                                 showOriginal = false
                             },
@@ -3829,14 +4067,7 @@ fun SpektraScreen(
                                         panAnim.animateTo(Offset.Zero, fluidSpec<Offset>(reduceMotion))
                                     }
                                 } else {
-                                    // [r171.9.24] 双击放大也是"我要看图"，同样让位。
-                                    // 和捏合走同一条路：记下当前高度，拉回来时回到这里。
-                                    if (sheetFrac.value > peekFrac + 0.02f) {
-                                        sheetPinned = false
-                                        if (sheetRestore == null && sheetFrac.value > collapseFrac)
-                                            sheetRestore = sheetFrac.value
-                                        animTo(peekFrac)
-                                    }
+                                    if (sheetFrac.value > peekFrac + 0.02f) animTo(peekFrac)
                                     animScope.launch { scaleAnim.animateTo(2f, fluidSpec<Float>(reduceMotion)) }
                                 }
                             }
@@ -3848,20 +4079,6 @@ fun SpektraScreen(
                         previewHdr && hdrPreviewBmp != null -> hdrPreviewBmp
                         else -> preview
                     }
-                    // [r105] EV 拖动跟手。
-                    //
-                    // 滑杆只改 exposureEv，松手才 renderTick++ 重渲（300–800ms）。
-                    // 那段时间画面一动不动，看起来就是"这个滑杆坏了"。
-                    // 这里在预览上叠一层线性增益，按「当前 EV − 这一帧渲的时候用的 EV」
-                    // 计算 —— 渲染一完成 renderedEv 就追上，叠加层自然归零，
-                    // 用户不会看到"松手后跳一下"，因为跳的那一下正好被真图替换掉。
-                    //
-                    // 为什么用乘法而不是加白：曝光是线性域的乘法，显示域的近似就是
-                    // 乘 2^(ΔEV/2.2)。指数取 2.4 是有意的偏保守 —— 胶片的特性曲线
-                    // 在高光会滚降，纯乘法不会，用 2.2 的话 +2EV 以上高光会死白，
-                    // 和真图差得太多，反而更"假"。
-                    //
-                    // 长按看原图时不叠（原图不该被彩色滤片影响），HDR 预览照叠。
                     val evDelta = exposureEv - renderedEv
                     val evFilter = remember(evDelta) {
                         if (kotlin.math.abs(evDelta) < 0.02f) null
@@ -3870,33 +4087,28 @@ fun SpektraScreen(
                             ColorFilter.colorMatrix(ColorMatrix().apply { setToScale(g, g, g, 1f) })
                         }
                     }
-                    // [r106] 空状态优先于一切：没有真照片时，台上那句"导入一张开始"
-                    // 比一张合成测试图诚实，也比一个转圈的进度条有用。
-                    // 测试帧本身照旧在后台渲（缩略图要它热身），只是不给它上台的机会。
-                    // 只有在"既没照片、也没报错"时才是空状态 —— 引擎失败要能看见，
-                    // 不能被一句"还没有照片"盖住（那会让故障看起来像没导入）。
                     val noPhoto = photoBmp == null && engineError == null && renderFail == null &&
                         pendingImport.value == null && pendingShare.value == null
                     when {
-                        noPhoto -> EmptyStage(
-                            onImport = onPickPhoto,
-                            onCamera = { showCamera = true },
-                        )
+                        noPhoto -> Box(
+                            Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                                // [第2轮裁定 F3] 空态卡顶边 = 胶囊底 + 4dp（舞台顶 + 48dp），
+                                // 高度按可见舞台自适应，不被浮起的控制台裁掉
+                                .offset(y = 48.dp)
+                                .layout { m, c ->
+                                    val h = (maxH.toPx() * (1f - layFrac.value) -
+                                        topSpacer.toPx() - 48.dp.toPx() - 8.dp.toPx())
+                                        .coerceAtLeast(96.dp.toPx()).roundToInt()
+                                    val p = m.measure(c.copy(minHeight = h, maxHeight = h))
+                                    layout(p.width, h) { p.place(0, 0) }
+                                },
+                        ) {
+                            EmptyStage(
+                                onImport = onPickPhoto,
+                                onCamera = { showCamera = true },
+                            )
+                        }
                         bmp != null -> {
-                            // [r109] 显影。
-                            //
-                            // 换一支胶片、改一次曝光，引擎要重冲负片（300–800ms），
-                            // 出来的新帧以前是**直接替换**上去的 —— 画面上唯一的信号
-                            // 是"内容变了"。用户读到的不是"冲好了"，而是"我刚才点的那
-                            // 一下生效了没有"。
-                            //
-                            // 现在新帧从 82% 亮度升到 100%，240ms。这个幅度刚好在
-                            // "能感觉到"和"像闪一下"之间：低于 10% 看不见，高于 25%
-                            // 会读成故障。它借用的是暗房里照片在显影盘里慢慢浮出来的
-                            // 那个节奏 —— 软件里最快能给出"正在变成成品"的比喻。
-                            //
-                            // key 用 previewBase 而不是 preview：拖影调滑杆时 preview
-                            // 每秒变 60 次（Layer2 实时），拿它做 key 画面会一直半暗。
                             val develop = remember { androidx.compose.animation.core.Animatable(1f) }
                             LaunchedEffect(previewBase, reduceMotion) {
                                 if (previewBase != null && !reduceMotion) {
@@ -3906,131 +4118,129 @@ fun SpektraScreen(
                                     develop.snapTo(1f)
                                 }
                             }
-                            // [r108] 照片不再直接 `fillMaxSize + ContentScale.Fit`。
-                            //
-                            // Fit 会把照片按比例缩进整个舞台、**再在舞台里居中**，看上去
-                            // 没问题，但它意味着"照片"这个概念在布局里根本不存在 ——
-                            // 存在的只是一个铺满舞台的 Image。于是没有任何东西可以把
-                            // 阴影、圆角、1px 边缘挂在"照片"身上。
-                            //
-                            // 现在按 Fit 的比例先算出照片的真实尺寸，再拿这个尺寸做一个
-                            // 真正的 Box：动画/手势作用在 Box 上，阴影和边缘也挂在 Box 上。
-                            // 这是"平面色块"和"一张搁在灯箱上的相纸"之间的全部差别。
+                            // 第 2 轮规格 §2.3：Fit 等比，左右 16dp，最大宽 352dp；
+                            // 超宽 65:24 由 Fit 自然垂直居中，留白是 stage 纯色 + 静态颗粒。
                             val lden = LocalDensity.current
-                            // [r109] 舞台内边距 + 相纸边。原来的 4 / 6 只是为了让照片
-                            // 不贴着边缘；现在照片外面还多了一圈纸边（左右上 1.5dp、
-                            // 下 5dp），可用空间必须先把这圈让出来，否则竖图会溢出舞台、
-                            // 被父布局裁掉底下那截白边 —— 看起来就是"相纸被切了一刀"。
-                            val padX = with(lden) { 5.5.dp.toPx() }
+                            val stageScreenW = with(lden) { prevW.toDp() } + 32.dp
+                            val padX = with(lden) { 16.dp.toPx() }
                             val padY = with(lden) { 8.dp.toPx() }
                             val availW = (prevW - padX * 2f).coerceAtLeast(1f)
                             val availH = (prevH - padY * 2f).coerceAtLeast(1f)
+                            val maxW = with(lden) { 352.dp.toPx() }
                             val fit = if (prevW > 0 && prevH > 0)
-                                minOf(availW / bmp.width.toFloat(), availH / bmp.height.toFloat())
+                                minOf(availW / bmp.width.toFloat(), availH / bmp.height.toFloat(), maxW / bmp.width.toFloat())
                             else 1f
-                            val dw = with(lden) { (bmp.width * fit).toDp() }
-                            val dh = with(lden) { (bmp.height * fit).toDp() }
-                            // [r109] 相纸边。
-                            //
-                            // 上一版照片外面是一圈 1dp、7% 白的"描边" —— 它的作用是
-                            // 把照片和背景分开，画完之后照片仍然是"一个矩形"。真正的
-                            // 相纸不是这样的：它有一圈**实的**纸边，而且**底部最厚**
-                            // （冲印裁切时下边留得最多，好拿、好写编号）。四边等宽读成
-                            // 贴图，1.5 / 1.5 / 1.5 / 5 才读成纸。
-                            //
-                            // 纸色用 #E7E1D4 而不是纯白：纯白在暖炭黑上会像一块发光的
-                            // 屏幕，暖白才像纸。圆角收到 2dp —— 相纸的角几乎是尖的。
-                            //
-                            // [r111] 相纸边整个删掉了。
-                            //
-                            // 上一代给照片套了一圈暖白纸边（短边的 2.8%），理由是"让它读成
-                            // 纸而不是贴图"。它成立 —— 但那是**上一代语言**里的做法：上一代
-                            // 用圆角、纸色、暖光来暗示"这是一张实体物"。这一代没有圆角、
-                            // 没有色温、也没有影子，再套一圈纸边就自相矛盾了。
-                            //
-                            // 换成**四角裁切标记**（crop marks）：四条 1px 的 L 形短线，画在
-                            // 照片四角外侧 6dp 处。它不是装饰 —— 它交代了画幅的边界，而边界
-                            // 恰恰是胶片模拟器里最重要的一件事（你选的是 6×6 还是 135，全在
-                            // 这个框上）。原纸边做到的"这是一张照片"，裁切标记用两笔就做到了。
-                            // [r114] 照片 = 一张浮在黑色台面上的实体。
-                            //
-                            // 三样东西让它成立：圆角、投影、边缘受光（受光由外层
-                            // CropMarks 画）。放大看图时圆角按 1/scale 反向收缩 ——
-                            // 否则双击放大到 3×，10dp 的角会变成 30dp，照片读起来
-                            // 像一张圆角贴纸。
-                            val photoR = (PHOTO_RADIUS.value / scaleAnim.value.coerceAtLeast(1f)).dp
+                            val dwPx = bmp.width * fit
+                            val dhPx = bmp.height * fit
+                            val dw = with(lden) { dwPx.toDp() }
+                            val dh = with(lden) { dhPx.toDp() }
+                            // [第 12 轮] 舞台预览去掉四周模拟片边（夜/日一致），
+                            // 照片本身 Fit 居中、左右对称；导出片边仍由片边开关独立控制。
+                            val frameT = 0.dp
                             Box(
-                                Modifier.size(dw, dh)
-                                    .graphicsLayer {
-                                        // [r118] 面板上来时，照片**往后退**。
-                                        //
-                                        // 上一代面板只是一块盖上去的板：它升起来，照片
-                                        // 一动不动，于是两者读成"同一个平面上的两层贴纸"。
-                                        // iOS 的 sheet 之所以有层次，是因为它把下面的内容
-                                        // 推远了 —— 缩小、上移、压暗，三样同时发生。
-                                        //
-                                        // 这里用面板高度算一个 0~1 的 push：peek 档是 0，
-                                        // 全开档是 1。缩小 6%、上移 10dp、压暗到 72%——
-                                        // 幅度必须小，大了就变成"整个界面在动"，反而廉价。
-                                        val push = ((sheetFrac.value - peekFrac) /
-                                            (fullFrac - peekFrac).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
-                                        val shrink = 1f - push * 0.06f
-                                        scaleX = scaleAnim.value * shrink
-                                        scaleY = scaleAnim.value * shrink
+                                Modifier.size(dw, dh).graphicsLayer {
+                                    // [第 11 轮] 无极拖任意停靠位都按「可见舞台」严格居中：
+                                    // 舞台顶 = 顶栏下沿 + 8dp，底 = 控制台上沿；不使用 stageRect 的
+                                    // 固定胶囊行假设，缩放与平移同用这一对几何边界。
+                                    val stageTop = topSpacer + 8.dp
+                                    val stageBottom = maxH * (1f - sheetFrac.value)
+                                    val stageCenter = (stageTop + stageBottom) / 2f
+                                    val targetW = (prevW.toDp() - 32.dp).coerceAtLeast(1.dp)
+                                    val targetH = (stageBottom - stageTop - 8.dp).coerceAtLeast(48.dp)
+                                    with(lden) {
+                                        val tw = targetW.toPx()
+                                        val th = targetH.toPx()
+                                        val outerWPx = dwPx + frameT.toPx() * 2f
+                                        val outerHPx = dhPx + frameT.toPx() * 2f
+                                        val stageFit = minOf(tw / outerWPx.coerceAtLeast(1f),
+                                            th / outerHPx.coerceAtLeast(1f), 1f).coerceAtLeast(0.1f)
+                                        val s = scaleAnim.value * stageFit
+                                        scaleX = s; scaleY = s
                                         translationX = panAnim.value.x
-                                        translationY = panAnim.value.y - push * 10.dp.toPx()
-                                        // [r125] 压暗 0.28 → 0.07。
-                                        // 面板默认是半开档，push 常驻 > 0 —— 上一版
-                                        // 等于给照片**常态**盖了 28% 的黑，用户看到的
-                                        // "预览上蒙了一层薄雾、不通透"就是它。
-                                        // "退后"交给缩小和上移就够了：压暗只要一点点
-                                        // 层次暗示（7%），再多就是在改照片的颜色。
-                                        alpha = 1f - push * 0.07f
+                                        val curCenterY = topSpacer.toPx() +
+                                            (maxH.toPx() - topSpacer.toPx()) / 2f
+                                        translationY = panAnim.value.y +
+                                            (stageCenter.toPx() - curCenterY)
                                     }
-                                    .shadow(elevation = 28.dp, shape = RoundedCornerShape(photoR),
-                                        clip = false, ambientColor = Color.Black, spotColor = Color.Black)
-                                    .clip(RoundedCornerShape(photoR)),
+                                },
                             ) {
-                                Image(bmp.asImageBitmap(), "预览", Modifier.fillMaxSize()
-                                    .graphicsLayer {
-                                        alpha = develop.value
-                                        // 调色板实时预览复用了同一张底片位图（像素原地改写）：
-                                        // 读一下版本号，让这一层随每帧失效重画。
-                                        if (fotuPreviewRev >= 0) Unit
-                                    }
-                                    .pointerInput(engineKind, fotuCfg.selOn) {
-                                        if (engineKind == EngineKind.FOTU && fotuCfg.selOn) {
-                                            detectTapGestures { p ->
-                                                if (size.width > 0 && size.height > 0) {
-                                                    fotuCfg = fotuCfg.copy(
-                                                        selU = (p.x / size.width).coerceIn(0f, 1f),
-                                                        selV = (p.y / size.height).coerceIn(0f, 1f),
-                                                    )
-                                                    fotuCommit()
+                                Box(Modifier.size(dw, dh)) {
+                                    Image(bmp.asImageBitmap(), "预览", Modifier.fillMaxSize()
+                                        .graphicsLayer { alpha = develop.value }
+                                        .pointerInput(
+                                            engineKind, fotuCfg.selOn,
+                                            ossState.depthBokeh, ossState.depthTapFocus, showOriginal,
+                                        ) {
+                                            val fotuPick = engineKind == EngineKind.FOTU && fotuCfg.selOn
+                                            val focusPick = !fotuPick && ossState.depthBokeh &&
+                                                ossState.depthTapFocus && !showOriginal
+                                            if (fotuPick) {
+                                                detectTapGestures { p ->
+                                                    if (size.width > 0 && size.height > 0) {
+                                                        fotuCfg = fotuCfg.copy(
+                                                            selU = (p.x / size.width).coerceIn(0f, 1f),
+                                                            selV = (p.y / size.height).coerceIn(0f, 1f),
+                                                        )
+                                                        fotuCommit()
+                                                    }
+                                                }
+                                            } else if (focusPick) {
+                                                awaitEachGesture {
+                                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                                    if (size.width > 0 && size.height > 0) {
+                                                        val prevU = ossState.depthFocusX
+                                                        val prevV = ossState.depthFocusY
+                                                        val downAt = System.currentTimeMillis()
+                                                        val slop = 8.dp.toPx()
+                                                        var moved = false
+                                                        var last = down.position
+                                                        setDepthFocus(down.position.x / size.width, down.position.y / size.height, false)
+                                                        while (true) {
+                                                            val ev = awaitPointerEvent()
+                                                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                                            if (c.positionChanged()) {
+                                                                last = c.position
+                                                                if ((last - down.position).getDistance() > slop) {
+                                                                    moved = true
+                                                                    c.consume()
+                                                                    setDepthFocus(last.x / size.width, last.y / size.height, false)
+                                                                }
+                                                            }
+                                                            if (!c.pressed) break
+                                                        }
+                                                        val longHold = !moved && System.currentTimeMillis() - downAt > 400L
+                                                        if (longHold) {
+                                                            setDepthFocus(prevU, prevV, false)
+                                                        } else {
+                                                            setDepthFocus(last.x / size.width, last.y / size.height, true)
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
-                                    },
-                                    contentScale = ContentScale.FillBounds,
-                                    colorFilter = if (showOriginal) null else evFilter)
+                                        },
+                                        contentScale = ContentScale.FillBounds,
+                                        colorFilter = if (showOriginal) null else evFilter)
+                                    if (ossState.depthBokeh && ossState.depthTapFocus && !showOriginal) {
+                                        // 组合期不读 sheetFrac，保证拖动零重组；准星按手势缩放反补
+                                        DepthFocusReticle(
+                                            u = ossState.depthFocusX,
+                                            v = ossState.depthFocusY,
+                                            invScale = 1f / scaleAnim.value.coerceAtLeast(0.5f),
+                                            busy = depthFocusBusy,
+                                            reduceMotion = reduceMotion,
+                                            modifier = Modifier.matchParentSize(),
+                                        )
+                                    }
+                                }
                             }
-                            // 裁切标记画在照片的**外层**（不跟着缩放，固定贴住舞台上的照片框）。
-                            // 一旦放大看图，它就淡出：那时照片已经铺满舞台，标记会
-                            // 落在画面中间，变成四个白色的直角 —— 那不是"标记"，是脏点。
-                            CropMarks(dw, dh, alpha = (1f - (scaleAnim.value - 1f) * 5f).coerceIn(0f, 1f))
                         }
                         engineError != null -> Text(engineError ?: "", color = Dv.red, fontSize = 11.sp,
                             modifier = Modifier.padding(16.dp))
-                        // 失败要说出来：没有这一支，引擎返回空帧时这里就是一个永远不停的圈，
-                        // 用户只能得出"卡住了"的结论（数字中间片以前正是这样）。
                         renderFail != null -> Text(renderFail ?: "", color = Dv.red, fontSize = 11.sp,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             modifier = Modifier.padding(24.dp))
                         else -> CircularProgressIndicator(color = Dv.accent, strokeWidth = 2.dp)
                     }
-                    // 失败必须能看见 —— 即使上一帧还挂在屏幕上。旧行为是"bmp 非空就不显示
-                    // 错误"，于是渲染失败只表现为"画面不动了"：开数字中间片后切相纸没反应，
-                    // 看起来像功能没生效，实际是整帧都失败了。这条浮层把引擎原话摆出来。
                     if (renderFail != null && bmp != null) {
                         Box(
                             Modifier.align(Alignment.TopCenter).padding(top = 10.dp, start = 12.dp, end = 12.dp)
@@ -4042,16 +4252,30 @@ fun SpektraScreen(
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                         }
                     }
-                    // 长按看原图：玻璃小标签（90ms 淡入 / 140ms 淡出，出得比进得快是 iOS 惯例）
+                    if (ossState.depthBokeh && ossState.depthTapFocus &&
+                        (depthFocusBusy || depthFocusReadout != null)
+                    ) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = true,
+                            modifier = Modifier.align(Alignment.TopCenter).padding(
+                                top = 8.dp, start = 16.dp, end = 16.dp,
+                            ),
+                            enter = fadeIn(Motion.enter(Motion.QUICK)) +
+                                slideInVertically(Motion.settle()) { -it / 2 },
+                            exit = fadeOut(Motion.exit(Motion.QUICK)),
+                        ) {
+                            StatusPill(
+                                if (depthFocusBusy) "正在分析所选物体深度…"
+                                else depthFocusReadout ?: "",
+                                warn = false,
+                            )
+                        }
+                    }
                     androidx.compose.animation.AnimatedVisibility(
                         visible = showOriginal && photoBmp != null,
                         modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
                         enter = fadeIn(tween(90)), exit = fadeOut(tween(140)),
                     ) {
-                        // [r121] 原来这里是一块黑 55% 的底 + `Dv.label1` —— 翻亮之后
-                        // label1 是近黑，黑底黑字直接看不见（真机上读成一个空药丸）。
-                        // [r123] 0.86 → 0.62 的玻璃：长按看原图时它压着画面，越实越像
-                        // 一张贴上去的标签。
                         Row(Modifier.clip(CircleShape)
                             .glass(radius = Dv.rChip, fill = Dv.panelRaised.copy(alpha = 0.94f),
                                 rimTop = 0.85f, rimBottom = 0.10f, topHaze = 0.30f)
@@ -4063,28 +4287,12 @@ fun SpektraScreen(
                                 fontWeight = FontWeight.Medium)
                         }
                     }
-                    // [r126] HDR 开关从照片右上角挪到暗房头部的「已导出胶片」旁边。
-                    // 照片上那枚 22dp 药丸不管是关是开都压着画面右上角；放在头部后，
-                    // 它和「翻看 / 导出」排成一行，照片本身不再放任何常驻控件。
-                    // 真 HDR / SDR 模拟的判定与窗口模式副作用仍由下面那条 LaunchedEffect 管。
-                    // 状态提示：悬在画面底部（不再占一行布局高度，界面不会因为一句话上下跳）
-                    // [r100] 原来是 `status?.let { AnimatedVisibility(visible = true) }` ——
-                    // visible 是常量 true，进场动画从不播；而 `status` 变 null 时整个
-                    // AnimatedVisibility 被直接摘掉，退场也没有。于是这句话"啪"地出现、
-                    // "啪"地消失。改成按 status != null 控制可见性，并把最后一句缓存住，
-                    // 退场那 160ms 里还有东西可画。
                     val lastStatus = remember { mutableStateOf<String?>(null) }
                     if (status != null) lastStatus.value = status
                     androidx.compose.animation.AnimatedVisibility(
                         visible = status != null,
                         modifier = Modifier.align(Alignment.BottomCenter)
-                            // r148.3：长句（"该片幅下边码文字会让引擎卡住…"）原来会一路
-                            // 顶到屏幕两边，左右各留 20dp 才像一条"提示"而不是一条横幅。
                             .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
-                        // [r108] 只淡入太"轻"了：一句提示从 0 到 1 地浮出来，像图层透明度
-                        // 在动，不像一个东西出现。补上 6dp 的上浮和 0.94→1 的缩放 ——
-                        // 三个通道一起给，"出现"才读得出来。退场仍然只有淡出（注意力
-                        // 已经移开了，再演一遍没人看）。
                         enter = fadeIn(Motion.enter(Motion.QUICK)) +
                             slideInVertically(Motion.settle()) { it / 2 } +
                             scaleIn(Motion.settle(), initialScale = 0.94f),
@@ -4094,499 +4302,365 @@ fun SpektraScreen(
                             StatusPill(s, warn = s.contains("失败") || s.contains("卡死") || s.contains("未完成"))
                         }
                     }
+                    // [第 10 轮] 对焦胶囊从舞台移到控制台头（46×26dp 中性芯片），
+                    // 舞台不再被任何悬浮控件占据，照片居中、上方空白消除。
                 }
-                // 预留给控制台的高度（控制台绝对定位浮在上面，画面不会被它挡住）。
-                // [r123] 用 layFrac：拖面板的时候这一截不动，舞台因此不会跟着抖。
-                // [r124] 改在**布局期**读 layFrac，和面板高度同一套做法。
-                Spacer(Modifier.layout { m, c ->
-                    val h = (maxH.toPx() * layFrac.value - Dv.Space.float.toPx())
-                        .coerceAtLeast(90.dp.toPx()).roundToInt()
-                    val p = m.measure(c.copy(minHeight = h, maxHeight = h))
-                    layout(p.width, h) { p.place(0, 0) }
-                })
             }
-
-            // ---------- 顶栏（r123：画在舞台**之后**） ----------
-            //
-            // 用户把照片放到 2× 以上时，照片会顶到顶栏那一块 —— 上一版照片是
-            // 后画的，于是它**盖住**了玻璃胶囊，看起来像胶囊被照片吃掉了一角。
-            //
-            // 玻璃在这个界面里的位置关系只有一种是对的：**玻璃永远在最上面，
-            // 照片从它下面穿过去**。所以顶栏从 Column 里搬出来，放到最后画。
-            // 代价是它得自己占位（Column 里那个 Spacer），这一点也和"浮层"
-            // 的语义一致 —— 浮层不参与布局。
-            Box(Modifier.align(Alignment.TopCenter).onSizeChanged { topH = it.height }) {
+            // ---------- 顶栏（画在舞台之后，保证玻璃永远在最上面） ----------
+            Box(
+                Modifier.align(Alignment.TopCenter)
+                    .onSizeChanged { topH = it.height },
+            ) {
                 TopBar(
                     liquid = liquidSrc,
                     onCamera = { showCamera = true },
                     onPickPhoto = onPickPhoto,
                     onGallery = { showGallery = true },
-                    // [r106] 诊断日志从顶栏挪进「更多」。它是开发工具，不该和"导入/相册"
-                    // 这种每张照片都要用的入口并排站 —— 顶栏少一个图标，主路径就清楚一分。
-                    // 那条"顺手量一次色相"的逻辑原样搬进动作表（点诊断时才跑）。
                     onMore = { showMore = true },
+                    focusOn = ossState.depthTapFocus,
+                    onFocus = {
+                        val on = !ossState.depthTapFocus
+                        val next = if (on) ossState.copy(depthTapFocus = true, depthBokeh = true)
+                        else ossState.copy(depthTapFocus = false)
+                        onOssChange(next)
+                        OssPrefs.save(ctx, next)
+                        if (on) {
+                            val hintAt = System.currentTimeMillis()
+                            depthFocusHintAt = hintAt
+                            depthFocusReadout = "点选照片上的物体定焦点"
+                            ossScope.launch {
+                                delay(3400)
+                                if (depthFocusHintAt == hintAt) depthFocusReadout = null
+                            }
+                        }
+                    },
                 )
             }
 
-            // ---------- 暗房控制台（r114：浮起来的玻璃面板） ----------
-            //
-            // 四代以来这块面板一直是"贴边通栏"，只改过它的顶边：渐变 → 硬线 →
-            // 硬线 + 内阴影。三种做法都在处理同一个病 —— **面板和屏幕是同一块面**，
-            // 所以它们之间必须有条明确的界线，而任何界线（渐变、发丝线、内阴影）
-            // 都是人造的。
-            //
-            // 这一代不画界线了：面板**离开**屏幕边缘。左右各 8dp、底边 8dp，
-            // 四周 28dp 圆角，外投影。照片从缝隙里继续往下延伸 —— 面板变成一张
-            // 浮在照片上的卡片，界线由"这里有一条缝"自然交代。
-            //
-            // 这一步同时解决了字压在照片上的老问题：面板是不透明的玻璃（0.97），
-            // 片名和页签永远有底。而因为它浮着，照片反而显得更大了。
-            Column(
+            // ---------- 暗房控制台（第 2 轮：实底面板 + 固定三档） ----------
+            // [第 9 轮 P0-2] 内容下拉不再带动控制台换档：此前 sheetNested 在内容滚到顶后
+            // 把剩余下拉量转给 dragSheet，采集时一次「回到内容顶」的滑动就会把默认档
+            // （HALF 0.46 → yT=1806）拖到 PEEK 与 HALF 之间（yT≈2456），把滑条与铭牌
+            // 裁在底缘圆角里。停靠档现在只由片名/把手区的显式竖直拖动改变，正文滚动
+            // 永远不改变控制台高度。
+            Box(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(start = Dv.Space.float, end = Dv.Space.float, bottom = Dv.Space.float)
-                    // [r123.2] 高度改成**布局期**读 sheetFrac，取代 `.height(sheetH)`。
-                    //
-                    // 同一个数字，读的位置决定了代价：写在组合里 → 每帧重组整屏；
-                    // 写在 measure 里 → 只有布局失效，重组一次都不发生。拖动时
-                    // 面板是 120Hz 连续变的，这一下就是"跟手 / 不跟手"的分界。
-                    //
-                    // 90dp 下限保留：再矮连把手和片名都放不下。
+                    // 高度在 measure 期读 sheetFrac，拖动零重组
                     .layout { measurable, c ->
                         val gap = Dv.Space.float.toPx()
-                        // [r148.1] 无片时不再把面板压到 34%。
-                        //
-                        // 34% 是为了给空状态的入口让位置，但它同时把面板自己的内容
-                        // 挤没了 —— 片库只剩一行被切断的分组标题，看起来像坏了。
-                        // 现在面板照常按档位走；空状态改为**按舞台可用高度自适应**
-                        // （见 Chrome.kt EmptyStage），按钮不会再被面板切掉。
-                        val frac = sheetFrac.value
-                        val h = (maxH.toPx() * frac - gap)
+                        val h = (maxH.toPx() * sheetFrac.value - gap)
                             .coerceAtLeast(90.dp.toPx()).roundToInt()
                         val placeable = measurable.measure(c.copy(minHeight = h, maxHeight = h))
                         layout(placeable.width, h) { placeable.place(0, 0) }
                     }
-                    .shadow(elevation = 22.dp, shape = RoundedCornerShape(Dv.rSheet), clip = false,
-                        ambientColor = Color.Black, spotColor = Color.Black)
-                    // [r115] 画出来的玻璃 → 真的玻璃。
-                    // 上一代这块面是不透明的 0.975 深灰：它"看起来"有厚度，但
-                    // 玻璃里什么都没有。现在它从背景源里取自己背后那一块，
-                    // 模糊 34dp、沿 28dp 圆角折射 12dp —— 拖动照片时，面板里
-                    // 的光会跟着走，这才是玻璃。
-                    .clip(RoundedCornerShape(Dv.rSheet))
-                    // [r118] tint 从 0.26 降到 0.15。
-                    //
-                    // 这三个数（tint / 底衬压暗 / 折射位移）是相乘关系：
-                    // 0.26 的黑压在已经压暗 0.78 的底衬上，玻璃里的内容
-                    // 只剩约 8% 亮度 —— 那已经接近"看不出来"了，而折射
-                    // 恰恰需要**看得见内容**才成立。现在的链路是：
-                    // 底衬边界 0.78 / 屏幕边缘 0.22，玻璃再压 0.15，
-                    // 面板区域的净亮度约 45%，照片的结构还在。
-                    // 品类标准 · 精细版（r149）：控制台是一张**实色石墨面板**。
-                    // 原先 0.24 白的液态玻璃在暗世界下变成一块中灰板，占了半屏，
-                    // 整屏观感都被它抬亮；而折射里的照片结构反而看不清。
-                    // 现在厚度交给一处 1dp 亮沿 + 外投影，内容自己读得清。
-                    .background(Dv.panel)
-                    // r171.9.50：颗粒底提到主面板容器，头部（片名/片幅/相纸/导出）与内容区
-                    // 共用一张连续噪声，不再有"头平涂、身颗粒"的突兀接缝。
-                    .fpGrainUnder(0.075f, 2.5f, dark = !DvTheme.night.value)
-                    .border(1.dp, Dv.Edge.idle, RoundedCornerShape(Dv.rSheet))
                     .clipToBounds()
             ) {
-                // 冲洗进度：一条 3dp 胶囊，压在面板顶部内侧（不占布局、不抢注意力）
-                if (busy) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 6.dp)
-                        .height(3.dp).clip(CircleShape)
-                        .background(Dv.Surface.raised)) {
-                        Box(Modifier.fillMaxWidth(washFrac.coerceIn(0f, 1f)).fillMaxHeight()
-                            .clip(CircleShape).background(Dv.accent))
-                    }
-                }
-                // 拖拽把手（28dp 热区，点一下在半开/收起之间切换）
-                Box(
-                    Modifier.fillMaxWidth().height(32.dp)
-                        .pointerInput(Unit) {
-                            detectVerticalDragGestures(
-                                // [r123] 拖动期间关掉折射 shader：面板高度每帧都在变，
-                                // shader 的 size uniform 就每帧都要重建一条 RenderEffect，
-                                // 那是"玻璃里的内容在闪"的直接来源（见 Liquid.dragging）。
-                                onDragStart = {
-                                    sheetHint = false; sheetVt.resetTracking()
-                                    Liquid.dragging = true
-                                },
-                                onDragEnd = {
-                                    Liquid.dragging = false
-                                    settleSheet(sheetVt.calculateVelocity().y)
-                                },
-                                onDragCancel = {
-                                    Liquid.dragging = false
-                                    settleSheet(0f)
-                                },
-                            ) { change, dy ->
-                                change.consume()
-                                sheetVt.addPosition(change.uptimeMillis, change.position)
-                                dragSheet(dy)
-                            }
-                        }
-                        .iosTap(pressDim = 0.7f) { toggleSheet() },
-                    contentAlignment = Alignment.Center,
-                ) { SheetGrabber(active = sheetHint || busy) }
-
-                // 片名 / 工具 / 导出
-                //
-                // [r109] 46 → 54dp。片名换成衬线（与面板里的数据字体对立，刊物感就出在
-                // 这一处对比上），下面那行从一整句"相纸名 · EV"换成三格参数条 ——
-                // 一句话读起来是一个整体，分栏读起来是三个读数。高度不够就得挤，
-                // 挤出来的字距和行距全是"差一点"，那正是"粗糙"的味道。
-                // [r136.1] 片名拆两行：**主名大、后缀小**。
-                //
-                // 打包宋体之后发现的问题：宋体比无衬线宽，"Portra 800 · Push 1 增感"
-                // 在 26sp 下连 "· P…" 都放不下 —— 省略号切在英文中间，比截断更难看，
-                // 而那半截中文（"增感 / 自然色 / 鲜艳"）恰恰是区分同型号不同乳剂
-                // 的唯一线索。所以按 " · " 拆开：主名占大字号那一行，后缀降到
-                // 12.5sp 跟在下面 —— 它本来就是注释性的，不该和片名抢位置。
-                //
-                // 收起态（collapsed）不显示后缀：那时面板只有 90dp，多一行就溢出。
-                // 冲洗中也不显示：那一路的第二行要让给进度。
+                SkinConsoleSurface(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxWidth()) {
+                // 控制台头：高 64dp（56dp 装不下 26sp 片名 + 12.5sp 后缀 + 11sp 副行）
+                // 左：片名 serif 26sp Normal + 12.5sp serif 后缀 + 副行 11sp label3/tnum
+                // 右：撤销 / 重做（36dp 热区）+ 导出圆键 44dp amberKey 三态
                 val fullName = labelOf(filmVariant)
                 val nameDot = fullName.indexOf(" · ")
                 val mainName = if (nameDot > 0) fullName.substring(0, nameDot) else fullName
                 val subName = if (nameDot > 0) fullName.substring(nameDot + 3) else ""
                 val showSub = subName.isNotEmpty() && !collapsed && !busy
+                val canUndoNow = if (engineKind == EngineKind.FOTU) fotuUndoStack.size >= 2 else canUndo
+                val canRedoNow = if (engineKind == EngineKind.FOTU) fotuRedoStack.isNotEmpty() else canRedo
+                // [第 6 轮 P0-1] 片名宽度受滚花鼓轴左缘约束：console_top 1440px 中鼓轴始于 x≈492px
+                // （≈0.3417×屏宽），扣左 16dp 与 8dp 呼吸；单行自动缩字号，保证任意片名不越过鼓轴。
+                val titleMaxW = (LocalConfiguration.current.screenWidthDp.dp * 0.335f - 24.dp)
+                    .coerceAtLeast(80.dp)
+                // [第 6 轮 P0-1] 片名宽度受滚花鼓轴左缘约束：console_top 1440px 中鼓轴始于
+                // x≈492px，扣左 16dp 与 8dp 呼吸。0.72 系数补偿衬线字形相对默认度量的额外字宽，
+                // 保证 Royal Gold 200 / Kodak Elite Chrome Extra Color 100 等长名单行不越界、不省略。
+                val titleDensity = LocalDensity.current
+                val titleMeasurer = rememberTextMeasurer()
+                val titleMaxPx = with(titleDensity) { titleMaxW.toPx() }
+                val titleNaturalW = titleMeasurer.measure(
+                    AnnotatedString(mainName),
+                    style = TextStyle(fontFamily = Dv.serif, fontWeight = FontWeight.Normal,
+                        letterSpacing = 0.1.sp, fontSize = Dv.Type.page.sp),
+                    maxLines = 1,
+                ).size.width
+                val titleFontSize = (Dv.Type.page *
+                    (titleMaxPx * 0.72f / titleNaturalW.coerceAtLeast(1).toFloat()))
+                    .coerceIn(11f, Dv.Type.page).sp
+                // [第 10 轮] 以「胶片 / 调色 / 冲洗 / 出片」为界，页签以上除导出键外
+                // 整条控制台头（片名 + 空白 + 对焦 + 撤销 / 重做）都可按住上下拖动换档。
+                val dragHeader = Modifier.pointerInput(Unit) {
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            sheetHint = false; sheetVt.resetTracking()
+                        },
+                        onDragEnd = { settleSheet(sheetVt.calculateVelocity().y) },
+                        onDragCancel = { settleSheet(0f) },
+                    ) { change, dy ->
+                        change.consume()
+                        sheetVt.addPosition(change.uptimeMillis, change.position)
+                        dragSheet(dy)
+                    }
+                }
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 70.dp)
-                        .padding(start = Dv.Space.gutter, end = 10.dp),
+                    Modifier.fillMaxWidth().height(74.dp)
+                        .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Row(
+                        Modifier.weight(1f).height(64.dp).then(dragHeader),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                     Column(
-                        Modifier.weight(1f)
-                            // 片名区也可以拖（它不是按钮，不会和点击冲突）
-                            .pointerInput(Unit) {
-                                detectVerticalDragGestures(
-                                    onDragStart = {
-                                        sheetHint = false; sheetVt.resetTracking()
-                                        Liquid.dragging = true
-                                    },
-                                    onDragEnd = {
-                                        Liquid.dragging = false
-                                        settleSheet(sheetVt.calculateVelocity().y)
-                                    },
-                                    onDragCancel = {
-                                        Liquid.dragging = false
-                                        settleSheet(0f)
-                                    },
-                                ) { change, dy ->
-                                    change.consume()
-                                    sheetVt.addPosition(change.uptimeMillis, change.position)
-                                    dragSheet(dy)
-                                }
+                        Modifier.width(titleMaxW)
+                            // 点击片名（未被拖动消费）→ 切到「胶片」页并定位当前卡
+                            .clickable(remember { MutableInteractionSource() }, indication = null) {
+                                tab = 0
+                                if (section != 0) { section = 0; thumbReq++ }
+                                Haptics.tick(ctx)
                             }
                     ) {
                         Text(
                             mainName,
                             color = Dv.label1,
-                            // [r113] 20sp / 600 —— 面板的"标题"。上一代是 15sp / 500，
-                            // 和一个参数行的标题一样大，于是"这是哪支胶片"和"颗粒是 1.2×"
-                            // 在视觉上是同一等级。这一代片名就是这一块表的表头。
-                            //
-                            // [r136] 补上衬线。r109 的注释当时就写着"片名换成衬线
-                            // （与面板里的数据字体对立，刊物感就出在这一处对比上）"，
-                            // 但那一轮只改了字号和字重，fontFamily 一直没设 —— 这条
-                            // 设计意图悬了 27 个版本，片名和参数名读起来是同一个声音。
-                            // 现在三种字体各管一件事：衬线=片名，无衬线=参数名，
-                            // 等宽=读数。字距从 0.2 收到 0.1：衬线自带收放，再加
-                            // 字距会散。
-                            fontSize = Dv.Type.page.sp, fontFamily = Dv.serif,
-                            // [r137] 字体换成朱雀仿宋之后，这里必须是 Normal。
-                            // 仿宋只有一个字重，写 SemiBold 会触发系统合成假粗 ——
-                            // 它是把字形横向撑粗，而仿宋的辨识度全在"横细竖略粗"的
-                            // 那点对比上，撑粗之后横竖一样粗，等于把唯一的特色抹掉，
-                            // 还糊成一坨。气势靠字号和留白给，不靠字重。
+                            fontSize = titleFontSize, fontFamily = Dv.serif,
                             fontWeight = FontWeight.Normal,
                             letterSpacing = 0.1.sp, maxLines = 1,
                             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         )
                         if (showSub) {
-                            Spacer(Modifier.height(3.dp))
                             Text(
                                 subName,
                                 color = Dv.label2,
                                 fontSize = 12.5.sp, fontFamily = Dv.serif,
-                                // 后缀同样不吃假粗：小字号的伪粗体会把笔画并成黑块。
                                 fontWeight = FontWeight.Normal,
                                 letterSpacing = 0.2.sp, maxLines = 1,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             )
-                            Spacer(Modifier.height(4.dp))
-                        } else {
-                            Spacer(Modifier.height(5.dp))
                         }
+                        Spacer(Modifier.height(if (showSub) 2.dp else 4.dp))
                         if (busy) {
                             Text(
                                 "冲洗中 · ${progress.firstOrNull { it.active }?.label ?: "准备"}",
                                 color = Dv.orangeLight, fontSize = 11.sp, maxLines = 1,
                             )
                         } else {
-                            ParamStrip(
-                                listOf(
-                                    "片幅" to FORMATS.getOrElse(formatIdx) { "" }.substringBefore(' '),
-                                    (if (effectiveScan) "直扫" else "相纸") to
-                                        (if (effectiveScan) "底片" else shortLabelOf(printVariant)),
-                                    "EV" to "%+.2f".format(exposureEv),
-                                )
+                            // [第 7 轮 §1] 副行三段（片幅 / 相纸 / EV）必须全部落在鼓轴左侧的
+                            // titleMaxW 内；按真实排版逐档缩字号，不省略、不换行、不撞鼓轴。
+                            val stripItems = listOf(
+                                "片幅" to FORMATS.getOrElse(formatIdx) { "" }.substringBefore(' '),
+                                (if (effectiveScan) "直扫" else "相纸") to
+                                    (if (effectiveScan) "底片" else shortLabelOf(printVariant)),
+                                "EV" to "%+.2f".format(exposureEv),
                             )
+                            androidx.compose.ui.layout.SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+                                val maxW = titleMaxPx.toInt()
+                                fun stripAt(sp: Float) = subcompose("strip_$sp") {
+                                    ParamStrip(stripItems, fontSp = sp, separatorGap = 3.dp)
+                                }.first().measure(androidx.compose.ui.unit.Constraints())
+                                var sp = 10.5f
+                                var pl = stripAt(sp)
+                                while (pl.width > maxW && sp > 8.0f) {
+                                    sp -= 0.25f
+                                    pl = stripAt(sp)
+                                }
+                                layout(maxW, pl.height) { pl.place(0, 0) }
+                            }
                         }
                     }
-                    // [r50] 已导出胶片：一枚片条图标。放在最左边 —— 它是"翻看"，不是"改动"。
-                    //
-                    // [r106] 「重置参数」从这里移进「更多」。原因是一个**符号冲突**：
-                    // 头部这枚 ↺ 是"恢复默认参数"（清空全部调整、不可逆、要二次确认），
-                    // 而页签右边那两枚 ↺ 是"撤销一步 / 重做一步" —— 同一个符号、同一屏、
-                    // 完全不同的代价。现在头部只留「翻看 / 导出」，↺ 只剩撤销一个语义。
-                    //
-                    // [r112] 再删一枚：这里的「更多」和顶栏右上角那枚「更多」打开的是**同一张
-                    // 表**。同一个动作在同一屏里有两个入口，用户不会觉得方便，只会觉得没排过。
-                    // 顶栏那枚是全局菜单（和导入、相册并列），留着；这一枚删掉，把宽度还给导出。
-                    DvIconButton(Glyph.Roll, "已导出胶片", box = 40.dp, glyphSize = 19.dp,
-                        tint = Dv.label2, onClick = { showExports = true })
-                    Spacer(Modifier.width(4.dp))
-                    // [r127] 上一版用 DvChip（14dp 横内边距 / 9dp 竖内边距，
-                    // "HDR 模拟"四个字）实际宽 ~96dp、高 32dp，把片名和导出
-                    // 挤到换行。这里改成一枚 22dp 高的紧凑药丸：只写 HDR，
-                    // 状态交给左侧的小点和字重 —— 开 = 深点 + 半粗，关 = 灰点。
-                    // 内容描述仍是"HDR 模拟"，无障碍和以前一致。
-                    // [r148.2] HDR 从"玻璃药丸"改成**一枚指示灯键**。
-                    //
-                    // 原来这颗自带 glassBead 的四层体积，尺寸又是全头部最小
-                    // 的 —— 一颗小玻璃珠夹在片名和导出之间，用户说"HDR 的
-                    // 开关很突兀"。它本来就是一个**开关的状态**，不是按钮：
-                    // 开 = 琥珀点 + 琥珀字 + 14% 淡底，关 = 灰点 + 灰字 + 无底。
+                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(6.dp))
+                    // [第 11 轮] 对焦入口已移至顶栏相机按钮左侧，控制台头只留撤销/重做
+                    // 撤销 / 重做：36dp 热区，label2 刻印图标
                     Box(
-                        Modifier.padding(end = 2.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(if (previewHdr) Dv.accent.copy(alpha = 0.14f) else Color.Transparent)
-                            .iosTap(pressScale = 0.94f, pressDim = 0.85f, haptic = true) {
-                                if (session != 0L) previewHdr = !previewHdr
-                            }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                            .semantics { contentDescription = "HDR 模拟" },
+                        Modifier.size(36.dp)
+                            .semantics { contentDescription = "撤销" }
+                            .iosTap(enabled = canUndoNow, pressDim = 0.55f, haptic = true) {
+                                if (engineKind == EngineKind.FOTU) fotuUndoOnce() else undoOnce()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(4.dp).clip(CircleShape)
-                                .background(if (previewHdr) Dv.accent else Dv.label4))
-                            Spacer(Modifier.width(4.dp))
-                            Text("HDR",
-                                color = if (previewHdr) Dv.accent else Dv.label3,
-                                fontSize = 10.5.sp,
-                                fontWeight = if (previewHdr) FontWeight.SemiBold else FontWeight.Medium)
+                        GlyphIcon(Glyph.Undo,
+                            if (canUndoNow) Dv.label2 else Dv.label3.copy(alpha = 0.62f), 17.dp)
+                    }
+                    Box(
+                        Modifier.size(36.dp)
+                            .semantics { contentDescription = "重做" }
+                            .iosTap(enabled = canRedoNow, pressDim = 0.55f, haptic = true) {
+                                if (engineKind == EngineKind.FOTU) fotuRedoOnce() else redoOnce()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.graphicsLayer { scaleX = -1f }) {
+                            GlyphIcon(Glyph.Undo,
+                                if (canRedoNow) Dv.label2 else Dv.label3.copy(alpha = 0.62f), 17.dp)
                         }
                     }
                     Spacer(Modifier.width(4.dp))
-                    DvPrimaryButton("导出", enabled = session != 0L) {
-                        if (session != 0L) {
-                            // [r171.9.28] 两套引擎的导出格式不同：FotoFilm 没有 HDR/DNG/HEIF。
-                            if (engineKind == EngineKind.FOTU) showFotuExport = true else showExport = true
-                        }
-                    }
+                    } // Row(dragHeader)：导出键留在外层，不参与拖动
+                    // [增量素材 §3.2] 顶栏右上：v5 齐平烧釉 44dp + 下方蚀刻「导出」；
+                    // 整组 52×76dp 中心 = 旧 52dp 按钮中心，右缘仍贴右 16dp
+                    var exportPressed by remember { mutableStateOf(false) }
+                    DvExportKey(
+                        enabled = session != 0L,
+                        pressed = exportPressed,
+                        onPressedChange = { exportPressed = it },
+                        onClick = {
+                            if (session != 0L) {
+                                if (engineKind == EngineKind.FOTU) showFotuExport = true
+                                else showExport = true
+                            }
+                        },
+                    )
                 }
 
-                // [r171.9.24] 收起态不再把内容整棵移出组合。
-                //
-                // 原来是 `if (!collapsed) { 页签 + 内容 }` —— 放大照片时面板收到 90dp，
-                // 内容树被摘掉，`rememberScrollState` 跟着没了：面板拉回来永远停在最顶上，
-                // 用户刚在「片边」里滚到的那一段不见了（折叠状态已经提到外面，滚动没有）。
-                // 现在内容一直在，收起时靠面板自己的 clipToBounds 裁掉 —— 90dp 装不下
-                // 把手 32 + 片名 70，页签行与内容自然落在裁剪框外，屏幕上仍然只剩片名。
-                // 好处是 ScrollState 全程挂在同一棵树上，位置不会被重置。
-                // 一级切换：胶片 / 影调 / 调校
-                //
-                // [r33] 「影调」插在中间，而不是并进「调校」：调校页改的是**冲洗本身**
-                // （重冲负片、重印相纸，一次几百毫秒到几秒），影调页改的是**扫描之后
-                // 的照片**（十几毫秒，实时）。两种手感混在一页里，用户没法判断
-                // "我这一下动了什么、为什么要等"。
-                // [r94] 页签行右端放撤销 / 重做：它们不属于任何一页（调色和冲洗都能撤），
-                // 放页签旁边是唯一"永远够得着、又不占顶栏"的位置。
-                // [r171.9.28] 两套引擎、两棵面板树。这里不是"换皮肤"：FotoFilm 的
-                // 参数是胶片档案 + 输出介质 + 场景光源，Deyva 的是 76 项配方，
-                // 硬塞进同一棵树会让两边的状态互相污染。
-                if (engineKind == EngineKind.DEYVA) {
+                // [第 13 轮] 页签文字恢复 r171.9.107 原名：胶片 / 相纸 / 影调 / 调校；
+                // 现有 A 方案 UI 元素与素材全部保留，仅改文字与分类映射。
+                val recipeTabs = listOf("胶片", "相纸", "影调", "调校")
                 Row(
                     Modifier.fillMaxWidth()
-                        .padding(start = Dv.Space.gutter, end = 8.dp, top = 2.dp, bottom = 8.dp),
+                        .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 0.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.weight(1f)) {
-                        UnderlineTabs(
-                            // [r113] 四个页签，不再有"页签里的页签"。
-                            //
-                            // 上一代是 3 个页签 + 「胶片」页里再一行「胶片 / 相纸」——
-                            // 同一个问题（我在看哪一种素材）被问了两遍，而且那行子页签
-                            // 白占了 42dp。相纸本来就是和胶片平级的素材，提上来即可。
-                            labels = listOf("胶片", "相纸", "影调", "调校"), index = tab,
-                            onSelect = { t ->
-                                tab = t
-                                if (t <= 1) {
-                                    if (section != t) { section = t; thumbReq++ }
-                                }
-                            }, reduceMotion = reduceMotion,
-                            numbered = true,
-                        )
-                    }
-                    DvHistButton("撤销", canUndo) { undoOnce() }
-                    DvHistButton("重做", canRedo, mirror = true) { redoOnce() }
+                    UnderlineTabs(
+                        labels = recipeTabs,
+                        index = tab.coerceIn(0, 3),
+                        onSelect = { t ->
+                            tab = t
+                            // 0=胶片 / 1=相纸 共用 FilmShelf 的 section
+                            if (t <= 1 && section != t) { section = t; thumbReq++ }
+                            Haptics.tick(ctx)
+                        },
+                        reduceMotion = reduceMotion,
+                        amberPointer = true,
+                    )
                 }
 
-                // 内容区（clipToBounds：面板被拖到很矮时宁可裁掉，也不让它盖住上面的片名）
-                //
-                // [r104] 页签的下划线是**滑过去**的，内容却是 `when (tab)` 硬切 ——
-                // 同一行里两种节奏，点一下就是「线滑走了、内容啪地换掉」。这是用户说的
-                // 「突然动一下」里出现频率最高的一处（每次切页都发生）。
-                //
-                // 不做交叉淡入（三页的参数表都极长，同时组合两份会白跑一遍布局），
-                // 而是「落地 + 浮起」：新内容第一帧就在最终位置，只是从 55% 不透明、
-                // 低 8dp 浮上来。200ms 之后完全落定。位移只有 8dp —— 再多就成了滑动切换，
-                // 那是导航栈的语汇，不是分段控件。
+                // 内容区：第 3 轮四页签真内容；支持左右滑切换页签
                 val thumbMerged = remember(thumbBase, thumbCache) {
                     if (thumbCache.isEmpty()) thumbBase else thumbBase + thumbCache
                 }
-                // [r108] 页签内容：真正的"推换"。
-                //
-                // r104 做的是「落地 + 浮起」——内容第一帧就在终点，只从 55% 不透明度
-                // 和 8dp 高度浮上来，而且**旧内容在那一刻已经消失了**。所以点一下页签
-                // 看到的仍然是"啪地换掉、新内容亮了一下"。方向也没有：从「胶片」到
-                // 「调校」和倒回来，视觉上完全一样。
-                //
-                // 现在用 AnimatedContent：旧内容**往反方向退场**、新内容从页签下划线
-                // 移动的方向进场。位移只有屏宽的 1/18（≈22dp）——再大就成了滑动切页，
-                // 那是导航栈的语汇。退场比进场快一半，所以眼睛读到的是"旧的让开、
-                // 新的接上"，不是"两张图交叉淡化"。
-                androidx.compose.animation.AnimatedContent(
-                    targetState = tab,
-                    modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds(),
-                    transitionSpec = {
-                        // [r132] 换成"对焦式缩放"：旧面板原地放大退开、新面板从略小处
-                        // 放大落定。方向中性 —— 既不是 r108 的横向推换，也不是 r122 的
-                        // 纵向浮入，靠尺度变化区分新旧，像镜头换焦点，契合这台相机/
-                        // 仪器的语汇。幅度压在 6% 以内，够明显又不晃眼；退场仍比进场
-                        // 快一档，眼睛读到的还是"旧的让开、新的接上"。
-                        (scaleIn(Motion.enter(Motion.FLOW), initialScale = 0.94f) +
-                            fadeIn(Motion.enter(Motion.FLOW)))
-                            .togetherWith(
-                                scaleOut(Motion.exit(Motion.QUICK), targetScale = 1.05f) +
-                                    fadeOut(Motion.exit(Motion.QUICK))
-                            )
-                    },
-                    label = "tabBody",
-                ) { t ->
-                    when (t) {
-                        // 0 / 1 是同一个选择器的两半（胶片 / 相纸），子页签已提到一级
-                        0, 1 -> FilmPaperTab(
-                            // 格子的图一律来自缩略图缓存；「实拍小样」那条死支路已删（见上）。
-                            // [r49.2] 传的是 **thumbBase + thumbCache**：调色那一轮还没算完
-                            // 时 thumbCache 可能是空的，而 thumbBase 里已经有引擎刚出好的
-                            // 图 —— 拿它顶着，格子永远不会整片变空片位。
-                            // [r104] 这个合并**不能每次重组都做**：拖任何一根滑杆时
-                            // 上层每秒重组 60~120 次，每次 `+` 都新建一张 34 项的 Map
-                            // （再触发 FilmPaperTab 的参数变化，整个网格重新测量）。
-                            // 用 remember 把结果钉在两张源表真正变化的那一刻 ——
-                            // 拖动期间拿到的都是同一个实例，网格一帧都不用重排。
+                val fotuPanel: @Composable (Int) -> Unit = { g ->
+                    FotufilmPanel(
+                        cfg = fotuCfg, onCfg = { fotuCfg = it },
+                        available = fotuReady,
+                        unavailableReason = fotuUnavailableReason,
+                        reduceMotion = reduceMotion,
+                        onUndo = { fotuUndoOnce() },
+                        onRedo = { fotuRedoOnce() },
+                        canUndo = fotuUndoStack.size >= 2,
+                        canRedo = fotuRedoStack.isNotEmpty(),
+                        onCommit = { fotuCommit() },
+                        modifier = Modifier.fillMaxWidth(),
+                        scrollState = fotuScroll,
+                        onAutoAdjust = { fotuAutoAdjust() },
+                        autoAdjustBusy = fotuAutoBusy,
+                        autoAdjustNote = fotuAutoNote,
+                        ossState = ossState,
+                        onOssState = ::onOssChange,
+                        onApplyOssPaper = ::applyOssPaper,
+                        libraryRev = ossLibRev,
+                        onLibraryChange = ::onOssLibraryChange,
+                        jumpToLens = fotuJumpLens,
+                        onShuffleLeak = ::shuffleLeak,
+                        onRestoreCameraLeak = ::restoreCameraLeak,
+                        canRestoreCameraLeak = leakBackup != null,
+                        onShuffleEdge = ::shuffleEdge,
+                        onDepthBokehRefresh = ::onDepthBokehRefresh,
+                        lockedGroup = g,
+                    )
+                }
+                // 冲洗页主角：两张引擎铭牌（透明细框，与 skin_panel_body 连续）
+                val engineCards: @Composable () -> Unit = {
+                    Box(Modifier.fillMaxWidth().fillMaxHeight().clipToBounds()) {
+                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        val options = listOf(
+                            EngineKind.DEYVA to "胶片 · 相纸 · 影调 · 调校；含片边、日期后背、暗房与 HDR/DNG 导出",
+                            EngineKind.FOTU to "胶片档案 · 输出介质 · 场景光源；颗粒与光晕随档案烘焙",
+                        )
+                        options.forEachIndexed { idx, (kind, desc) ->
+                            EngineNameplate(
+                                index = idx, kind = kind, desc = desc,
+                                selected = kind == engineKind,
+                                fotuReady = fotuReady,
+                                fotuUnavailableReason = fotuUnavailableReason,
+                            ) {
+                                if (kind != engineKind) {
+                                    EngineChoice.set(ctx, kind)
+                                    status = "已切换到${kind.label}"
+                                    if (kind == EngineKind.FOTU && !fotuReady) {
+                                        status = "已切换到${kind.label}：" +
+                                            (fotuUnavailableReason ?: "缺少引擎库或胶片档案")
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            "两个引擎的参数互不相通：各自记住自己的调整，存配方也分开列。",
+                            color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                            modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
+                        )
+                        Row(
+                            Modifier.fillMaxWidth().padding(
+                                horizontal = Dv.Space.gutter, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("记住上次引擎 · " + (if (rememberEngine) "开" else "关"),
+                                    color = Dv.label1, fontSize = Dv.Type.body.sp)
+                                Text("关后每次启动回到 Deyva 引擎", color = Dv.label3, fontSize = 10.5.sp)
+                            }
+                            DvToggle(rememberEngine, {
+                                rememberEngine = it
+                                EngineKind.setRemember(ctx, rememberEngine)
+                                status = if (rememberEngine) "已开启记忆：启动恢复上次引擎"
+                                         else "已关闭记忆：启动回到 Deyva 引擎"
+                            }, desc = "记住上次引擎")
+                        }
+                    }
+                    }
+                }
+                val filmPage: @Composable () -> Unit = {
+                        // ---- 0 · 胶片页：FilmShelf 外壳（四套底盒 + 叠印，无曝光滑杆）----
+                        FilmShelf(
                             thumbCache = thumbMerged,
-                            section = t, onSection = { section = it; thumbReq++ },
-                            showSubtabs = false,
+                            section = section, onSection = { s -> section = s; tab = s; thumbReq++ },
                             filmVariant = filmVariant, onFilmVariant = {
                                 filmVariant = it
-                                // [r93] 黑白片只能印黑白纸：单通道负片送进彩色相纸的三层
-                                // 乳剂，出来是一张偏青的怪画。反过来也一样。所以换片时
-                                // 按 info.target_print 把相纸一起带过去（见 paperForFilm）。
                                 val want = paperForFilm(it, printVariant)
                                 if (want != printVariant) printVariant = want
                                 renderTick++
                             },
-                            printVariant = printVariant,
-                            bwGrade = bwGrade,
+                            printVariant = printVariant, bwGrade = bwGrade,
                             onBwGrade = { bwGrade = it; renderTick++ },
-                            // 点相纸 = 明确要印这张相纸，于是关掉直扫底片**和**数字中间片
-                            // （上游同规则：scan_film 优先于 DI，DI 又完全绕过相纸）。
-                            // [r49] 以前只关直扫、不关 DI，DI 开着时点任何相纸都没反应 ——
-                            // 那就是用户看到的"点了相纸效果不变"。
                             onPrintVariant = {
                                 printVariant = it
                                 scanFilm = false
                                 diActive = false
                                 renderTick++
                             },
-                            // [r49] 打开直扫底片时也要把 DI 关掉。两个开关在 UI 上本来就互斥
-                            // （DI 的选中态是 `diActive && !scanFilm`），但以前只改了显示、
-                            // 没改状态：直扫一关，DI 又"自己亮回来"，看着像卡住。
                             scanFilm = effectiveScan,
                             onScanFilm = { scanFilm = it; if (it) diActive = false; renderTick++ },
                             diActive = diActive,
-                            // 派生显示：规则开着、当前是正片、且确实在直扫，才算"生效中"。
-                            // 用户手动点了相纸后开关会自动显示为关（但规则保留，下次选正片仍生效）。
+                            onDi = { diActive = it; if (it) scanFilm = false; renderTick++ },
                             autoScanPositive = autoScanPositive,
                             onAutoScanPositive = { autoScanPositive = it; renderTick++ },
                             isPositiveFilm = isPositiveFilm(filmVariant),
-                            // 选相纸/开片边都该关掉中间片：它们是两条互斥的"出片终点"
-                            onDi = { diActive = it; if (it) scanFilm = false; renderTick++ },
-                            exposureEv = exposureEv, onEvChange = { exposureEv = it }, onEvCommit = { renderTick++ },
-                            filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
+                            filmTrueColor = filmTrueColor,
+                            onFilmTrueColor = { filmTrueColor = it },
                             onVisible = { ids ->
                                 if (ids != visibleStock) { visibleStock = ids; thumbReq++ }
                             },
                             reduceMotion = reduceMotion,
-                            // r157：空状态（还没导入照片）用真实胶片包装盒当格子图，
-                            // 不再拿引擎彩条测试帧当缩略图；一旦导入真照片，photoBmp 非空，
-                            // 这里立刻切回原来的缩略图路径，显示那张照片在各胶片下的效果。
                             usePackageArt = photoBmp == null,
                         )
-                        2 -> Column(Modifier.fillMaxSize()) {
-                            // r171.9：宽容度卡（可开关）。引擎有 API 但 App 一直没用 ——
-                            // 这里显示"这支胶片能吃几档、建议推拉多少"，一键提交。
-                            val lj = latitudeJson
-                            val stops = lj?.let { latNum(it, "latitude_stops") }
-                            val hiPull = lj?.let { latNum(it, "highlight_pull_back") }
-                            val shPull = lj?.let { latNum(it, "shadow_pull_back") }
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("宽容度", color = Dv.label1, fontSize = Dv.Type.body.sp, modifier = Modifier.weight(1f))
-                                if (stops != null) Text(
-                                    "%.1f 档".format(stops), color = Dv.label2, fontSize = Dv.Type.body.sp,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                DvToggle(latitudeOn, {
-                                    latitudeOn = it
-                                    if (!it) latitudeDeltaRef.set(null)   // 关开关时撤掉映射
-                                    renderTick++
-                                }, desc = "场景宽容度")
-                            }
-                            if (latitudeOn && stops == null) {
-                                Text("测量中…（下一次渲染完成后出结果）", color = Dv.label3, fontSize = 10.5.sp,
-                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp))
-                            } else if (stops != null) {
-                                Text(
-                                    "高光 ${if (hiPull != null) "%+.2f".format(hiPull) else "—"} · " +
-                                    "阴影 ${if (shPull != null) "%+.2f".format(shPull) else "—"} EV",
-                                    color = Dv.label2, fontSize = 10.5.sp,
-                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp),
-                                )
-                                Text(
-                                    // r171.9.3：映射节点已移植，按钮恢复真实功能。
-                                    "按建议调整冲洗", color = Dv.accent, fontSize = 10.5.sp,
-                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)
-                                        .iosTap { applyLatitudeSuggestion(lj!!) },
-                                )
-                            }
-                            ToneTab(
-                            cfg = tone,
-                            hist = toneHist,
-                            onChange = { tone = it },
-                            // 松手时打一行：调色不进引擎，所以"没反应"只可能是 Layer 2
-                            // 自己出问题。这一行把当时的参数原样记下来，日志能复现。
-                            onCommit = {
-                                // [r38] 松手：把这一轮钉成全分辨率（拖动期可能降到了半分辨率），
-                                // 顺便把实测耗时写进日志 —— "卡不卡"以后有数字可查，不用凭感觉。
+                }
+                val tonePage: @Composable () -> Unit = {
+                        // ---- 1 · 调色页：曝光主角 + 副控（宽容度 / 白平衡 / 曲线 / HDR）+ 全部参数壳 ----
+                        Column(
+                            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        ) {
+                            val toneCommit: () -> Unit = {
                                 toneSettleReq = true
                                 toneSettle++
                                 if (!tone.isIdentity) {
@@ -4596,44 +4670,248 @@ fun SpektraScreen(
                                         "饱和=${"%.0f".format(tone.saturation)} 暗角=${"%.0f".format(tone.vignette)} " +
                                         "耗时=${toneMs.get()}ms${if (toneFast) "(拖动期降半分辨率)" else ""}")
                                 }
-                            },
-                            reduceMotion = reduceMotion,
+                            }
+                            DvIndexHead("00", "曲线", "RGB / R / G / B")
+                            // 曲线：CurveEditor + RGB/R/G/B + 复位
+                            var chan by remember { mutableIntStateOf(0) }
+                            val points = when (chan) {
+                                1 -> tone.curveR; 2 -> tone.curveG; 3 -> tone.curveB
+                                else -> tone.curveRgb
+                            }
+                            val setPoints: (List<Float>) -> Unit = { np ->
+                                tone = when (chan) {
+                                    1 -> tone.copy(curveR = np)
+                                    2 -> tone.copy(curveG = np)
+                                    3 -> tone.copy(curveB = np)
+                                    else -> tone.copy(curveRgb = np)
+                                }
+                            }
+                            val chanTint = when (chan) {
+                                1 -> Color(0xFFFF7A6E); 2 -> Color(0xFF7ED08A)
+                                3 -> Color(0xFF7EA8FF); else -> Dv.accent
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().padding(
+                                    start = Dv.Space.gutter, end = Dv.Space.gutter,
+                                    top = 4.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Label("曲线", color = Dv.label1, size = 13f)
+                                Spacer(Modifier.weight(1f))
+                                DvChipGroup(listOf("RGB", "R", "G", "B"), chan,
+                                    { chan = it }, modifier = Modifier.width(168.dp))
+                                val dirty = !Layer2.isLinear(points)
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(6.dp))
+                                        .iosTap(enabled = dirty, pressDim = 0.7f, haptic = true) {
+                                            setPoints(Layer2.LINEAR)
+                                            toneCommit()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                ) {
+                                    Text("复位", color = if (dirty) Dv.label2 else Dv.label4,
+                                        fontSize = 11.sp)
+                                }
+                            }
+                            CurveEditor(
+                                points = points, hist = toneHist, chan = chan, cfg = tone,
+                                tint = chanTint, height = 150.dp,
+                                onChange = setPoints, onCommit = toneCommit,
+                            )
+                            Text(curveHint(points), color = Dv.label3, fontSize = 11.sp, maxLines = 1,
+                                modifier = Modifier.fillMaxWidth().padding(
+                                    start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 2.dp))
+                            // 主角：曝光 TickerSlider —— 轨 3dp、刻度 6/3、旋钮 22dp（knob_knurl_22）、
+                            // 拖动 scale 1.30 settle、大读数 40sp tnum、ResetDot（↺）在读数旁
+                            Column(Modifier.fillMaxWidth()) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("01", color = Dv.label3, fontSize = 10.sp,
+                                        fontFamily = Dv.mono, textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                        modifier = Modifier.width(24.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    // [第 37 轮] 这一组是曝光主角（−3…+3 EV），与 04「影调」重名会造成分类混乱。
+                                    Text("曝光", color = Dv.label1, fontSize = 18.sp,
+                                        fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal)
+                                    Spacer(Modifier.weight(1f))
+                                    Mono("−3 EV … +3 EV", color = Dv.label2, size = 11f)
+                                }
+                                Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)
+                                    .height(1.dp).background(Dv.track.copy(alpha = 0.55f)))
+                            }
+                            Column(
+                                Modifier.fillMaxWidth().padding(
+                                    start = Dv.Space.gutter, end = Dv.Space.gutter,
+                                    top = 6.dp, bottom = 6.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("曝光", color = Dv.label1, fontSize = 14.sp)
+                                    if (abs(exposureEv) > 0.01f) {
+                                        Spacer(Modifier.width(4.dp))
+                                        Box(Modifier.size(4.dp).clip(CircleShape)
+                                            .background(Dv.accentText))
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    Row(verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.pointerInput(Unit) {
+                                            detectTapGestures(onDoubleTap = {
+                                                exposureEv = 0f; renderTick++
+                                            })
+                                        }) {
+                                        DotReadout("%+.2f".format(exposureEv))
+                                        Spacer(Modifier.width(4.dp))
+                                        ResetDot(enabled = abs(exposureEv) > 0.01f,
+                                            reduceMotion = reduceMotion) {
+                                            exposureEv = 0f; renderTick++
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                TickerSlider(
+                                    value = exposureEv, onValueChange = { exposureEv = it },
+                                    onValueChangeFinished = { renderTick++ },
+                                    valueRange = -3f..3f, snapStep = 0.25f, majorStep = 1f,
+                                    reduceMotion = reduceMotion, default = 0f,
+                                    showReset = false,
+                                    endLabels = "−3 EV" to "+3 EV",
+                                )
+                            }
+                            Hairline(alpha = 0.06f)
+                            DvIndexHead("02", "宽容度与白平衡", "扫描后白平衡")
+                            // 副控顶部：宽容度开关（原逻辑一字未改）
+                            val lj = latitudeJson
+                            val stops = lj?.let { latNum(it, "latitude_stops") }
+                            val hiPull = lj?.let { latNum(it, "highlight_pull_back") }
+                            val shPull = lj?.let { latNum(it, "shadow_pull_back") }
+                            Row(
+                                Modifier.fillMaxWidth().padding(
+                                    horizontal = Dv.Space.gutter, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("宽容度", color = Dv.label1, fontSize = Dv.Type.body.sp,
+                                    modifier = Modifier.weight(1f))
+                                if (stops != null) Text(
+                                    "%.1f 档".format(stops), color = Dv.label2,
+                                    fontSize = Dv.Type.body.sp)
+                                Spacer(Modifier.width(8.dp))
+                                DvToggle(latitudeOn, {
+                                    latitudeOn = it
+                                    if (!it) latitudeDeltaRef.set(null)
+                                    renderTick++
+                                }, desc = "场景宽容度")
+                            }
+                            if (latitudeOn && stops == null) {
+                                Text("测量中…（下一次渲染完成后出结果）", color = Dv.label3,
+                                    fontSize = 10.5.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp))
+                            } else if (stops != null) {
+                                Text(
+                                    "高光 ${if (hiPull != null) "%+.2f".format(hiPull) else "—"} · " +
+                                    "阴影 ${if (shPull != null) "%+.2f".format(shPull) else "—"} EV",
+                                    color = Dv.label2, fontSize = 10.5.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp),
+                                )
+                                Text(
+                                    "按建议调整冲洗", color = Dv.accent, fontSize = 10.5.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp)
+                                        .iosTap { applyLatitudeSuggestion(lj!!) },
+                                )
+                            }
+                            Hairline(alpha = 0.07f)
+                            Label("白平衡", color = Dv.label3, size = 11f,
+                                modifier = Modifier.padding(start = Dv.Space.gutter, top = 6.dp, bottom = 2.dp))
+                            ToneParamBlock("色温", "%+.0f".format(tone.temp), note = "扫描后白平衡") {
+                                TickerSlider(value = tone.temp,
+                                    onValueChange = { tone = tone.copy(temp = it) },
+                                    onValueChangeFinished = toneCommit,
+                                    valueRange = -100f..100f, snapStep = 1f, majorStep = 25f,
+                                    reduceMotion = reduceMotion, default = 0f,
+                                    endLabels = "冷" to "暖")
+                            }
+                            ToneParamBlock("色调", "%+.0f".format(tone.tint), note = "绿 / 品红偏移") {
+                                TickerSlider(value = tone.tint,
+                                    onValueChange = { tone = tone.copy(tint = it) },
+                                    onValueChangeFinished = toneCommit,
+                                    valueRange = -100f..100f, snapStep = 1f, majorStep = 25f,
+                                    reduceMotion = reduceMotion, default = 0f,
+                                    endLabels = "绿" to "品红")
+                            }
+                            DvIndexHead("03", "HDR 模拟", "高动态范围")
+                            // HDR 模拟 / HDR 开关（原逻辑一字未改）
+                            Row(
+                                Modifier.fillMaxWidth().padding(
+                                    horizontal = Dv.Space.gutter, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("HDR 模拟", color = Dv.label1, fontSize = 14.sp)
+                                Spacer(Modifier.weight(1f))
+                                DvActionKey("HDR", onClick = {
+                                    if (session != 0L) previewHdr = !previewHdr
+                                }, enabled = session != 0L, desc = "HDR 模拟",
+                                    dot = true, dotActive = previewHdr)
+                            }
+                            Hairline(alpha = 0.06f)
+                            // [第 11 轮] 「全部参数」6 组直接释放到调色主页，按 04–09 接续排序；
+                            // 仅重排位置，控件与 UI 素材沿用现有渲染结果。
+                            ToneTab(
+                                cfg = tone, hist = toneHist,
+                                onChange = { tone = it },
+                                onCommit = { toneSettleReq = true; toneSettle++ },
+                                reduceMotion = reduceMotion,
+                                ossState = ossState, onOssState = ::onOssChange,
+                                fotuCfg = fotuCfg, onFotuCfg = { fotuCfg = it },
+                                onApplyOssPaper = ::applyOssPaper,
+                                status = { status = it },
+                                libraryRev = ossLibRev, onLibraryChange = ::onOssLibraryChange,
+                                onDepthBokehRefresh = ::onDepthBokehRefresh,
+                                allParamsOnly = true, displayIndexOffset = 3,
                             )
                         }
-                        3 -> FormatTab(
-                            openSections = formatOpen,
+                }
+                val formatTabBody: @Composable (Boolean) -> Unit = { adv ->
+                        // ---- 3 · 出片页：画幅 + 裁剪比例 + 几何折叠 + 高级调校入口（adv=true 直接进 8 组真实控件）----
+                        FormatTab(
+                            outputAdvanced = adv,
+                            onOpenAdvanced = { advancedOpen = true },
+                            // [第 9 轮 P0-5] 高级调校二级页默认 8 组全展开（真实滑条/枚举/开关
+                            // 立即在场）；出片主页仍沿用用户自己的 formatOpen 折叠习惯。
+                            openSections = if (adv) setOf(1, 6, 3, 2, 4, 5, 7, 8) else formatOpen,
                             onToggleSection = { i ->
                                 formatOpen = if (i in formatOpen) formatOpen - i else formatOpen + i
                             },
                             debrisOpen = debrisOpen, onDebrisOpen = { debrisOpen = it },
                             scrollState = formatScroll,
                             formatIdx = formatIdx, onFormat = { formatIdx = it; renderTick++ },
-                            antihalationRemoved = antihalationRemoved, onAntihalation = { antihalationRemoved = it; renderTick++ },
-                            halation = halationAmount, onHalationChange = { halationAmount = it }, onHalationCommit = { renderTick++ },
-                            grain = grainAmount, onGrainChange = { grainAmount = it }, onGrainCommit = { renderTick++ },
-                            grainSize = grainSize, onGrainSizeChange = { grainSize = it }, onGrainSizeCommit = { renderTick++ },
-                            grainSoft = grainSoft, onGrainSoftChange = { grainSoft = it }, onGrainSoftCommit = { renderTick++ },
+                            antihalationRemoved = antihalationRemoved,
+                            onAntihalation = { antihalationRemoved = it; renderTick++ },
+                            halation = halationAmount, onHalationChange = { halationAmount = it },
+                            onHalationCommit = { renderTick++ },
+                            grain = grainAmount, onGrainChange = { grainAmount = it },
+                            onGrainCommit = { renderTick++ },
+                            grainSize = grainSize, onGrainSizeChange = { grainSize = it },
+                            onGrainSizeCommit = { renderTick++ },
+                            grainSoft = grainSoft, onGrainSoftChange = { grainSoft = it },
+                            onGrainSoftCommit = { renderTick++ },
                             grainOwn = StockGrain.own(filmVariant),
-                            // [r38] 负片反差：SHOOT 层，松手才重冲负片
                             densityGamma = densityGamma, onDensityGamma = { densityGamma = it },
                             onDensityGammaCommit = { renderTick++ },
                             sceneCurve = sceneCurve, onSceneCurve = { sceneCurve = it },
                             sceneApplied = sceneApplied == sceneCurve,
-                            // RAW 没有 Java 侧像素，这条曲线在宿主侧无从下手 —— UI 要如实禁用
                             sceneSupported = !photoIsRaw,
-                            // [r49.3] 松手就重算：滑杆的 onValueChangeFinished 和「应用」
-                            // 按钮现在是同一条路 —— 都只是把 sceneTick 推一格，
-                            // 由下面的 effect 用原片重跑曲线。
                             onSceneCommit = { sceneTick++ },
                             onApplySceneCurve = { sceneTick++ },
                             pairActive = pairActive, compositeBusy = compositeBusy,
                             onDoubleExposure = {
                                 compMode = 0
-                                compPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                compPicker.launch(PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
                             onHalfFramePair = {
                                 compMode = 1
-                                compPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                compPicker.launch(PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
                             onPairOff = { pairActive = false; renderTick++ },
                             canUndoComposite = compositeFrom != null,
@@ -4647,46 +4925,66 @@ fun SpektraScreen(
                                 }
                             },
                             overscanActive = overscanActive, onOverscanActive = { on ->
-                                // 开启片边时按当前照片比例自动匹配最接近的 gate 格式，避免照片被大量裁切破坏画面
                                 if (on) {
                                     overscanFormat = osBestFormat(sourceW, sourceH)
                                     forceNoOverscan = false
-                                    // 换门幅就回到居中：上一支片幅的取景位置对不上新门
                                     osCropCx = 0.5f; osCropCy = 0.5f; osZoom = 1f
                                 }
                                 if (!on) pairActive = false
                                 overscanActive = on; renderTick++
                             },
                             overscanFormat = overscanFormat, onOverscanFormat = {
-                                // [r5] 换片幅就把"临时省略边码文字"撤销：上一片幅卡住不代表这一片幅也卡
                                 forceNoEdgeText = false
                                 pairActive = false
                                 overscanFormat = it
-                                // 门幅变了，能放下的窗口也变了：取景回到居中
                                 osCropCx = 0.5f; osCropCy = 0.5f; osZoom = 1f
                                 renderTick++
                             },
                             onOpenFrame = { showOsFrame = true },
-                            overscanFog = overscanFog, onOverscanFog = { overscanFog = it }, onOverscanFogCommit = { renderTick++ },
-                            overscanLeaks = overscanLeaks, onOverscanLeaks = { overscanLeaks = it }, onOverscanLeaksCommit = { renderTick++ },
-                            osPerfGlow = osPerfGlow, onOsPerfGlow = { osPerfGlow = it }, onOsPerfGlowCommit = { renderTick++ },
-                            osPerfSpread = osPerfSpread, onOsPerfSpread = { osPerfSpread = it }, onOsPerfSpreadCommit = { renderTick++ },
-                            osHalo = osHalo, onOsHalo = { osHalo = it }, onOsHaloCommit = { renderTick++ },
-                            osDebris = osDebris, onOsDebris = { osDebris = it }, onOsDebrisCommit = { renderTick++ },
-                            osDebrisSize = osDebrisSize, onOsDebrisSize = { osDebrisSize = it }, onOsDebrisSizeCommit = { renderTick++ },
-                            osDebrisStrength = osDebrisStrength, onOsDebrisStrength = { osDebrisStrength = it }, onOsDebrisStrengthCommit = { renderTick++ },
-                            osDebrisFiber = osDebrisFiber, onOsDebrisFiber = { osDebrisFiber = it }, onOsDebrisFiberCommit = { renderTick++ },
-                            osDebrisScratch = osDebrisScratch, onOsDebrisScratch = { osDebrisScratch = it }, onOsDebrisScratchCommit = { renderTick++ },
+                            overscanFog = overscanFog,
+                            onOverscanFog = { overscanFog = it }, onOverscanFogCommit = { renderTick++ },
+                            overscanLeaks = overscanLeaks,
+                            onOverscanLeaks = { overscanLeaks = it },
+                            onOverscanLeaksCommit = { renderTick++ },
+                            osPerfGlow = osPerfGlow,
+                            onOsPerfGlow = { osPerfGlow = it }, onOsPerfGlowCommit = { renderTick++ },
+                            osPerfSpread = osPerfSpread,
+                            onOsPerfSpread = { osPerfSpread = it },
+                            onOsPerfSpreadCommit = { renderTick++ },
+                            osHalo = osHalo, onOsHalo = { osHalo = it },
+                            onOsHaloCommit = { renderTick++ },
+                            osDebris = osDebris, onOsDebris = { osDebris = it },
+                            onOsDebrisCommit = { renderTick++ },
+                            osDebrisSize = osDebrisSize, onOsDebrisSize = { osDebrisSize = it },
+                            onOsDebrisSizeCommit = { renderTick++ },
+                            osDebrisStrength = osDebrisStrength,
+                            onOsDebrisStrength = { osDebrisStrength = it },
+                            onOsDebrisStrengthCommit = { renderTick++ },
+                            osDebrisFiber = osDebrisFiber,
+                            onOsDebrisFiber = { osDebrisFiber = it },
+                            onOsDebrisFiberCommit = { renderTick++ },
+                            osDebrisScratch = osDebrisScratch,
+                            onOsDebrisScratch = { osDebrisScratch = it },
+                            onOsDebrisScratchCommit = { renderTick++ },
                             overscanLeakKind = overscanLeakKind,
                             onOverscanLeakKind = { overscanLeakKind = it; renderTick++ },
-                            overscanGate = overscanGate, onOverscanGate = { overscanGate = it; renderTick++ },
-                            overscanHoles = overscanHoles, onOverscanHoles = { overscanHoles = it; renderTick++ },
-                            overscanCarrier = overscanCarrier, onOverscanCarrier = { overscanCarrier = it; renderTick++ },
+                            overscanGate = overscanGate,
+                            onOverscanGate = { overscanGate = it; renderTick++ },
+                            overscanHoles = overscanHoles,
+                            onOverscanHoles = { overscanHoles = it; renderTick++ },
+                            overscanCarrier = overscanCarrier,
+                            onOverscanCarrier = { overscanCarrier = it; renderTick++ },
                             overscanEdgeText = overscanEdgeText,
-                            onOverscanEdgeText = { if (it) forceNoEdgeText = false; overscanEdgeText = it; renderTick++ },
-                            onReseed = { overscanCameraSeed = 1 + (Math.random() * 1e6).toInt(); overscanFrameSeed = 1 + (Math.random() * 1e6).toInt(); renderTick++ },
-                            dateBack = dateBack, onDateBack = { dateBack = it }, onDateBackCommit = { renderTick++ },
-                            // [r11 第 3 批] 片边/日期补充
+                            onOverscanEdgeText = {
+                                if (it) forceNoEdgeText = false
+                                overscanEdgeText = it; renderTick++
+                            },
+                            onReseed = ::shuffleEdge,
+                            onShuffleLeak = ::shuffleLeak,
+                            onRestoreCameraLeak = ::restoreCameraLeak,
+                            canRestoreCameraLeak = leakBackup != null,
+                            dateBack = dateBack, onDateBack = { dateBack = it },
+                            onDateBackCommit = { renderTick++ },
                             edgeExtra = EdgeExtraCfg(
                                 fNumber = overscanFNumber, frameNumber = overscanFrameNumber,
                                 insetX = dateInsetX, insetY = dateInsetY,
@@ -4696,15 +4994,15 @@ fun SpektraScreen(
                                 dateInsetX = e.insetX; dateInsetY = e.insetY
                             },
                             onEdgeExtraCommit = { renderTick++ },
-                            // [r11 第 2 批] 几何。滑杆拖动只改值，松手才渲染。
-                            cropRatioIdx = cropRatioIdx, onCropRatio = { cropRatioIdx = it; cameraCrop = null; renderTick++ },
-                            rotationDeg = rotationDeg, onRotation = { rotationDeg = it; cameraCrop = null },
+                            cropRatioIdx = cropRatioIdx,
+                            onCropRatio = { cropRatioIdx = it; cameraCrop = null; renderTick++ },
+                            rotationDeg = rotationDeg,
+                            onRotation = { rotationDeg = it; cameraCrop = null },
                             onRotationCommit = { cameraCrop = null; renderTick++ },
-                            quarterTurns = quarterTurns, onQuarterTurns = { quarterTurns = it; cameraCrop = null; renderTick++ },
+                            quarterTurns = quarterTurns,
+                            onQuarterTurns = { quarterTurns = it; cameraCrop = null; renderTick++ },
                             flipH = flipH, onFlipH = { flipH = it; cameraCrop = null; renderTick++ },
                             flipV = flipV, onFlipV = { flipV = it; cameraCrop = null; renderTick++ },
-                            // [r11 第 1 批] 暗房 / 相机：状态仍是各自独立的 var，这里组装成
-                            // Cfg 传进去，回调再写回 —— 不重构成大对象，避免动到已有渲染逻辑。
                             darkroom = DarkroomCfg(
                                 exposure = printExposure, yShift = yFilterShift, mShift = mFilterShift,
                                 preflash = preflashExposure, glare = glareAmount,
@@ -4720,8 +5018,6 @@ fun SpektraScreen(
                                 cmShadows = d.cmShadows; cmCore = d.cmCore; cmScale = d.cmScale
                             },
                             onDarkroomCommit = { renderTick++ },
-                            // [r18] 「校色 / 原色」的入口在胶片页（现在是导航行右端的微型两档）；
-                            // 暗房组里另有一份带解释的开关，两处共用一个状态。
                             camera = CameraCfg(
                                 filter = cameraFilter, aeMethod = autoExposureMethod, lensBlur = lensBlurUm,
                             ),
@@ -4729,7 +5025,6 @@ fun SpektraScreen(
                                 cameraFilter = c.filter; autoExposureMethod = c.aeMethod; lensBlurUm = c.lensBlur
                             },
                             onCameraCommit = { renderTick++ },
-                            // [r98] 柔光镜
                             diffusion = DiffusionCfg(
                                 active = diffusionActive, family = diffusionFamily,
                                 strength = diffusionStrength, warmth = diffusionWarmth,
@@ -4747,7 +5042,6 @@ fun SpektraScreen(
                                 diffusionBloomInt = d.bloomIntensity; diffusionBloomSize = d.bloomSize
                             },
                             onDiffusionCommit = { renderTick++ },
-                            // [r99] 星芒
                             star = StarFilterCfg(
                                 active = starActive, strength = starStrength, length = starLength,
                             ),
@@ -4755,36 +5049,87 @@ fun SpektraScreen(
                                 starActive = s.active; starStrength = s.strength; starLength = s.length
                             },
                             onStarCommit = { renderTick++ },
-                            // [r19] 色彩模式的第二个入口（暗房组里），与胶片页那排
-                            // 「校色 / 原色」共享同一个状态。
                             filmTrueColor = filmTrueColor, onFilmTrueColor = { filmTrueColor = it },
                             trueColorCastM = if (filmTrueColor) (filmCastCc(filmVariant)?.get(0) ?: 0f) else 0f,
                             trueColorCastY = if (filmTrueColor) (filmCastCc(filmVariant)?.get(1) ?: 0f) else 0f,
-                            // 日期后背的「DATA」面需要这张照片自己的 EXIF 数据
                             hasShootingData = photoDataLine.isNotBlank(),
                             canvasGamut = canvasGamut, onCanvasGamut = { canvasGamut = it; renderTick++ },
                             cameraCropActive = cameraCrop != null,
                             reduceMotion = reduceMotion,
+                            outputOnly = true,
+                            onOpenExports = { showExports = true },
+                            onOpenBatch = { showBatch = true },
+                            onOpenExportFormat = {
+                                if (engineKind == EngineKind.FOTU) showFotuExport = true
+                                else showExport = true
+                            },
                         )
+                }
+                val outputPage: @Composable () -> Unit = { formatTabBody(false) }
+                Box(
+                    Modifier.weight(1f).fillMaxWidth().clipToBounds()
+                        .pointerInput(Unit) {
+                            detectHorizontalDragGestures(
+                                onHorizontalDrag = { _, dragAmount ->
+                                    if (abs(dragAmount) > 18f) {
+                                        val next = (tab + if (dragAmount < 0f) 1 else -1).coerceIn(0, 3)
+                                        if (next != tab) {
+                                            tab = next
+                                            if (next <= 1 && section != next) { section = next; thumbReq++ }
+                                            Haptics.tick(ctx)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                ) {
+                    // [第11轮] 调色 6 组已在主页展开；仅保留出片「高级调校」二级页
+                    if (advancedOpen && engineKind == EngineKind.DEYVA) {
+                        Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+                            DvSubHeader("高级调校", "8 组", onBack = { advancedOpen = false })
+                            formatTabBody(true)
+                        }
+                    } else if (engineKind == EngineKind.FOTU) {
+                        // [第8轮] FotoFilm 引擎下：冲洗组直接占满内容区，引擎铭牌由「更多 → 冲洗引擎」承载；
+                        // 出片组的二级入口与面板纵向分区，不再叠压。
+                        if (tab == 3) {
+                            Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(
+                                        start = Dv.Space.gutter, end = Dv.Space.gutter,
+                                        top = 4.dp, bottom = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    DvChip("已导出胶片", false, { showExports = true }, size = 11, action = true)
+                                    DvChip("批量冲洗", false, { showBatch = true }, size = 11, action = true)
+                                }
+                                Box(Modifier.weight(1f).fillMaxWidth()) { fotuPanel(tab) }
+                            }
+                        } else {
+                            fotuPanel(tab)
+                        }
+                    } else {
+                        // [第 13 轮] 恢复旧版四分类语义：胶片 / 相纸 / 影调 / 调校；
+                        // 引擎切换仍在「更多 → 冲洗引擎」，不占主页分类。
+                        when (tab) {
+                            0, 1 -> filmPage()
+                            2 -> tonePage()
+                            3 -> outputPage()
+                        }
                     }
                 }
-                } else {
-                    FotufilmPanel(
-                        cfg = fotuCfg, onCfg = { fotuCfg = it },
-                        available = fotuReady,
-                        unavailableReason = fotuUnavailableReason,
-                        reduceMotion = reduceMotion,
-                        onUndo = { fotuUndoOnce() },
-                        onRedo = { fotuRedoOnce() },
-                        canUndo = fotuUndoStack.size >= 2,
-                        canRedo = fotuRedoStack.isNotEmpty(),
-                        onCommit = { fotuCommit() },
-                        modifier = Modifier.fillMaxWidth(),
-                        scrollState = fotuScroll,
-                        onAutoAdjust = { fotuAutoAdjust() },
-                        autoAdjustBusy = fotuAutoBusy,
-                        autoAdjustNote = fotuAutoNote,
-                    )
+                }   // ← 关闭控制台内容 Column
+                }   // ← 关闭 SkinConsoleSurface（底纹 + 顶壳）
+            }
+            // [导出进度条辉光 v2] 编辑照片时的即内渲染进度：辉光管中心骑在控制台顶沿，
+            // 不由控制台 Box 的 clipToBounds 裁切，也不压进面板内容区
+            if (busy) {
+                Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(start = Dv.Space.float, end = Dv.Space.float)
+                        .offset(y = -(maxH * sheetFrac.value - 18.dp))
+                ) {
+                    DeyvaNixieProgress(washFrac.coerceIn(0f, 1f))
                 }
             }
             }   // ← 关闭 [r122] 的主界面容器 Box（浮层必须在它外面，否则会录进自己）
@@ -4907,6 +5252,15 @@ fun SpektraScreen(
                         Spacer(Modifier.height(8.dp))
                         Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionCell("开源组件", "DA-V2 · Shitsukan · 光谱 · 字体") {
+                                showMore = false
+                                showOssLab = true
+                            }
+                            EmptyCell()
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             ActionCell("关于 Deyva", "版本、签名与许可") {
                                 showMore = false
                                 showAbout = true
@@ -4945,57 +5299,79 @@ fun SpektraScreen(
             val src = srcUri
             if (src == null) { status = "还没有照片"; return }
             fotuExporting = true
+            DepthBokehGuard.busy = true
             status = "FotoFilm 正在冲洗…"
             sheetScope.launch {
-                val bmp = withContext(Dispatchers.IO) {
-                    // 优先按档案尺寸解码原图；RAW 解不了就退回当前预览。
-                    decodeFotuSource(ctx, src) ?: preview
-                }
-                if (bmp == null) {
-                    fotuExporting = false
-                    status = "导出失败：读不到源图"
-                    return@launch
-                }
-                // [r171.9.56] TIFF 走真 16 位链路：宿主直接写 16 位线性 P3 TIFF，
-                // 读回转 sRGB 16 位，边框/日期/SPTV 只覆盖被图层动过的像素。
-                val filmName = FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
-                    .format(java.util.Date())
-                val name = "DeyvaFoto_${filmName.replace(" ", "")}_$stamp"
-                val meta = "引擎: FotoFilm · 胶片: $filmName · 介质: " +
-                    FotufilmEngine.mediumLabel(fotuCfg.mediumId)
-                if (fotuFmt == 1) {
-                    val f16 = withContext(Dispatchers.Default) {
-                        FotufilmEngine.render16(ctx, bmp, fotuCfg)
+                var bmp: Bitmap? = null
+                try {
+                    bmp = withContext(Dispatchers.IO) {
+                        // 优先按档案尺寸解码原图；RAW 解不了就退回当前预览。
+                        decodeFotuSource(ctx, src) ?: preview
                     }
-                    if (f16 == null) {
-                        fotuExporting = false
-                        status = "FotoFilm 16 位失败：" + (FotufilmEngine.lastError ?: "未知原因")
+                    val srcBmp = bmp ?: run {
+                        status = "导出失败：读不到源图"
                         return@launch
                     }
-                    val ok = withContext(Dispatchers.IO) {
-                        Exporter.saveTiff16(ctx, f16, true, name)
+                    val filmName = FotufilmCatalog.film(fotuCfg.filmId)?.name ?: fotuCfg.filmId
+                    val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                        .format(java.util.Date())
+                    val name = "DeyvaFoto_${filmName.replace(" ", "")}_$stamp"
+                    val meta = "引擎: FotoFilm · 胶片: $filmName · 介质: " +
+                        FotufilmEngine.mediumLabel(fotuCfg.mediumId)
+                    // [r171.9.107] 与 FotoFilm 批量/预览同口径：开源色彩 + 深度虚化，
+                    // 否则引擎二预览有这些效果而单张导出整张漏掉。
+                    val ossNow = OssPrefs.load(ctx)
+                    val hasPost = OssColorLab.active(ossState, ossImported, ossPaperBands) ||
+                        (ossNow.depthBokeh && ossNow.depthAperture <= 16f)
+                    if (fotuFmt == 1 && !hasPost) {
+                        val f16 = withContext(Dispatchers.Default) {
+                            FotufilmEngine.render16(ctx, srcBmp, fotuCfg)
+                        }
+                        if (f16 == null) {
+                            status = "FotoFilm 16 位失败：" + (FotufilmEngine.lastError ?: "未知原因")
+                            return@launch
+                        }
+                        val ok = withContext(Dispatchers.IO) { Exporter.saveTiff16(ctx, f16, true, name) }
+                        status = if (ok) "已导出 ${f16.w}×${f16.h}（TIFF · 16 位）" else "导出失败"
+                        Diagnostics.log("fotu", "export16 ok=$ok ${f16.w}x${f16.h} frame=${fotuCfg.printFrame} diff=${fotuCfg.diffusionFamily}")
+                    } else {
+                        val out = withContext(Dispatchers.Default) {
+                            FotufilmEngine.render(ctx, srcBmp, fotuCfg)
+                        }
+                        if (out == null) {
+                            status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
+                            return@launch
+                        }
+                        val finalBmp = withContext(Dispatchers.IO) {
+                            val g = OssColorLab.applyFromPrefs(ctx, out, fullRes = true)
+                            if (g !== out) out.recycle()
+                            val p = applyPhotoDepthBokeh(ctx, g, ossNow)
+                            if (p !== g) g.recycle()
+                            p
+                        }
+                        val w = finalBmp.width; val h = finalBmp.height
+                        if (fotuFmt == 1) {
+                            val ok = withContext(Dispatchers.IO) {
+                                Exporter.saveTiff16FromBitmap(ctx, finalBmp, true, name)
+                            }
+                            finalBmp.recycle()
+                            status = if (ok) "已导出 $w×$h（TIFF · 16 位）" else "导出失败"
+                            Diagnostics.log("fotu", "export16 ok=$ok ${w}x${h} post=$hasPost frame=${fotuCfg.printFrame} diff=${fotuCfg.diffusionFamily}")
+                        } else {
+                            val (ok, ext) = withContext(Dispatchers.IO) {
+                                Exporter.encodeAndSave(ctx, finalBmp, ExportFormat.JPEG, "Display P3", 98, true, name, meta)
+                            }
+                            finalBmp.recycle()
+                            status = if (ok) "已导出 $w×$h（$ext）" else "导出失败"
+                            Diagnostics.log("fotu", "export ok=$ok ext=$ext ${w}x${h}")
+                        }
                     }
-                    fotuExporting = false
                     showFotuExport = false
-                    status = if (ok) "已导出 ${f16.w}×${f16.h}（TIFF · 真 16 位）" else "导出失败"
-                    Diagnostics.log("fotu", "export16 ok=$ok ${f16.w}x${f16.h} frame=${fotuCfg.printFrame} diff=${fotuCfg.diffusionFamily}")
-                } else {
-                    val out = withContext(Dispatchers.Default) {
-                        FotufilmEngine.render(ctx, bmp, fotuCfg)
-                    }
-                    if (out == null) {
-                        fotuExporting = false
-                        status = "FotoFilm 冲洗失败：" + (FotufilmEngine.lastError ?: "未知原因")
-                        return@launch
-                    }
-                    val (ok, ext) = withContext(Dispatchers.IO) {
-                        Exporter.encodeAndSave(ctx, out, ExportFormat.JPEG, "Display P3", 98, true, name, meta)
-                    }
+                } finally {
+                    bmp?.let { if (it !== preview && !it.isRecycled) it.recycle() }
+                    DepthBokehGuard.busy = false
                     fotuExporting = false
-                    showFotuExport = false
-                    status = if (ok) "已导出 ${out.width}×${out.height}（$ext）" else "导出失败"
-                    Diagnostics.log("fotu", "export ok=$ok ext=$ext ${out.width}x${out.height}")
+                    mainHandler.post { onDepthBokehRefresh() }
                 }
             }
         }
@@ -5017,8 +5393,15 @@ fun SpektraScreen(
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
             )
-            ActionRow(if (fotuExporting) "正在冲洗…" else "导出") { runFotuExport() }
-            ActionRow("取消") { if (!fotuExporting) showFotuExport = false }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DvGhostButton("取消") { if (!fotuExporting) showFotuExport = false }
+                Spacer(Modifier.weight(1f))
+                DvPrimaryButton("导出", enabled = !fotuExporting,
+                    exportStyle = true) { runFotuExport() }
+            }
         }
     }
 
@@ -5027,50 +5410,33 @@ fun SpektraScreen(
     // 两个选项对应两套**完全不同的界面**：切过去不是换一张皮，是换一棵面板树。
     // 所以这里只负责选，不负责迁移参数 —— 两边的参数各自留着，切回来还是上次调的那样。
     if (showEngine) {
-        DvSheet("冲洗引擎", meta = engineKind.label, liquid = navSrc,
+        // [第 9 轮 P0-6 / P1-3] 自绘皮肤弹层：skin_panel_body 根底 + 28dp 顶角 + track 拖手，
+        // 铭牌与冲洗页同款透明细框；右上 ic_sub_close 是唯一关闭出口，删除底部重复「关闭」。
+        DvSheet("选择引擎", meta = engineKind.label, liquid = navSrc, skin = true,
             onDismiss = { showEngine = false }) {
             val options = listOf(
                 EngineKind.DEYVA to "胶片 · 相纸 · 影调 · 调校；含片边、日期后背、暗房与 HDR/DNG 导出",
                 EngineKind.FOTU to "胶片档案 · 输出介质 · 场景光源；颗粒与光晕随档案烘焙",
             )
-            options.forEach { (kind, desc) ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .iosTap(pressDim = 0.65f) {
-                            if (kind != engineKind) {
-                                EngineChoice.set(ctx, kind)
-                                status = "已切换到${kind.label}"
-                                showEngine = false
-                            }
-                        }
-                        .padding(start = Dv.Space.gutter, end = Dv.Space.gutter, top = 10.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            options.forEachIndexed { idx, (kind, desc) ->
+                EngineNameplate(
+                    index = idx, kind = kind, desc = desc,
+                    selected = kind == engineKind,
+                    fotuReady = fotuReady,
+                    fotuUnavailableReason = fotuUnavailableReason,
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(kind.label, color = Dv.label1, fontSize = Dv.Type.body.sp,
-                            letterSpacing = 0.2.sp)
-                        Text(desc, color = Dv.label3, fontSize = 11.sp, lineHeight = 14.sp)
-                        if (kind == EngineKind.FOTU && !fotuReady) {
-                            Text(
-                                "未安装：" + (fotuUnavailableReason ?: "缺少引擎库或胶片档案"),
-                                color = Dv.red, fontSize = 11.sp, lineHeight = 14.sp,
-                            )
-                        }
-                    }
-                    if (kind == engineKind) {
-                        Text("当前", color = Dv.accent, fontSize = 11.sp, letterSpacing = 0.4.sp)
+                    if (kind != engineKind) {
+                        EngineChoice.set(ctx, kind)
+                        status = "已切换到${kind.label}"
+                        showEngine = false
                     }
                 }
-                Hairline(alpha = 0.06f)
             }
-            Spacer(Modifier.height(8.dp))
             Text(
                 "两个引擎的参数互不相通：各自记住自己的调整，存配方也分开列。",
                 color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 6.dp),
             )
-            Spacer(Modifier.height(4.dp))
-            ActionRow("关闭") { showEngine = false }
         }
     }
 
@@ -5212,18 +5578,16 @@ fun SpektraScreen(
             // 一页设置撑满整屏时，顶栏贴着状态栏、底栏贴着手势条，读起来像
             // 另一个 App 的"设置页"，而不是从控制面板升起来的一张表。收到
             // 82% 之后它是一张**卡片**：四周留出机身的黑，圆角也终于看得见。
-            Column(Modifier.fillMaxWidth().fillMaxHeight(0.82f)
-                .padding(start = 20.dp, end = 20.dp, bottom = 20.dp)
-                .shadow(elevation = 32.dp, shape = RoundedCornerShape(Dv.rSheet), clip = false,
-                    ambientColor = Color.Black, spotColor = Color.Black)
-                // [r115] 导出层也是真玻璃：它盖在主界面上，玻璃里是那张照片和面板的
-                // 模糊倒影。上一代这里 fill=0.985，几乎不透 —— 那么"圆角 + 描边"
-                // 就只是装饰，因为它和一块实心板没有区别。
-                .clip(RoundedCornerShape(Dv.rSheet))
-                .background(Dv.panel)
-                .border(1.dp, Dv.Edge.idle, RoundedCornerShape(Dv.rSheet))
-                .clipToBounds()
-                .clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+            // [第 9 轮 P0-6 / §2.6.4] 导出弹层只换皮、不改布局/字段/48dp 行高：
+            // 根底改 skin_panel_body 同源金属 + 28dp 顶角 + 顶部 1dp track 高光。
+            SkinPageSurface(
+                Modifier.fillMaxWidth().fillMaxHeight(0.90f)
+                    .clickable(remember { MutableInteractionSource() }, indication = null) {},
+                topCorner = 28.dp,
+            ) {
+                Column(Modifier.fillMaxWidth().fillMaxHeight().clipToBounds()) {
+                    Box(Modifier.fillMaxWidth().height(1.dp)
+                        .background(Dv.track.copy(alpha = 0.55f)))
                 if (exporting) {
                     // [r15] 导出进度重做。旧版是 Material 对话框里塞一张玻璃卡片：
                     // 一条 4dp 的条 + 「✓ ● ○」三个字符 + 五段 9sp 中文横排，
@@ -5262,13 +5626,8 @@ fun SpektraScreen(
                             Text("/$total", color = Dv.label3, fontSize = Dv.Type.title.sp,
                                 modifier = Modifier.padding(start = 4.dp, bottom = 10.dp))
                         }
-                        Spacer(Modifier.height(14.dp))
-                        // 2dp 进度线，全宽，不加圆角、不加渐变收口
-                        Box(Modifier.fillMaxWidth().height(2.dp).background(Dv.Surface.raised)) {
-                            Box(Modifier.fillMaxWidth(frac.coerceIn(0f, 1f)).fillMaxHeight()
-                                .background(Dv.accent))
-                        }
-                        Spacer(Modifier.height(20.dp))
+                        // [导出进度条辉光 v2] 36dp 辉光管，吃掉原 14+2+20=36dp 占位，零布局变化
+                        DeyvaNixieProgress(frac.coerceIn(0f, 1f))
                         Hairline(alpha = 0.08f)
                         progress.forEachIndexed { i, st ->
                             val lit = st.done || st.active
@@ -5332,6 +5691,7 @@ fun SpektraScreen(
                                 if (eng == null || sess == 0L) { status = "引擎未就绪，无法导出"; onDone(); return@ExportPanel }
                                 exporting = true; exportOk = null
                                 exportInfo = "$stem.${fmt.ext}"
+                                DepthBokehGuard.busy = true
                                 Thread {
                                     // 重建引擎会换掉 eng/session，导出后续每一步都必须跟着换。
                                     // 以前这里捕获的是外层的 val，设备丢失重建后继续用旧句柄。
@@ -5781,9 +6141,22 @@ fun SpektraScreen(
                                             if (v !== fullRaw) fullRaw.recycle()
                                             v
                                         } else fullRaw
-                                        val full = if (tone.isIdentity) fullBase else
+                                        var full = if (tone.isIdentity) fullBase else
                                             (if (!diView) Layer2.apply16(out16.px, out16.w, out16.h, tone) else null)
                                                 ?: Layer2.apply(fullBase, tone)
+                                        // [r171.9.99] 开源色彩后处理提前到 full 生成后：普通导出和
+                                        // Ultra HDR 预编码都共用 full，不能只在编码前的 out 上做，
+                                        // 否则 HDR 分支会整张漏掉 Oklab / 光谱染色 / 光源白平衡。
+                                        val gradedFull = ossGrade(full, fullRes = true)
+                                        if (gradedFull !== full) {
+                                            full.recycle()
+                                            full = gradedFull
+                                        }
+                                        val bokehFull = applyPhotoDepthBokeh(ctx, full, ossState)
+                                        if (bokehFull !== full) {
+                                            full.recycle()
+                                            full = bokehFull
+                                        }
                                         if (!tone.isIdentity) {
                                             Diagnostics.log("export", "Layer2 已应用 ${full.width}x${full.height} " +
                                                 "色温=${"%.0f".format(tone.temp)} 对比=${"%.0f".format(tone.contrast)} " +
@@ -5791,6 +6164,12 @@ fun SpektraScreen(
                                                 "暗角=${"%.0f".format(tone.vignette)}")
                                         }
                                         var out = full
+                                        // 开源色彩 / 深度虚化只在 8-bit 域实现；TIFF 若继续把原始
+                                        // out16 交给编码器，成品会整张漏掉这些效果。此时传 null，
+                                        // 让编码器从已后处理的 out 流式写 16-bit TIFF。
+                                        val has8BitPost = OssColorLab.active(ossState, ossImported, ossPaperBands) ||
+                                            (ossState.depthBokeh && ossState.depthAperture <= 16f)
+                                        val frame16ForExport = if (has8BitPost) null else out16
                                         // [r27] 配方文本抽成一个带尺寸入参的小函数：HDR JPEG 要在
                                         // 缩放之前就把 EXIF 算好（它走预编码字节，绕过了后面那条
                                         // 写 EXIF 的链），而普通格式要用缩放**之后**的真实像素数。
@@ -5949,6 +6328,22 @@ fun SpektraScreen(
                                             // 16 bit 缓冲在 full 尺寸下是 4 字节/像素（24 MP ≈ 96 MB 的
                                             // ShortArray），调色用完立即放掉，别留到编码阶段和新分配抢内存。
                                             if (hdrFrame16 != null) hdrFrame16 = null
+                                            // 高光帧必须与主图走同一套开源色彩变换，否则 HDR 增益图
+                                            // 算出的亮部相对主图会偏色（尤其光源白平衡与色相旋转）。
+                                            val hf0 = hdrFrame
+                                            if (hf0 != null && OssColorLab.active(ossState, ossImported, ossPaperBands)) {
+                                                val hf1 = ossGrade(hf0, fullRes = true)
+                                                if (hf1 !== hf0) hf0.recycle()
+                                                hdrFrame = hf1
+                                            }
+                                            // 高光帧也要走同一套深度虚化，否则 HDR 增益图算出的
+                                            // 亮部失焦轮廓会和主图错位。
+                                            val hf2 = hdrFrame
+                                            if (hf2 != null && ossState.depthBokeh && ossState.depthAperture <= 16f) {
+                                                val hf3 = applyPhotoDepthBokeh(ctx, hf2, ossState)
+                                                if (hf3 !== hf2) hf2.recycle()
+                                                hdrFrame = hf3
+                                            }
                                             runCatching {
                                                 val exif1 = Exporter.exifApp1(ctx, full,
                                                     exportMeta(full.width, full.height), srcExif,
@@ -5971,6 +6366,8 @@ fun SpektraScreen(
                                                 out = Bitmap.createScaledBitmap(out, (out.width * s).toInt(), (out.height * s).toInt(), true)
                                             }
                                         }
+                                        // [r171.9.99] 开源色彩后处理已在 full 生成处按原分辨率完成，
+                                        // 此处不再重复（HDR 预编码分支也走同一份 full）。
                                         setStep(3, true, false); setStep(4, false, true)
                                         // [r11 第 4 批] 文件名由命名 token 拼出来（原片名/胶片/相纸/日期），
                                         // 不再是 "IMG_秒数"。重名时 Exporter 会在文件目录里自动加 _2，
@@ -6000,7 +6397,7 @@ fun SpektraScreen(
                                             val f = File(ctx.cacheDir, "$name.${fmt.ext}")
                                             val hb = preEncoded
                                             val ok = runCatching {
-                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, renderColor, q, meta, srcExif, out16)
+                                                val bytes = hb ?: (Exporter.encodeBytes(out, fmt, renderColor, q, meta, srcExif, frame16ForExport)
                                                     ?: error("编码失败"))
                                                 FileOutputStream(f).use { it.write(bytes) }
                                             }.isSuccess
@@ -6038,7 +6435,7 @@ fun SpektraScreen(
                                                 exportOk = ok
                                                 status = if (ok) "已导出 ${fmt.label}（${out.width}×${out.height}）" else "导出失败"
                                             } else {
-                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, renderColor, q, saveDest == 0, name, meta, srcExif, out16)
+                                                val (ok, actualExt) = Exporter.encodeAndSave(ctx, out, fmt, renderColor, q, saveDest == 0, name, meta, srcExif, frame16ForExport)
                                                 setStep(4, true, false)
                                                 Diagnostics.log("export", "保存 ok=$ok 实际格式=$actualExt ${out.width}x${out.height}")
                                                 val dest = if (saveDest == 0) "照片" else "文件"
@@ -6097,6 +6494,9 @@ fun SpektraScreen(
                                         // 成功、失败、以及各处 return@Thread 都会走到这一步。
                                         // 值本来就在 1280 时引擎视为无变化，不会丢缓存。
                                         runCatching { curEng.setParams(curSess, "{\"preview_long_edge\":1280}") }
+                                        DepthBokehGuard.busy = false
+                                        // 导出期间预览虚化被闸门挂起，稍后补算一次让画面回到虚化态
+                                        mainHandler.postDelayed({ onDepthBokehRefresh() }, 300L)
                                         onDone()
                                     }
                                 }.start()
@@ -6105,7 +6505,8 @@ fun SpektraScreen(
                         )
                     }
                 }
-            }
+                }   // Column(fillMaxHeight + clipToBounds)
+            }       // SkinPageSurface
         }
     }
 
@@ -6197,6 +6598,28 @@ fun SpektraScreen(
     // [r100] 五层全屏页面走同一条过渡（`PageOverlay`：轻推 + 淡入）。以前是
     // `if (flag) Page(...)`，开是"啪"地盖上、关是"啪"地消失 —— 整个应用里
     // 动作幅度最大的几处，偏偏是唯一没有动画的几处。
+    // [r171.9.98] 开源组件实验室：与主界面同一套 DvSheet / 暖光材质，不改动原有布局。
+    PageOverlay(showOssLab) {
+        DvSheet("开源组件", meta = "OSS LAB", opaque = true, onDismiss = { showOssLab = false }) {
+            OssLabContent(
+                st = ossState,
+                onState = ::onOssChange,
+                onJumpToFoto = {
+                    showOssLab = false
+                    EngineChoice.set(ctx, EngineKind.FOTU)
+                    fotuJumpLens++
+                },
+                onApplyPaper = ::applyOssPaper,
+                status = { status = it },
+                fotuCfg = fotuCfg,
+                onFotuCfg = { fotuCfg = it },
+                libraryRev = ossLibRev,
+                onLibraryChange = ::onOssLibraryChange,
+                onDepthBokehRefresh = ::onDepthBokehRefresh,
+            )
+        }
+    }
+
     PageOverlay(showExports) {
         ExportedFilmsPage(
             onClose = { showExports = false },
@@ -7012,6 +7435,8 @@ private fun overscanRatios(
 // 导入时顺带生成的预览小图长边：缩略图源与「长按看原图」都用它。
 // 45 MP 的全幅 float 是 440 MB，堆上不会再放这一份。
 private const val IMPORT_PREVIEW_EDGE = 1600
+/** FotoFilm 预览长边：与最终画布同尺寸，宿主一次出图，不再渲大后二次缩放。 */
+private const val FOTU_PREVIEW_EDGE = 1400
 
 private data class RawImport(
     val session: RawSession,
@@ -7079,7 +7504,9 @@ private fun importRaw(ctx: Context, uri: Uri, eng: SpektraEngine): RawImport? {
     }
 }
 
-private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, Int>? {
+private fun decodePhotoToFloat(
+    ctx: Context, uri: Uri, engine: SpektraEngine? = null,
+): Triple<FloatArray, Int, Int>? {
     val resolver = ctx.contentResolver
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -7089,8 +7516,19 @@ private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, 
     // 4096×3072 的 JPEG 进来被压到 3000，导出时再想「全尺寸」也拿不回来。
     // 按堆分档，小内存机保持原值。
     val maxEdge = if (Runtime.getRuntime().maxMemory() >= 384L * 1024 * 1024) 4096 else 3000
+    // [r171.9.103] 批量冲洗 / 叠片 / 解码曲线重算这条栅格解码路径以前只看堆，
+    // 不看 GPU 单块 SSBO 上限。Adreno 750（8 Gen 3）的 maxStorageBufferRange
+    // 只有 128 MiB，4096×3072×3×4 = 151 MB 的源平面在 open 时分配得出来，
+    // 但 renderFrame 的第一个 kernel `spk_cctf_decode` 绑整块平面就报
+    // `buffer exceeds maxStorageBufferRange`，整批照片无一幸免。
+    // 单张导入走的是 GpuBudget.workPixels，本来就已经按这条硬上限降过采样；
+    // 这里把同一条硬上限补进公共解码器，两条路径口径一致。
+    val gpuMaxPx = engine?.let { (GpuBudget.hardRangeBytes(it) / GpuBudget.BYTES_PER_PX).toLong() }
+        ?: Long.MAX_VALUE
+    val sampleEdge = minOf(maxEdge.toLong(), kotlin.math.sqrt(gpuMaxPx.toDouble()).toLong())
+        .coerceAtLeast(640L).toInt()
     var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= sampleEdge) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
     var bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
     // r148.4：旋转和缩放都会 new 出一张新位图。原来直接 `bmp = ...` 覆盖，上一张
@@ -7098,7 +7536,10 @@ private fun decodePhotoToFloat(ctx: Context, uri: Uri): Triple<FloatArray, Int, 
     // 每条解码曲线松手再一次），低内存机型会直接 OOM，被上层吞成"应用失败"。
     val rotated = applyExifRotation(bmp, uri, ctx)
     if (rotated !== bmp) { runCatching { bmp.recycle() }; bmp = rotated }
-    val scale = minOf(1f, maxEdge.toFloat() / maxOf(bmp.width, bmp.height))
+    val pixelScale = kotlin.math.sqrt(
+        gpuMaxPx.toDouble() / (bmp.width.toDouble() * bmp.height),
+    ).toFloat()
+    val scale = minOf(1f, maxEdge.toFloat() / maxOf(bmp.width, bmp.height), pixelScale)
     if (scale < 1f) {
         val nw = (bmp.width * scale).toInt().coerceAtLeast(1); val nh = (bmp.height * scale).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
@@ -7360,3 +7801,130 @@ private fun Uri.fileSibling(ext: String): Uri? = runCatching {
     val f = java.io.File("$base.$ext")
     if (f.exists() && f.length() > 0) Uri.fromFile(f) else null
 }.getOrNull()
+
+/**
+ * 深度点选对焦准星：仪器式细环 + 四象限刻度，琥珀安全灯色。
+ * 落在照片内部，跟着照片一起缩放/平移；本体按 1/scale 反缩放保持物理尺寸。
+ */
+@Composable
+private fun DepthFocusReticle(
+    u: Float, v: Float,
+    invScale: Float,
+    busy: Boolean,
+    reduceMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val settle = remember { Animatable(1.32f) }
+    LaunchedEffect(u, v) {
+        if (reduceMotion) settle.snapTo(1f)
+        else {
+            settle.snapTo(1.32f)
+            settle.animateTo(1f, Motion.settle())
+        }
+    }
+    val spin by rememberInfiniteTransition(label = "depthFocusSpin").animateFloat(
+        initialValue = 0f, targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing)),
+        label = "spin",
+    )
+    val amber = Dv.accent
+    val ink = Color(0xCC140E09)
+    Canvas(modifier) {
+        val cx = u * size.width
+        val cy = v * size.height
+        val center = Offset(cx, cy)
+        val s = invScale * settle.value
+        val r = 14.dp.toPx() * s
+        val sw = 1.25.dp.toPx() * invScale
+        // 深褐衬线：亮部背景上琥珀细环也读得清，不用额外的深色遮罩
+        drawCircle(ink, r + (sw + 1.6.dp.toPx() * invScale) / 2f, center,
+            style = Stroke(sw + 1.6.dp.toPx() * invScale))
+        drawCircle(amber, r, center, style = Stroke(sw))
+        val tickIn = r + 3.dp.toPx() * invScale
+        val tickOut = tickIn + 5.5.dp.toPx() * invScale
+        for (deg in listOf(0f, 90f, 180f, 270f)) {
+            val a = Math.toRadians(deg.toDouble())
+            val dx = cos(a).toFloat()
+            val dy = sin(a).toFloat()
+            val a0 = Offset(cx + dx * tickIn, cy + dy * tickIn)
+            val a1 = Offset(cx + dx * tickOut, cy + dy * tickOut)
+            drawLine(ink, a0, a1, strokeWidth = 2.8.dp.toPx() * invScale, cap = StrokeCap.Round)
+            drawLine(amber, a0, a1, strokeWidth = 1.2.dp.toPx() * invScale, cap = StrokeCap.Round)
+        }
+        val dot = 2.2.dp.toPx() * invScale
+        drawCircle(ink, dot + 1.dp.toPx() * invScale, center)
+        drawCircle(amber, dot, center)
+        if (busy) {
+            val ar = r + 7.dp.toPx() * invScale
+            val box = Size(ar * 2f, ar * 2f)
+            val tl = Offset(cx - ar, cy - ar)
+            drawArc(amber.copy(alpha = 0.82f), spin, 64f, false, tl, box,
+                style = Stroke(1.4.dp.toPx() * invScale, cap = StrokeCap.Round))
+            drawArc(amber.copy(alpha = 0.82f), spin + 180f, 64f, false, tl, box,
+                style = Stroke(1.4.dp.toPx() * invScale, cap = StrokeCap.Round))
+        }
+    }
+}
+
+/**
+ * [第 9 轮 P0-3 / §2.3] 冲洗页与引擎弹层共用的引擎铭牌：透明底透出 skin_panel_body
+ * 颗粒与横向光带，只用左右内缩 16dp 的 1dp track 细框 + 选中 1px 上缘高光 +
+ * panelTop α0.06 顶部渐变；禁止 panelTop / panel 不透明平涂与独立颗粒卡。
+ */
+@Composable
+private fun EngineNameplate(
+    index: Int,
+    kind: EngineKind,
+    desc: String,
+    selected: Boolean,
+    fotuReady: Boolean,
+    fotuUnavailableReason: String?,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(4.dp)
+    val hi = if (DvTheme.night.value) Color(0xFF6E6B68) else Color.White.copy(alpha = 0.7f)
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = Dv.Space.gutter, vertical = 4.dp)
+            .clip(shape)
+            .drawBehind {
+                if (selected) {
+                    drawRect(
+                        Brush.verticalGradient(
+                            listOf(Dv.panelTop.copy(alpha = 0.06f), Color.Transparent),
+                            endY = size.height * 0.6f,
+                        ),
+                        size = Size(size.width, size.height * 0.6f),
+                    )
+                    drawLine(hi, Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
+                }
+            }
+            .border(1.dp, Dv.track.copy(alpha = if (selected) 0.85f else 0.55f), shape)
+            .iosTap(pressDim = 0.72f, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("%02d".format(index), color = Dv.label3, fontSize = 10.sp,
+                fontFamily = Dv.mono, modifier = Modifier.width(24.dp))
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(kind.label, color = Dv.label1, fontSize = 17.sp,
+                    fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal)
+                Spacer(Modifier.height(2.dp))
+                Text(desc, color = Dv.label3, fontSize = 11.sp,
+                    lineHeight = 14.sp, maxLines = 2)
+                if (kind == EngineKind.FOTU && !fotuReady) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("未安装：" + (fotuUnavailableReason ?: "缺少引擎库或胶片档案"),
+                        color = Dv.red, fontSize = 11.sp, lineHeight = 14.sp)
+                }
+            }
+            if (selected) {
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accentText))
+                Spacer(Modifier.width(4.dp))
+                Text("当前", color = Dv.accentText, fontSize = 12.sp)
+            }
+        }
+    }
+}

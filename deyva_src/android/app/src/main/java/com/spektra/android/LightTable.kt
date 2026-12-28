@@ -70,6 +70,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.abs
@@ -127,7 +128,26 @@ private val LtPad = 6.dp                 // 灯箱面到画布边的距离（留
 private val LtRadius = 28.dp
 private val LtCorner = 1.dp              // 片角：片子是硬质薄片，圆角只用来去锯齿
 private val LtLoupeR = 72.dp
-private val LtBg = Color(0xFF070708)
+private val LtBg = Color(0xFF120B07)
+
+/**
+ * r171.9.92：灯箱专用暗色 token。
+ *
+ * 观片台是固定暗台的独立场景（灯箱本来就是一块黑台面），此前却直接用了
+ * 跟随全局主题的 Dv.Surface / Dv.label*：切到日光模式后按钮底色变成
+ * 黑 6%、文字变成近黑，整排控件灰扑扑压在暗玻璃上，边界全糊。
+ * 按 ui-ux-pro-max-plus 的 Token-driven theming / State contrast parity，
+ * 把台面自己的语义 token 与全局明/夜主题解耦，两种模式下观片台一致清晰。
+ */
+// [r171.9.94] 灯箱配色同步「暗房光学」：旧铜退位、灰阶提纯
+private val LtInk1 = Color(0xFFF7EDE0)
+private val LtInk2 = Color(0xFFD4BEAA)
+private val LtInk3 = Color(0xFFAD937C)
+private val LtFill = Color(0x1AFFE6BF)
+private val LtFillActive = Color(0x2CFFE6BF)
+private val LtEdge = Color(0x33FFE6BF)
+private val LtEdgeActive = Color(0x70E9A444)
+private val LtAmber = Color(0xFFE9A444)
 
 /** 整张片的长宽比：n 格同一高度并排，总宽 / 片高 */
 private fun LtPlate.aspectRatio(): Float =
@@ -197,6 +217,10 @@ fun LightTablePage(
     var hiBmp by remember { mutableStateOf<ImageBitmap?>(null) }
     var nextId by remember { mutableStateOf(1L) }
     var hint by remember { mutableStateOf<String?>(null) }
+    // r81：照搬 Photon DnCNN 降噪的 UI 状态。降噪生成新片，原片不动。
+    val denoiseScope = rememberCoroutineScope()
+    var denoiseBusy by remember { mutableStateOf(false) }
+    var denoiseProgress by remember { mutableFloatStateOf(0f) }
     // [r148.5] 系统「自动旋转」开关。锁了竖屏就不许横置 —— Activity 那侧由
     // MainActivity 钉在 PORTRAIT，这里只负责把原因写在工具条上方。
     val autoRotate = rememberAutoRotateEnabled()
@@ -567,8 +591,9 @@ fun LightTablePage(
                         else -> "${plates.size}/$LT_MAX"
                     },
                     onBack = onClose,
-                    // [r171.9.9] 关灯时顶栏跟着灯箱一起暗下去。light 是 1.2s
-                    // 的连续动画值，顶栏用同一条曲线渐变，不会比画面先暗/后亮。
+                    // [r171.9.92] 固定暗台面：日光模式下顶栏也保持暗玻璃 + 浅字，
+                    // 与灯箱和按钮同一套 token；关灯时继续沿 light 曲线沉下去。
+                    darkSurface = true,
                     dim = 1f - light,
                 ) {
                     // 灯箱本体的两个开关：刻度尺、灯。放在顶栏是因为它们是"台面"的
@@ -595,7 +620,7 @@ fun LightTablePage(
                     // 全屏时连这 2dp 的黑缝也不留：那两缕黑边在整屏灯箱边上很扎眼
                     .then(
                         if (fullscreen) Modifier
-                        else Modifier.padding(horizontal = 2.dp, vertical = 1.dp)
+                        else Modifier.padding(horizontal = 1.dp, vertical = 1.dp)
                     )
             ) {
                 Canvas(
@@ -925,13 +950,13 @@ fun LightTablePage(
                         // 跟着灯光退成冷灰，才像真的印在亚克力上
                         Text(
                             "灯箱是空的",
-                            color = lerpColor(Color(0xFF6A5E4C), Color(0xFFC6C0B6), 1f - light),
+                            color = lerpColor(Color(0xFF7E6852), Color(0xFFF7EDE0), 1f - light),
                             fontSize = 15.sp, fontWeight = FontWeight.Medium
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "点击右上角「+ 添加」导入成片",
-                            color = lerpColor(Color(0xFF8C7F6B), Color(0xFF9A948A), 1f - light),
+                            color = lerpColor(Color(0xFFA68A70), Color(0xFFA88C72), 1f - light),
                             fontSize = 13.sp
                         )
                     }
@@ -956,7 +981,7 @@ fun LightTablePage(
                 ) {
                     Text(
                         "系统已锁定竖屏 · 横置观片台需先在系统里开启自动旋转",
-                        color = Dv.label3, fontSize = 10.5.sp,
+                        color = LtInk3, fontSize = 10.5.sp,
                         modifier = Modifier.padding(start = 22.dp, end = 22.dp, bottom = 5.dp),
                     )
                 }
@@ -1008,29 +1033,55 @@ fun LightTablePage(
                                 }
                             }
                         }
+                        // r81：AI 降噪 —— 只对单张片生效，结果作为新片摆上灯箱，原片不动。
+                        val selPlate = plates.firstOrNull { it.id == selectedId }
+                        if (selPlate != null && selPlate.frames.size == 1 && !denoiseBusy) {
+                            LtChip("降噪") {
+                                val srcUri = selPlate.frames[0]
+                                denoiseBusy = true
+                                denoiseProgress = 0f
+                                hint = "AI 降噪中…"
+                                denoiseScope.launch {
+                                    val uri = DnDenoise.denoise(ctx, srcUri) { p ->
+                                        denoiseProgress = p
+                                        hint = "AI 降噪 ${(p * 100).toInt()}%"
+                                    }
+                                    denoiseBusy = false
+                                    if (uri != null) {
+                                        hint = "降噪完成 · 新片已摆上灯箱"
+                                        addPlate(listOf(uri))
+                                    } else {
+                                        hint = "降噪失败，原片已保留"
+                                    }
+                                }
+                            }
+                        }
                         LtChip("移除", danger = true) {
                             selectedId?.let { id -> plates = plates.filterNot { it.id == id } }
                             selectedId = null
                         }
                     }
-                    hint?.let { Text(it, color = Orange, fontSize = 11.sp) }
+                    hint?.let { Text(it, color = LtAmber, fontSize = 11.sp) }
                 }
                 }   // Column(方向提示 + 工具条)
             } else if (!fullscreen) {
                 Column(
                     Modifier.fillMaxWidth()
-                        .background(Color(0xFF141416))
+                        .background(Color(0xFF211913))
                         .padding(top = 8.dp, bottom = 10.dp)
                 ) {
+                    // [r171.9.92] 灯箱与底栏之间一条 1px 发丝，光靠黑度差在暗屏上分不出层
+                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(LtEdge.copy(alpha = 0.45f)))
+                    Spacer(Modifier.height(7.dp))
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("选择成片", color = Dv.label1, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("选择成片", color = LtInk1, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.width(10.dp))
                         Row(
                             Modifier.clip(RoundedCornerShape(Dv.rTile))
-                                .background(Color(0x14FFFFFF)).padding(2.dp)
+                                .background(LtFill).padding(2.dp)
                         ) {
                             LtSeg("单张摆放", !stripMode) {
                                 stripMode = false
@@ -1042,7 +1093,7 @@ fun LightTablePage(
                         Text(
                             if (stripMode) "已选 ${stripSel.size}/$LT_STRIP_MAX"
                             else "${plates.size}/$LT_MAX",
-                            color = Dv.label3, fontSize = 11.sp
+                            color = LtInk3, fontSize = 11.sp, fontFamily = Dv.mono
                         )
                     }
                     Spacer(Modifier.height(8.dp))
@@ -1050,7 +1101,7 @@ fun LightTablePage(
                         Box(
                             Modifier.fillMaxWidth().height(96.dp),
                             contentAlignment = Alignment.Center
-                        ) { Text("相册里还没有成片", color = Dv.label3, fontSize = 13.sp) }
+                        ) { Text("相册里还没有成片", color = LtInk3, fontSize = 13.sp) }
                     } else {
                         LazyRow(
                             Modifier.fillMaxWidth().height(92.dp),
@@ -1077,9 +1128,11 @@ fun LightTablePage(
                                 }
                                 Box(
                                     Modifier.size(84.dp).clip(RoundedCornerShape(Dv.rTile))
-                                        .background(Color(0xFF232326))
+                                        .background(Color(0xFF2D221A))
                                         .background(pickBg)
-                                        .iosTap(pressDim = 0.7f) {
+                                        .border(1.dp, if (picked) LtEdgeActive else LtEdge,
+                                            RoundedCornerShape(Dv.rTile))
+                                        .iosTap(pressScale = 0.97f, pressDim = 0.7f) {
                                             if (!stripMode) {
                                                 addPlate(listOf(ph.uri))
                                             } else {
@@ -1103,7 +1156,7 @@ fun LightTablePage(
                                             contentScale = ContentScale.Crop
                                         )
                                     } else {
-                                        Text("…", color = Dv.label3, fontSize = 13.sp)
+                                        Text("…", color = LtInk3, fontSize = 13.sp)
                                     }
                                     if (stripMode) {
                                         Box(
@@ -1132,7 +1185,7 @@ fun LightTablePage(
                         Box(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
                                 .height(42.dp).clip(RoundedCornerShape(Dv.rTile))
-                                .background(if (can) Orange.copy(alpha = 0.22f) else Color(0x12FFFFFF))
+                                .background(if (can) Orange.copy(alpha = 0.22f) else Color(0x1AFFE6BF))
                                 .iosTap(pressDim = 0.6f) {
                                     if (can) {
                                         val n = stripSel.size
@@ -1181,7 +1234,7 @@ fun LightTablePage(
                 if (h != null) {
                     Text(
                         h,
-                        color = Color(0xFFD9CBB2),
+                        color = Color(0xFFFFF1D6),
                         fontSize = 11.sp,
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
@@ -1228,7 +1281,7 @@ fun LightTablePage(
                         }
                         Box(
                             Modifier.width(1.dp).height(14.dp)
-                                .background(Color(0x26FFFFFF))
+                                .background(Color(0x33FFE6BF))
                         )
                         LtMini("退出全屏", false) { fullscreen = false }
                     }
@@ -1350,24 +1403,25 @@ private fun DrawScope.drawLightBox(
     val path = Path().apply { addRoundRect(RoundRect(r, CornerRadius(radius))) }
     clipPath(path) {
         // 底：没点亮的亚克力。室内光从上方来，上沿稍亮，下沿沉一点
+        // [r171.9.94] 关灯态：磨砂亚克力 —— 中心一束极柔的余光，四周压进暗房。
+        // 原来的 #6E6961 斜向灰是一块死板色卡，既没有灯箱的深度也没有光的来源。
         drawRect(
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF6E6961), Color(0xFF605B53), Color(0xFF4E4942)),
-                start = Offset(r.left, r.top),
-                end = Offset(r.right, r.bottom)
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0xFF463627), Color(0xFF34281D), Color(0xFF241A12)),
+                center = Offset(r.center.x, r.center.y - r.height * 0.08f),
+                radius = max(r.width, r.height) * 0.78f,
             ),
             topLeft = r.topLeft,
             size = r.size
         )
-        // 亚克力自己的大面积反光：一整块均匀的灰会假得像色卡
-        val sheenC = Offset(r.center.x, r.center.y - r.height * 0.10f)
+        val sheenC = Offset(r.center.x, r.center.y - r.height * 0.14f)
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(Color(0x12FFFFFF), Color(0x00FFFFFF)),
+                colors = listOf(Color(0x0DFFFFFF), Color(0x00FFFFFF)),
                 center = sheenC,
-                radius = r.width * 0.86f
+                radius = r.width * 0.72f
             ),
-            radius = r.width * 0.86f,
+            radius = r.width * 0.72f,
             center = sheenC
         )
 
@@ -1383,24 +1437,26 @@ private fun DrawScope.drawLightBox(
                     filterQuality = FilterQuality.High
                 )
             } else {
+                // [r171.9.94] 开灯态：从「全屏均匀暖灰」改成「中心受光、四周自然衰减」
+                // 的磨砂灯箱。一盏灯有光源位置，不是贴了一张卡。
+                val glowC = Offset(r.center.x, r.center.y - r.height * 0.14f)
                 drawRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(Color(0xFFFFFEFA), Color(0xFFFBF3E4), Color(0xFFF2E6D1)),
-                        start = Offset(r.left, r.top),
-                        end = Offset(r.right, r.bottom)
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0xFFFFF8ED), Color(0xFFF8EBD5), Color(0xFFD9C3A3)),
+                        center = glowC,
+                        radius = max(r.width, r.height) * 0.62f
                     ),
                     topLeft = r.topLeft,
                     size = r.size,
                     alpha = level
                 )
-                val glowC = Offset(r.center.x, r.center.y - r.height * 0.06f)
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(Color(0x4DFFFFFF), Color(0x00FFFFFF)),
+                        colors = listOf(Color(0x30FFFFFF), Color(0x00FFFFFF)),
                         center = glowC,
-                        radius = r.width * 0.72f
+                        radius = r.width * 0.68f
                     ),
-                    radius = r.width * 0.72f,
+                    radius = r.width * 0.68f,
                     center = glowC,
                     alpha = level
                 )
@@ -1410,7 +1466,7 @@ private fun DrawScope.drawLightBox(
                 brush = Brush.radialGradient(
                     0f to Color.Transparent,
                     0.62f to Color.Transparent,
-                    1f to Color(0x1A000000),
+                    1f to Color(0x0E000000),
                     center = r.center,
                     radius = max(r.width, r.height) * 0.66f
                 ),
@@ -1420,13 +1476,12 @@ private fun DrawScope.drawLightBox(
             )
         }
 
-        // 灯丝的余温：亮到一半时偏暖，全亮或全灭时都不暖。真实灯箱的灯管
-        // 在起亮和熄灭的中间状态就是这种橘色，不是简单的线性淡入淡出。
+        // 灯丝余温：低饱和旧铜，只在起亮/熄灭中间状态出现，不把整块灯板染橙
         if (level in 0.01f..0.985f) {
             val warm = sin(PI.toFloat() * level) * (1f - level)
             if (warm > 0.002f) {
                 drawRect(
-                    color = Color(0xFFFF9A3C).copy(alpha = 0.30f * warm),
+                    color = Color(0xFFE9A444).copy(alpha = 0.16f * warm),
                     topLeft = r.topLeft,
                     size = r.size
                 )
@@ -1434,6 +1489,15 @@ private fun DrawScope.drawLightBox(
         }
 
         if (ruler) drawBoardRuler(r, tm, pan)
+
+        // [r171.9.92] 内沿 1px 发丝：把灯箱面与黑台精确分开，不靠一圈粗黑缝
+        drawRoundRect(
+            color = LtEdge,
+            topLeft = r.topLeft,
+            size = r.size,
+            cornerRadius = CornerRadius(radius),
+            style = Stroke(width = 1.dp.toPx()),
+        )
     }
 }
 
@@ -1449,7 +1513,7 @@ private fun DrawScope.drawBoardRuler(r: Rect, tm: TextMeasurer?, pan: Offset = O
     if (mm <= 0.4f) return
     val band = 20.dp.toPx()
     // 亚克力上印的墨：偏暖的黑，不能是纯黑（纯黑在灯箱上像贴图）
-    val ink = Color(0xFF2B2620)
+    val ink = Color(0xFF2A1C12)
     val major = max(6f, 1.dp.toPx() * 0.9f)
     val minor = max(4f, 1.dp.toPx() * 0.5f)
 
@@ -1656,7 +1720,7 @@ private fun DrawScope.drawPlate(
                         filterQuality = FilterQuality.High
                     )
                 } else {
-                    drawRect(Color(0xFF24201C), r.topLeft, r.size)
+                    drawRect(Color(0xFF2A1C12), r.topLeft, r.size)
                 }
             }
 
@@ -1664,14 +1728,14 @@ private fun DrawScope.drawPlate(
             // 片子本身（clip 里已经挖掉了齿孔）——孔照旧透出下面的亚克力，
             // 那一点点亮边正是"关灯后还看得见片边"的真实感觉。
             if (dim > 0.002f) {
-                drawRect(Color(0xFF0B0A09), rect.topLeft, rect.size, alpha = 0.93f * dim)
+                drawRect(Color(0xFF120B07), rect.topLeft, rect.size, alpha = 0.93f * dim)
                 // 室内光落在片子表面的那层弱反光：灯亮的时候根本看不见，关灯才显出来
                 drawRect(
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            Color.White.copy(alpha = 0.075f * dim),
+                            Color(0xFFFFE6BF).copy(alpha = 0.085f * dim),
                             Color.Transparent,
-                            Color.White.copy(alpha = 0.025f * dim)
+                            Color(0xFFFFE6BF).copy(alpha = 0.030f * dim)
                         ),
                         start = Offset(tl.x, tl.y),
                         end = Offset(tl.x + w, tl.y + h * 0.9f)
@@ -1703,16 +1767,21 @@ private fun DrawScope.drawPlate(
 
 @Composable
 private fun LtSeg(label: String, active: Boolean, onClick: () -> Unit) {
+    var pressed by remember { mutableStateOf(false) }
     Box(
-        Modifier.height(28.dp).clip(RoundedCornerShape(Dv.rTile))
-            .background(if (active) Color(0x30FFFFFF) else Color.Transparent)
-            .iosTap(pressDim = 0.7f) { onClick() }
+        Modifier.height(28.dp)
+            // [r171.9.93] 灯箱分段也接入机加工五层：选中为琥珀铭牌，未选为刻字槽
+            .then(if (active) Modifier.instrumentSurface(
+                Dv.rTile, LtFillActive, pressed = pressed, elevated = true, rim = LtEdgeActive)
+                  else Modifier.instrumentWell(Dv.rTile, base = Color(0xFF4A2E16).copy(alpha = 0.10f), depth = 0.05f))
+            .iosTap(pressScale = 0.96f, pressDim = 0.7f,
+                onPressedChange = { pressed = it }) { onClick() }
             .padding(horizontal = 11.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            color = if (active) Color.White else Dv.label3,
+            color = if (active) LtInk1 else LtInk3,
             fontSize = 13.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
         )
@@ -1732,54 +1801,59 @@ private fun LtSeg(label: String, active: Boolean, onClick: () -> Unit) {
  */
 @Composable
 private fun LtTopChip(label: String, active: Boolean = false, onClick: () -> Unit) {
+    var pressed by remember { mutableStateOf(false) }
     Box(
-        Modifier.height(38.dp).clip(androidx.compose.foundation.shape.CircleShape)
-            .background(
-                if (active) Dv.accent
-                else Dv.Surface.flat
+        Modifier.height(38.dp)
+            .instrumentSurface(
+                Dv.rBtn,
+                base = if (active) LtAmber.copy(alpha = 0.16f) else LtFill,
+                pressed = pressed, elevated = true,
+                rim = if (active) LtEdgeActive else LtEdge,
             )
-            .then(if (active) Modifier else Modifier.border(1.dp, Dv.Surface.raised,
-                androidx.compose.foundation.shape.CircleShape))
-            .iosTap(pressScale = 0.95f, pressDim = 0.6f) { onClick() }
+            .iosTap(pressScale = 0.94f, pressDim = 0.6f, haptic = true,
+                onPressedChange = { pressed = it }) { onClick() }
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = if (active) Dv.accentInk else Dv.label2,
+        Text(label, color = if (active) LtAmber else LtInk2,
             fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
     }
 }
 
-/** 底栏 / 面板里的工具块：玻璃胶囊。开 = 白 14% + 白字；危险 = 红 12% + 红字。 */
+/** 底栏 / 面板里的工具块：灯箱暗玻璃胶囊。开 = 琥珀描边 + 暖白字；危险 = 红边红字。 */
 @Composable
 private fun LtChip(label: String, active: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
+    var pressed by remember { mutableStateOf(false) }
     Box(
-        Modifier.height(40.dp).clip(androidx.compose.foundation.shape.CircleShape)
-            .background(
-                when {
-                    danger -> Dv.red.copy(alpha = 0.13f)
-                    active -> Dv.Surface.active
-                    else -> Dv.Surface.flat
-                }
+        Modifier.height(40.dp)
+            .instrumentSurface(
+                Dv.rBtn,
+                base = when {
+                    danger -> Color(0xFFC5382B).copy(alpha = 0.16f)
+                    active -> LtFillActive
+                    else -> LtFill
+                },
+                pressed = pressed, elevated = true,
+                rim = when {
+                    danger -> Color(0xFFC5382B).copy(alpha = 0.42f)
+                    active -> LtEdgeActive
+                    else -> LtEdge
+                },
             )
-            .border(1.dp,
-                when {
-                    danger -> Dv.red.copy(alpha = 0.38f)
-                    active -> Color.White.copy(alpha = 0.18f)
-                    else -> Dv.Surface.raised
-                }, androidx.compose.foundation.shape.CircleShape)
             .padding(horizontal = 15.dp)
-            .iosTap(pressScale = 0.95f, pressDim = 0.6f) { onClick() },
+            .iosTap(pressScale = 0.94f, pressDim = 0.6f, haptic = true,
+                onPressedChange = { pressed = it }) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
             color = when {
-                danger -> Dv.red
-                active -> Dv.label1
-                else -> Dv.label2
+                danger -> Color(0xFFFF8B7D)
+                active -> LtAmber
+                else -> LtInk2
             },
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
         )
     }
 }
@@ -1787,16 +1861,18 @@ private fun LtChip(label: String, active: Boolean = false, danger: Boolean = fal
 /** 全屏工具条上的小条目：26dp 高、无底色的细按钮，尽量不挡片 */
 @Composable
 private fun LtMini(label: String, active: Boolean, onClick: () -> Unit) {
+    var pressed by remember { mutableStateOf(false) }
     Box(
         Modifier.height(28.dp)
-            .background(if (active) Dv.raisedHigh else Color.Transparent)
+            .then(if (active || pressed) Modifier.instrumentSurface(
+                Dv.rTile, LtFillActive, pressed = pressed && !active) else Modifier)
             .padding(horizontal = 11.dp)
-            .iosTap(pressDim = 0.55f) { onClick() },
+            .iosTap(pressDim = 0.55f, onPressedChange = { pressed = it }) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            color = if (active) Dv.label1 else Dv.label2,
+            color = if (active) LtAmber else LtInk2,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium
         )

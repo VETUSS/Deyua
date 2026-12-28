@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +27,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -34,13 +37,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -160,6 +166,15 @@ data class FotufilmCfg(
     val diffusionGrade: Float = 0.19f,
     val diffusionStrength: Float = 1.0f,
     val diffusionFocal: Float = 50f,
+    // Shitsukan Diffusion Kit 1.0.2（MIT）配方参数，仅 diffusionFamily == "shitsukan" 时生效
+    val shitsukanThreshold: Float = 0.70f,
+    val shitsukanSoftness: Float = 0.20f,
+    val shitsukanVeil: Float = 0.08f,
+    val shitsukanHighlightStart: Float = 0.65f,
+    val shitsukanDesat: Float = 0.35f,
+    val shitsukanBlackSuppress: Float = 0.80f,
+    val shitsukanBloomGain: Float = 1.00f,
+    val shitsukanRadius: Float = 1.00f,
     val scanNegative: Boolean = false,
     val rebateFormat: String = "135",
     val rebateHoles: String = "white",
@@ -247,7 +262,9 @@ fun FotufilmCfg.resetTab(tab: String): FotufilmCfg = when (tab) {
         scanContrast = 0.6f, scanLight = "white", scanNeutralize = 0f, scanTrimLow = 0f, scanTrimHigh = 0f)
     "grain" -> copy(grain = 1.0f, grainSize = 1.0f, filmGrain = false, grainColour = 1.0f, grainSoft = 1.0f, grainR = 1.0f, grainG = 1.0f, grainB = 1.0f, mottle = 0.0f)
     "halo" -> copy(halation = 1.0f, halationColour = 0.0f, couplerReach = 1.0f, couplerRG = 1.0f, couplerGB = 1.0f, couplerSelf = 1.0f)
-    "lens" -> copy(fringe = 0.0f, fringeRadius = 100.0f, condenser = false, diffusionFamily = "none", diffusionGrade = 0.19f, diffusionStrength = 1.0f, diffusionFocal = 50f, wrattenFilter = "none")
+    "lens" -> copy(fringe = 0.0f, fringeRadius = 100.0f, condenser = false, diffusionFamily = "none", diffusionGrade = 0.19f, diffusionStrength = 1.0f, diffusionFocal = 50f,
+        shitsukanThreshold = 0.70f, shitsukanSoftness = 0.20f, shitsukanVeil = 0.08f, shitsukanHighlightStart = 0.65f,
+        shitsukanDesat = 0.35f, shitsukanBlackSuppress = 0.80f, shitsukanBloomGain = 1.00f, shitsukanRadius = 1.00f, wrattenFilter = "none")
     "paper" -> copy(printer = false, printerLamp = 3200.0f, printerM = 0.4f, printerY = 0.5f, printerEv = 0.0f, printerR = 25.0f, printerG = 25.0f, printerB = 25.0f, printerPreflash = 0.0f, printLight = "", digitalRef = "")
     "view" -> copy(vTemp = 0.0f, vTint = 0.0f, vExp = 0.0f, vCon = 0.0f, vBri = 0.0f, vSat = 0.0f, vHi = 0.0f, vSh = 0.0f, vBlk = 0.0f, vWht = 0.0f, vVig = 0.0f, vSharp = 0.0f, vTex = 0.0f)
     "frame" -> copy(printFrame = "none", printFrameGate = "135", gaugeMm = 0f, pfCamera = "panoramic", pfFrames = 1.0f, pfFrameNo = 1.0f, pfMargin = 1.0f, pfFx = 0.0f, pfFy = 0.0f, edgeText = true, rebateOn = false, rebateFormat = "135", rebateHoles = "white", rebateCarrier = "none", rebateFog = 0.0f, rebateLeaks = 0.0f, rebateFrameNo = 0.0f, rebateFNum = 0.0f, rebateCamSeed = 1.0f, rebateFrameSeed = 1.0f, dateOn = false, dateText = "", dateInk = "amber", datePlacement = "frame", dateCorner = "br", dateStyle = "lcd", dateSize = 1.0f, dateEv = 5.5f, dateInsetX = 3.0f, dateInsetY = 2.4f)
@@ -347,6 +364,14 @@ fun FotufilmCfg.isDirty(key: String): Boolean = when (key) {
     "diffusionGrade" -> diffusionGrade != FOTO_DEFAULT.diffusionGrade
     "diffusionStrength" -> diffusionStrength != FOTO_DEFAULT.diffusionStrength
     "diffusionFocal" -> diffusionFocal != FOTO_DEFAULT.diffusionFocal
+    "shitsukanThreshold" -> shitsukanThreshold != FOTO_DEFAULT.shitsukanThreshold
+    "shitsukanSoftness" -> shitsukanSoftness != FOTO_DEFAULT.shitsukanSoftness
+    "shitsukanVeil" -> shitsukanVeil != FOTO_DEFAULT.shitsukanVeil
+    "shitsukanHighlightStart" -> shitsukanHighlightStart != FOTO_DEFAULT.shitsukanHighlightStart
+    "shitsukanDesat" -> shitsukanDesat != FOTO_DEFAULT.shitsukanDesat
+    "shitsukanBlackSuppress" -> shitsukanBlackSuppress != FOTO_DEFAULT.shitsukanBlackSuppress
+    "shitsukanBloomGain" -> shitsukanBloomGain != FOTO_DEFAULT.shitsukanBloomGain
+    "shitsukanRadius" -> shitsukanRadius != FOTO_DEFAULT.shitsukanRadius
     "scanNegative" -> scanNegative != FOTO_DEFAULT.scanNegative
     "printer" -> printer != FOTO_DEFAULT.printer
     "edgeText" -> edgeText != FOTO_DEFAULT.edgeText
@@ -437,7 +462,9 @@ fun FotufilmCfg.dirtyTabs(): Set<String> {
     if (isDirty("scanContrast") || isDirty("scanLight") || isDirty("scanNeutralize") || isDirty("scanTrimLow") || isDirty("scanTrimHigh")) out.add("film")
     if (isDirty("grain") || isDirty("grainSize") || isDirty("filmGrain") || isDirty("grainColour") || isDirty("grainSoft") || isDirty("grainR") || isDirty("grainG") || isDirty("grainB") || isDirty("mottle")) out.add("grain")
     if (isDirty("halation") || isDirty("halationColour") || isDirty("couplerReach") || isDirty("couplerRG") || isDirty("couplerGB") || isDirty("couplerSelf")) out.add("halo")
-    if (isDirty("fringe") || isDirty("fringeRadius") || isDirty("condenser") || isDirty("diffusionFamily") || isDirty("diffusionGrade") || isDirty("diffusionStrength") || isDirty("diffusionFocal")) out.add("lens")
+    if (isDirty("fringe") || isDirty("fringeRadius") || isDirty("condenser") || isDirty("diffusionFamily") || isDirty("diffusionGrade") || isDirty("diffusionStrength") || isDirty("diffusionFocal") ||
+        isDirty("shitsukanThreshold") || isDirty("shitsukanSoftness") || isDirty("shitsukanVeil") || isDirty("shitsukanHighlightStart") ||
+        isDirty("shitsukanDesat") || isDirty("shitsukanBlackSuppress") || isDirty("shitsukanBloomGain") || isDirty("shitsukanRadius")) out.add("lens")
     if (isDirty("wrattenFilter")) out.add("lens")
     if (isDirty("printer") || isDirty("printerLamp") || isDirty("printerM") || isDirty("printerY") || isDirty("printerEv") || isDirty("printerR") || isDirty("printerG") || isDirty("printerB") || isDirty("printerPreflash") || isDirty("printLight") || isDirty("digitalRef")) out.add("paper")
     if (isDirty("vTemp") || isDirty("vTint") || isDirty("vExp") || isDirty("vCon") || isDirty("vBri") || isDirty("vSat") || isDirty("vHi") || isDirty("vSh") || isDirty("vBlk") || isDirty("vWht") || isDirty("vVig") || isDirty("vSharp") || isDirty("vTex")) out.add("view")
@@ -463,11 +490,38 @@ fun FotufilmPanel(
     onAutoAdjust: (() -> Unit)? = null,
     autoAdjustBusy: Boolean = false,
     autoAdjustNote: String? = null,
+    ossState: OssState? = null,
+    onOssState: ((OssState) -> Unit)? = null,
+    onApplyOssPaper: ((ExternalPaper) -> Unit)? = null,
+    libraryRev: Int = 0,
+    onLibraryChange: (() -> Unit)? = null,
+    onDepthBokehRefresh: (() -> Unit)? = null,
+    jumpToLens: Int = 0,
+    // [r171.9.102] 上游 2.4.1 / iOS 1.4.0 的漏光骰子与随机片边
+    onShuffleLeak: (() -> Unit)? = null,
+    onRestoreCameraLeak: (() -> Unit)? = null,
+    canRestoreCameraLeak: Boolean = false,
+    onShuffleEdge: (() -> Unit)? = null,
+    /** [第3轮] 四页签接入时锁定到对应分组（0 胶片 / 1 调色 / 2 冲洗 / 3 出片），
+     *  隐藏面板自带的主分类栏；null 保持原有独立页面行为。 */
+    lockedGroup: Int? = null,
 ) {
     var tab by rememberSaveable { mutableStateOf("films") }
-    var group by rememberSaveable { mutableIntStateOf(FP_GROUP_OF[tab] ?: 0) }
+    var group by rememberSaveable { mutableIntStateOf(lockedGroup ?: (FP_GROUP_OF[tab] ?: 0)) }
     // tab 被别处改变（撤销/恢复/搜索跳转）时，主分类跟着走，不脱节。
-    LaunchedEffect(tab) { group = FP_GROUP_OF[tab] ?: group }
+    LaunchedEffect(tab) { if (lockedGroup == null) group = FP_GROUP_OF[tab] ?: group }
+    LaunchedEffect(lockedGroup) {
+        if (lockedGroup != null) {
+            val gi = lockedGroup.coerceIn(FP_GROUPS.indices)
+            group = gi
+            val keys = FP_GROUPS[gi].second.map { it.first }
+            if (tab !in keys) tab = keys.first()
+        }
+    }
+    // 「开源组件」页的跳转按钮：切到引擎二的「镜头 · 柔光镜组」。
+    LaunchedEffect(jumpToLens) {
+        if (jumpToLens > 0) tab = "lens"
+    }
     val subTabs = FP_GROUPS[group].second
     val stock = FotufilmCatalog.film(cfg.filmId)
     val mediums = remember(cfg.filmId) { FotufilmEngine.mediaFor(cfg.filmId) }
@@ -504,7 +558,7 @@ fun FotufilmPanel(
         l
     }
     val scope = rememberCoroutineScope()
-    val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
+    val tabLabel = when (tab) { "films" -> "胶片"; "media" -> "介质"; "tone" -> "影调"; "colour" -> "色彩"; "view" -> "观看"; "oss" -> "开源"; "film" -> "冲洗"; "grain" -> "颗粒"; "halo" -> "光晕"; "lens" -> "镜头"; "paper" -> "相纸"; "frame" -> "边框"; "sptv" -> "水印"; else -> "" }
     Column(modifier.fillMaxWidth().fillMaxHeight()) {
         Row(
             Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 2.dp, bottom = 2.dp),
@@ -517,17 +571,19 @@ fun FotufilmPanel(
             DvHistButton("重做", canRedo, mirror = true) { onRedo() }
         }
         Box(Modifier.size(1.dp).semantics { liveRegion = LiveRegionMode.Polite; contentDescription = "已进入${tabLabel}页" })
-        Box(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter)) {
-            UnderlineTabs(
-                labels = listOf("胶片", "调色", "冲洗", "出片"),
-                index = group,
-                onSelect = { gi ->
-                    group = gi
-                    val keys = FP_GROUPS[gi].second.map { it.first }
-                    if (tab !in keys) tab = keys.first()
-                },
-                reduceMotion = reduceMotion, numbered = false,
-            )
+        if (lockedGroup == null) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter)) {
+                UnderlineTabs(
+                    labels = listOf("胶片", "调色", "冲洗", "出片"),
+                    index = group,
+                    onSelect = { gi ->
+                        group = gi
+                        val keys = FP_GROUPS[gi].second.map { it.first }
+                        if (tab !in keys) tab = keys.first()
+                    },
+                    reduceMotion = reduceMotion, numbered = false,
+                )
+            }
         }
         Row(Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 2.dp, bottom = 4.dp)) {
             FpTabs(subTabs, tab, dirtyTabs, reduceMotion) { tab = it }
@@ -546,6 +602,7 @@ fun FotufilmPanel(
                 "lens" -> "色边在镜头端；聚光/漫射选放大机。"
                 "paper" -> "开印片机后灯温与滤镜才生效。"
                 "view" -> "观看级调整，不改底片密度。"
+                "oss" -> "开源实验室：与「影调 · 开源实验室」及「更多 → 开源组件」实时同步。"
                 "frame" -> "印刷边框与片边二选一，只生效一层。"
                 "sptv" -> "广电新闻水印整层叠在成片上。"
                 else -> ""
@@ -553,7 +610,9 @@ fun FotufilmPanel(
             Text(note, color = Dv.label3, fontSize = Fp.micro.sp, lineHeight = 16.sp,
                 modifier = Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 10.dp, bottom = 4.dp))
         }
-        Box(Modifier.fillMaxWidth().weight(1f)) {
+        // [第 9 轮 P0-1] 固定 header（状态行 / 四页签 / FpTabs / 说明行）与滚动视口物理分离；
+        // clipToBounds 必须包在滚动容器外层，正文滚到视口顶边即停，绝不画进 header 像素区。
+        Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
             when (tab) {
                 "films" -> FilmsPane(cfg, setCfg, filmListState)
                 "media" -> Column(Modifier.fillMaxWidth().verticalScroll(tabScroll)) {
@@ -597,16 +656,13 @@ fun FotufilmPanel(
                             horizontalArrangement = Arrangement.spacedBy(Fp.cellGap),
                         ) {
                             val gRot = FotoFilmGeometry.normalizedRotation(cfg.geoRotate)
-                            FpAction("旋转 ${if (gRot == 0) "90°" else "$gRot°"}", compact = true,
-                                bg = if (gRot != 0) Dv.accent.copy(alpha = 0.26f) else null) {
+                            FpAction("旋转 ${if (gRot == 0) "90°" else "$gRot°"}", compact = true) {
                                 setCfg(cfg.copy(geoRotate = FotoFilmGeometry.normalizedRotation(gRot + 90)))
                             }
-                            FpAction("水平翻转", compact = true,
-                                bg = if (cfg.geoFlipH) Dv.accent.copy(alpha = 0.26f) else null) {
+                            FpAction("水平翻转", compact = true) {
                                 setCfg(cfg.copy(geoFlipH = !cfg.geoFlipH))
                             }
-                            FpAction("垂直翻转", compact = true,
-                                bg = if (cfg.geoFlipV) Dv.accent.copy(alpha = 0.26f) else null) {
+                            FpAction("垂直翻转", compact = true) {
                                 setCfg(cfg.copy(geoFlipV = !cfg.geoFlipV))
                             }
                             FpAction("复位", compact = true, enabled = !FotoFilmGeometry.isIdentity(cfg)) {
@@ -614,47 +670,50 @@ fun FotufilmPanel(
                                     geoStraighten = 0f, geoPerspV = 0f, geoPerspH = 0f))
                             }
                         }
-                        FpParamBlock("拉直", "%+.1f°".format(cfg.geoStraighten), note="±10° 自动放大裁掉四角", dirty = cfg.isDirty("geoStraighten")) {
+                        FpParamBlock("拉直", "%+.1f°".format(cfg.geoStraighten), note="±10° 自动放大裁掉四角", dirty = cfg.isDirty("geoStraighten"), dotReadout = true) {
                             TickerSlider(cfg.geoStraighten, { setCfg(cfg.copy(geoStraighten = it)) }, onCommit, -10.0f..10.0f, 0.1f, 1.0f, reduceMotion, 0.0f)
                         }
-                        FpParamBlock("垂直透视", "%+.2f".format(cfg.geoPerspV), note="梯形校正 · 上窄下宽原本的样子", dirty = cfg.isDirty("geoPerspV")) {
+                        FpParamBlock("垂直透视", "%+.2f".format(cfg.geoPerspV), note="梯形校正 · 上窄下宽原本的样子", dirty = cfg.isDirty("geoPerspV"), dotReadout = true) {
                             TickerSlider(cfg.geoPerspV, { setCfg(cfg.copy(geoPerspV = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                         }
-                        FpParamBlock("水平透视", "%+.2f".format(cfg.geoPerspH), note="梯形校正 · 左右", dirty = cfg.isDirty("geoPerspH")) {
+                        FpParamBlock("水平透视", "%+.2f".format(cfg.geoPerspH), note="梯形校正 · 左右", dirty = cfg.isDirty("geoPerspH"), dotReadout = true) {
                             TickerSlider(cfg.geoPerspH, { setCfg(cfg.copy(geoPerspH = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                         }
                         // ---- r171.9.60 片幅格式（带比例缩略图）----
                         SectionLabel("片幅格式", 0)
                         FpFormatGrid(cfg.filmFormat) { fmt -> setCfg(cfg.copy(filmFormat = fmt)) }
                         SectionLabel("胶片强度", 1)
-                        FpParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note="1 = 纯胶片，0 = 原片", dirty = cfg.isDirty("filmStrength")) {
+                        FpParamBlock("胶片强度", "%.2f".format(cfg.filmStrength), note="1 = 纯胶片，0 = 原片", dirty = cfg.isDirty("filmStrength"), dotReadout = true) {
                             TickerSlider(cfg.filmStrength, { setCfg(cfg.copy(filmStrength = it)) }, onCommit, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
                         }
                         if (cfg.mediumId == "screen") {
                             FpChoiceGroup("数字参考风格", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { setCfg(cfg.copy(digitalRef = it)) }
                         }
                         SectionLabel("曲线", 3)
-                        FpParamBlock("曝光", "%+.2f 档".format(cfg.exposureEv), note="底片受光量", dirty = cfg.isDirty("exposureEv")) {
-                            TickerSlider(cfg.exposureEv, { setCfg(cfg.copy(exposureEv = it)) }, onCommit, -2.0f..2.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
+                        FpParamBlock("曝光", "%+.2f 档".format(cfg.exposureEv), note="底片受光量", dirty = cfg.isDirty("exposureEv"), dotReadout = true) {
+                            TickerSlider(cfg.exposureEv, { setCfg(cfg.copy(exposureEv = it)) }, onCommit, -2.0f..2.0f, 0.05f, 0.5f, reduceMotion, 0.0f,
+                                endLabels = "−2 档" to "+2 档")
                         }
-                        FpParamBlock("高光", "%+.2f".format(cfg.highlights), note="往右收高光", dirty = cfg.isDirty("highlights")) {
-                            TickerSlider(cfg.highlights, { setCfg(cfg.copy(highlights = it)) }, onCommit, -1.0f..1.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
+                        FpParamBlock("高光", "%+.2f".format(cfg.highlights), note="往右收高光", dirty = cfg.isDirty("highlights"), dotReadout = true) {
+                            TickerSlider(cfg.highlights, { setCfg(cfg.copy(highlights = it)) }, onCommit, -1.0f..1.0f, 0.05f, 0.5f, reduceMotion, 0.0f,
+                                endLabels = "−1" to "+1")
                         }
-                        FpParamBlock("阴影", "%+.2f".format(cfg.shadows), note="往右提阴影", dirty = cfg.isDirty("shadows")) {
-                            TickerSlider(cfg.shadows, { setCfg(cfg.copy(shadows = it)) }, onCommit, -1.0f..1.0f, 0.05f, 0.5f, reduceMotion, 0.0f)
+                        FpParamBlock("阴影", "%+.2f".format(cfg.shadows), note="往右提阴影", dirty = cfg.isDirty("shadows"), dotReadout = true) {
+                            TickerSlider(cfg.shadows, { setCfg(cfg.copy(shadows = it)) }, onCommit, -1.0f..1.0f, 0.05f, 0.5f, reduceMotion, 0.0f,
+                                endLabels = "−1" to "+1")
                         }
                         if (cfg.mediumId == "screen") {
                             FpChoiceGroup("数字参考风格", listOf("" to "自动色阶", "graded-print" to "分级印相", "reference-exposure" to "参考曝光"), cfg.digitalRef) { setCfg(cfg.copy(digitalRef = it)) }
                         }
                         val advOpen_sec2 = sectionOpen.getOrPut("tone|印相（相纸）") { false }
                         FpAdvSection("印相（相纸）", 3, advOpen_sec2, { sectionOpen["tone|印相（相纸）"] = !advOpen_sec2 }) {
-                            FpParamBlock("提暗部", "%.2f".format(cfg.shadowDetail), note="仅数字参考介质", dirty = cfg.isDirty("shadowDetail")) {
+                            FpParamBlock("提暗部", "%.2f".format(cfg.shadowDetail), note="仅数字参考介质", dirty = cfg.isDirty("shadowDetail"), dotReadout = true) {
                                 TickerSlider(cfg.shadowDetail, { setCfg(cfg.copy(shadowDetail = it)) }, onCommit, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                             }
-                            FpParamBlock("收高光", "%.2f".format(cfg.highlightDetail), note="仅数字参考介质", dirty = cfg.isDirty("highlightDetail")) {
+                            FpParamBlock("收高光", "%.2f".format(cfg.highlightDetail), note="仅数字参考介质", dirty = cfg.isDirty("highlightDetail"), dotReadout = true) {
                                 TickerSlider(cfg.highlightDetail, { setCfg(cfg.copy(highlightDetail = it)) }, onCommit, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                             }
-                            FpParamBlock("印相校正", "%.2f".format(cfg.printCorrection), note="往右把偏色收到中性", dirty = cfg.isDirty("printCorrection")) {
+                            FpParamBlock("印相校正", "%.2f".format(cfg.printCorrection), note="往右把偏色收到中性", dirty = cfg.isDirty("printCorrection"), dotReadout = true) {
                                 TickerSlider(cfg.printCorrection, { setCfg(cfg.copy(printCorrection = it)) }, onCommit, 0.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
                             }
                             if (cfg.mediumId == "screen") {
@@ -665,11 +724,14 @@ fun FotufilmPanel(
             if (tab == "colour") {
                         // ---- r171.9.60 白平衡（上游 whiteBalanceGains + 光源照度）----
                         SectionLabel("白平衡", 0)
-                        FpParamBlock("色温", "%.0f K".format(cfg.wbKelvin), note="6504 K 中性 · 2000–12000", dirty = cfg.isDirty("wbKelvin")) {
-                            TickerSlider(cfg.wbKelvin, { setCfg(cfg.copy(wbKelvin = it)) }, onCommit, 2000.0f..12000.0f, 50.0f, 500.0f, reduceMotion, 6504.0f)
+                        // [r171.9.91] 范围交给刻度两端与 D65 锚点，note 只留一句中性说明
+                        FpParamBlock("色温", "%.0f K".format(cfg.wbKelvin), note="6504 K 中性", dirty = cfg.isDirty("wbKelvin")) {
+                            TickerSlider(cfg.wbKelvin, { setCfg(cfg.copy(wbKelvin = it)) }, onCommit, 2000.0f..12000.0f, 50.0f, 500.0f, reduceMotion, 6504.0f,
+                                endLabels = "2000K" to "12000K", neutralMark = "D65")
                         }
-                        FpParamBlock("色调", "%+.0f".format(cfg.wbTint), note="−100 绿 … +100 品红", dirty = cfg.isDirty("wbTint")) {
-                            TickerSlider(cfg.wbTint, { setCfg(cfg.copy(wbTint = it)) }, onCommit, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f)
+                        FpParamBlock("色调", "%+.0f".format(cfg.wbTint), note="绿 / 品红偏移", dirty = cfg.isDirty("wbTint")) {
+                            TickerSlider(cfg.wbTint, { setCfg(cfg.copy(wbTint = it)) }, onCommit, -100.0f..100.0f, 1.0f, 10.0f, reduceMotion, 0.0f,
+                                endLabels = "绿" to "品红")
                         }
                         FpChoiceGroup("光源照度", FotoFilmBalance.SCENE_CHOICES.map { it.first to it.second }, cfg.sceneLight) { setCfg(cfg.copy(sceneLight = it)) }
                         if (cfg.sceneLight == FotoFilmBalance.SCENE_CUSTOM) {
@@ -682,16 +744,20 @@ fun FotufilmPanel(
                             modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 4.dp))
                         SectionLabel("基础", 4)
                         FpParamBlock("饱和度", "%.2f".format(cfg.saturation), note="1 是原样", dirty = cfg.isDirty("saturation")) {
-                            TickerSlider(cfg.saturation, { setCfg(cfg.copy(saturation = it)) }, onCommit, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f)
+                            TickerSlider(cfg.saturation, { setCfg(cfg.copy(saturation = it)) }, onCommit, 0.0f..2.0f, 0.02f, 0.25f, reduceMotion, 1.0f,
+                                endLabels = "0" to "2")
                         }
                         FpParamBlock("鲜艳度", "%+.2f".format(cfg.vibrance), note="只动低饱和", dirty = cfg.isDirty("vibrance")) {
-                            TickerSlider(cfg.vibrance, { setCfg(cfg.copy(vibrance = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
+                            TickerSlider(cfg.vibrance, { setCfg(cfg.copy(vibrance = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f,
+                                endLabels = "−1" to "+1")
                         }
-                        FpParamBlock("色温", "%+.2f".format(cfg.warmth), note="往右暖，往左冷", dirty = cfg.isDirty("warmth")) {
-                            TickerSlider(cfg.warmth, { setCfg(cfg.copy(warmth = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
+                        FpParamBlock("色温", "%+.2f".format(cfg.warmth), note="冷暖细调", dirty = cfg.isDirty("warmth")) {
+                            TickerSlider(cfg.warmth, { setCfg(cfg.copy(warmth = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f,
+                                endLabels = "冷" to "暖")
                         }
-                        FpParamBlock("色调", "%+.2f".format(cfg.tint), note="往右品红，往左绿", dirty = cfg.isDirty("tint")) {
-                            TickerSlider(cfg.tint, { setCfg(cfg.copy(tint = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f)
+                        FpParamBlock("色调", "%+.2f".format(cfg.tint), note="绿 / 品红细调", dirty = cfg.isDirty("tint")) {
+                            TickerSlider(cfg.tint, { setCfg(cfg.copy(tint = it)) }, onCommit, -1.0f..1.0f, 0.02f, 0.25f, reduceMotion, 0.0f,
+                                endLabels = "绿" to "品红")
                         }
                         // ---- r171.9.60 局部选区 ----
                         SectionLabel("局部选区", 0)
@@ -708,7 +774,7 @@ fun FotufilmPanel(
                                     Spacer(Modifier.height(2.dp))
                                     Text("在照片上轻点取点 · 也可以先取中心的默认点", color = Dv.label3, fontSize = Fp.micro.sp, lineHeight = 15.sp)
                                 }
-                                Mono("%.0f%%, %.0f%%".format(java.util.Locale.US, cfg.selU * 100f, cfg.selV * 100f), color = Dv.accentText, size = Fp.label)
+                                DotReadout("%.0f%%, %.0f%%".format(java.util.Locale.US, cfg.selU * 100f, cfg.selV * 100f))
                             }
                             val selDiff = FotoFilmSelective.differsFromMain(cfg)
                             if (!selDiff) {
@@ -872,7 +938,8 @@ fun FotufilmPanel(
                                 modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp))
                         }
                         SectionLabel("柔光镜组", 4)
-                        FpChoiceGroup("类型", FotoFilmDiffusion.families.map { it.id to it.label }, cfg.diffusionFamily, columns = 2) { setCfg(cfg.copy(diffusionFamily = it)) }
+                        val diffFamilies = FotoFilmDiffusion.families.filter { it.id != "shitsukan" || FotoFilmDiffusion.shitsukanAllowed }
+                        FpChoiceGroup("类型", diffFamilies.map { it.id to it.label }, cfg.diffusionFamily, columns = 2) { setCfg(cfg.copy(diffusionFamily = it)) }
                         val diffFam = FotoFilmDiffusion.family(cfg.diffusionFamily)
                         if (diffFam.id != "none") {
                             Text(diffFam.note, color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
@@ -884,6 +951,35 @@ fun FotufilmPanel(
                             }
                             FpParamBlock("焦距", "%.0f mm".format(cfg.diffusionFocal), note="光晕尺度随焦距", dirty = cfg.isDirty("diffusionFocal")) {
                                 TickerSlider(cfg.diffusionFocal, { setCfg(cfg.copy(diffusionFocal = it)) }, onCommit, 24.0f..135.0f, 1.0f, 10.0f, reduceMotion, 50.0f)
+                            }
+                            if (diffFam.id == "shitsukan") {
+                                Text("Shitsukan 配方 · 4-tap Bloom + HighlightExtract + ProMistVeil（MIT）",
+                                    color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                                    modifier = Modifier.padding(horizontal = Dv.Space.gutter, vertical = 2.dp))
+                                FpParamBlock("高光阈值", "%.2f".format(cfg.shitsukanThreshold), note="HighlightExtract 软阈值", dirty = cfg.isDirty("shitsukanThreshold")) {
+                                    TickerSlider(cfg.shitsukanThreshold, { setCfg(cfg.copy(shitsukanThreshold = it)) }, onCommit, 0.0f..2.0f, 0.01f, 0.2f, reduceMotion, 0.70f)
+                                }
+                                FpParamBlock("阈值柔度", "%.3f".format(cfg.shitsukanSoftness), note="软过渡宽度", dirty = cfg.isDirty("shitsukanSoftness")) {
+                                    TickerSlider(cfg.shitsukanSoftness, { setCfg(cfg.copy(shitsukanSoftness = it)) }, onCommit, 0.001f..1.0f, 0.001f, 0.02f, reduceMotion, 0.20f)
+                                }
+                                FpParamBlock("四级光晕", "%.2f×".format(cfg.shitsukanBloomGain), note="4-tap 增益 0.50/0.35/0.20/0.10", dirty = cfg.isDirty("shitsukanBloomGain")) {
+                                    TickerSlider(cfg.shitsukanBloomGain, { setCfg(cfg.copy(shitsukanBloomGain = it)) }, onCommit, 0.0f..4.0f, 0.01f, 0.5f, reduceMotion, 1.00f)
+                                }
+                                FpParamBlock("光晕半径", "%.2f×".format(cfg.shitsukanRadius), note="1:2:4:8 几何半径", dirty = cfg.isDirty("shitsukanRadius")) {
+                                    TickerSlider(cfg.shitsukanRadius, { setCfg(cfg.copy(shitsukanRadius = it)) }, onCommit, 0.4f..3.0f, 0.05f, 0.5f, reduceMotion, 1.00f)
+                                }
+                                FpParamBlock("薄雾", "%.3f".format(cfg.shitsukanVeil), note="ProMistVeil 低频柔化", dirty = cfg.isDirty("shitsukanVeil")) {
+                                    TickerSlider(cfg.shitsukanVeil, { setCfg(cfg.copy(shitsukanVeil = it)) }, onCommit, 0.0f..0.5f, 0.001f, 0.01f, reduceMotion, 0.08f)
+                                }
+                                FpParamBlock("高光起点", "%.2f".format(cfg.shitsukanHighlightStart), note="ProMistVeil 高光去饱和起点", dirty = cfg.isDirty("shitsukanHighlightStart")) {
+                                    TickerSlider(cfg.shitsukanHighlightStart, { setCfg(cfg.copy(shitsukanHighlightStart = it)) }, onCommit, 0.0f..2.0f, 0.01f, 0.2f, reduceMotion, 0.65f)
+                                }
+                                FpParamBlock("黑位抑制", "%.2f".format(cfg.shitsukanBlackSuppress), note="0.8–0.9 黑柔 · 0.3–0.5 白柔", dirty = cfg.isDirty("shitsukanBlackSuppress")) {
+                                    TickerSlider(cfg.shitsukanBlackSuppress, { setCfg(cfg.copy(shitsukanBlackSuppress = it)) }, onCommit, 0.0f..1.0f, 0.01f, 0.25f, reduceMotion, 0.80f)
+                                }
+                                FpParamBlock("高光去饱和", "%.2f".format(cfg.shitsukanDesat), note="ProMistVeil 高光去饱和", dirty = cfg.isDirty("shitsukanDesat")) {
+                                    TickerSlider(cfg.shitsukanDesat, { setCfg(cfg.copy(shitsukanDesat = it)) }, onCommit, 0.0f..1.0f, 0.01f, 0.25f, reduceMotion, 0.35f)
+                                }
                             }
                         }
                 }
@@ -993,6 +1089,25 @@ fun FotufilmPanel(
                             }
                             FpParamBlock("帧种子", "%.0f".format(cfg.rebateFrameSeed), note="张数漏光种子", dirty = cfg.isDirty("rebateFrameSeed")) {
                                 TickerSlider(cfg.rebateFrameSeed, { setCfg(cfg.copy(rebateFrameSeed = it)) }, onCommit, 1.0f..999.0f, 1.0f, 10.0f, reduceMotion, 1.0f)
+                            }
+                            // [r171.9.102] 与引擎一「调校」同源的骰子：两套引擎一起掷。
+                            Row(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("漏光骰子", color = Dv.label1, fontSize = Fp.body.sp)
+                                    Text("换一个漏光位置与形态，不动片边", color = Dv.label3, fontSize = Fp.micro.sp)
+                                }
+                                FpAction("掷骰子", compact = true) { onShuffleLeak?.invoke() }
+                                Spacer(Modifier.width(6.dp))
+                                FpAction("相机自带", compact = true, enabled = canRestoreCameraLeak) { onRestoreCameraLeak?.invoke() }
+                            }
+                            Row(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("随机片边", color = Dv.label1, fontSize = Fp.body.sp)
+                                    Text("换一卷新片基：片边纹理与帧号一起重排", color = Dv.label3, fontSize = Fp.micro.sp)
+                                }
+                                FpAction("重掷", compact = true) { onShuffleEdge?.invoke() }
                             }
                             FpSectionHead("片边规格 · 135/120", 10)
                             FpChoiceGroup("135 系列", listOf("135" to "135 · 36×24", "135_half" to "135 半格", "135_xpan" to "135 · XPan"), cfg.rebateFormat) { setCfg(cfg.copy(rebateFormat = it)) }
@@ -1107,6 +1222,23 @@ fun FotufilmPanel(
                         DvTextRow("节目中文", cfg.sptvProgZh, "地球模块") { setCfg(cfg.copy(sptvProgZh = it)) }
                         DvTextRow("节目英文", cfg.sptvProgEn, "地球模块第二行") { setCfg(cfg.copy(sptvProgEn = it)) }
                 }
+                if (tab == "oss" && ossState != null && onOssState != null) {
+                    // [r171.9.100] 引擎二的开源控制面板：与引擎一「影调 · 开源实验室」、
+                    // 「更多 → 开源组件」共用同一份状态，Shitsukan 8 项参数直接写进 FotufilmCfg。
+                    OssPanelBlocks(
+                        st = ossState,
+                        onState = onOssState,
+                        fotuCfg = cfg,
+                        onFotuCfg = setCfg,
+                        onApplyPaper = { p -> onApplyOssPaper?.invoke(p) },
+                        status = ::note,
+                        modifier = Modifier.padding(horizontal = Fp.gutter),
+                        compact = true,
+                        libraryRev = libraryRev,
+                        onLibraryChange = onLibraryChange,
+                        onDepthBokehRefresh = onDepthBokehRefresh,
+                    )
+                }
                 }
             }
         }
@@ -1118,12 +1250,12 @@ fun FotufilmPanel(
 
 private val FP_GROUPS = listOf<Pair<String, List<Pair<String, String>>>>(
     "胶片" to listOf("films" to "胶片", "media" to "介质"),
-    "调色" to listOf("tone" to "影调", "colour" to "色彩", "view" to "观看"),
+    "调色" to listOf("tone" to "影调", "colour" to "色彩", "view" to "观看", "oss" to "开源"),
     "冲洗" to listOf("film" to "冲洗", "grain" to "颗粒", "halo" to "光晕", "lens" to "镜头"),
     "出片" to listOf("paper" to "相纸", "frame" to "边框", "sptv" to "水印"),
 )
 private val FP_GROUP_OF = mapOf(
-    "films" to 0, "media" to 0, "tone" to 1, "colour" to 1, "view" to 1, "film" to 2, "grain" to 2, "halo" to 2, "lens" to 2, "paper" to 3, "frame" to 3, "sptv" to 3
+    "films" to 0, "media" to 0, "tone" to 1, "colour" to 1, "view" to 1, "oss" to 1, "film" to 2, "grain" to 2, "halo" to 2, "lens" to 2, "paper" to 3, "frame" to 3, "sptv" to 3
 )
 
 
@@ -1145,37 +1277,35 @@ private object Fp {
     val body = Dv.Type.body         // 14f：参数名 / 读数
     val page = Dv.Type.page         // 26f：片名
 
-    val rSm = 8.dp
-    val rMd = 12.dp
-    val rChip = 100.dp
+    // [v2.9 §2/§7] 子页面统一「下半仓」平底语言：无 12dp 卡片、无橙色填充/描边
+    val rSm = 3.dp
+    val rMd = 4.dp
+    val rChip = 3.dp
 
     val gutter = 16.dp
     val tabH = 48.dp
     val tabGap = 8.dp
-    val cellGap = 6.dp
+    val cellGap = 8.dp
     val groupTop = 20.dp
     val groupBottom = 6.dp
     val cardPadH = 14.dp
     val cardPadV = 10.dp
     val subTabH = 38.dp
 
-    val groupRule: Color get() = Dv.separator
-    val track: Color get() = Dv.separator
+    val groupRule: Color get() = Dv.track.copy(alpha = 0.55f)
+    val track: Color get() = Dv.track
 
-    // accent=图形块；accentText=选中/激活态文字（亮色 #96590A ≈5.5:1 达 AA）
     val accentText: Color get() = Dv.accentText
-    val selectedFill: Color get() = if (DvTheme.night.value) Dv.accent.copy(0.15f) else Dv.accent.copy(0.12f)
-    val selectedEdge: Color get() = if (DvTheme.night.value) Dv.accent.copy(0.55f) else Dv.accent.copy(0.65f)
-    val idleEdge: Color get() = if (DvTheme.night.value) Dv.label3.copy(0.16f) else Dv.label3.copy(0.22f)
-    val disabledInk: Color get() = if (DvTheme.night.value) Dv.label1.copy(0.28f) else Dv.label1.copy(0.30f)
-    val raisedCard: Color get() = if (DvTheme.night.value) Dv.panelRaised else Color.White
-    /** 卡片轮廓：比底色亮/深一档的发丝线（不加影） */
-    val cardEdge: Color get() = if (DvTheme.night.value) Color.White.copy(0.065f) else Color.Black.copy(0.08f)
-    /** 凹槽（子页签槽 / 输入框）：暗底更深、亮底回到纸色 */
-    val well: Color get() = Dv.root
-    val wellEdge: Color get() = if (DvTheme.night.value) Color.White.copy(0.07f) else Color.Black.copy(0.08f)
+    val selectedFill: Color get() = Dv.panelTop
+    val selectedEdge: Color get() = Dv.track
+    val idleEdge: Color get() = Dv.track.copy(alpha = 0.45f)
+    val disabledInk: Color get() = Dv.label3.copy(alpha = 0.5f)
+    val raisedCard: Color get() = Color.Transparent
+    val cardEdge: Color get() = Dv.track.copy(alpha = 0.55f)
+    val well: Color get() = Color.Transparent
+    val wellEdge: Color get() = Dv.track.copy(alpha = 0.55f)
 
-    val dirtyDot = 5.dp
+    val dirtyDot = 4.dp
 }
 
 /**
@@ -1204,8 +1334,8 @@ private fun FpGradeDeck(
     val latestSet by rememberUpdatedState(setCfg)
     val names = listOf("阴影", "中间调", "高光")
     val hints = listOf("暗部底色", "中灰反差", "亮部染色")
-    val grounds = listOf(Color(0xFF1A1A1A), Color(0xFF2B2B2B), Color(0xFF424242))
-    val washes = floatArrayOf(0.62f, 0.55f, 0.46f)
+    val grounds = listOf(Color(0xFF111112), Color(0xFF1E1E20), Color(0xFF303032))
+    val washes = floatArrayOf(0.78f, 0.70f, 0.60f)
     val caps = listOf(
         listOf(Color(0xFF000000), Color(0xFF616161)),
         listOf(Color(0xFF1F1F1F), Color(0xFF737373), Color(0xFFC7C7C7)),
@@ -1268,41 +1398,19 @@ private fun FpGradeDeck(
     val reading = listOfNotNull(castText(bx, by).takeIf { it.isNotEmpty() }, levelText.takeIf { it.isNotEmpty() })
         .joinToString(" · ").ifEmpty { "中性" }
 
-    val padShape = RoundedCornerShape(Fp.rMd)
-    val capShape = RoundedCornerShape(100.dp)
+    val padShape = RoundedCornerShape(4.dp)
+    val thumbRes = if (DvTheme.night.value) R.drawable.skin_slider_thumb_night
+                   else R.drawable.skin_slider_thumb_day
 
     Column(
         Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)
-            .fpCard(padShape, edge = if (!allNeutral) Fp.selectedEdge.copy(alpha = 0.45f) else Fp.cardEdge)
+            .fpCard(padShape, edge = Fp.cardEdge, fill = Color.Transparent)
             .padding(Fp.cardPadH, Fp.cardPadV)
     ) {
-        // ① 三档切换
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Fp.cellGap)) {
-            names.forEachIndexed { i, n ->
-                val sel = band == i
-                val dirty = !FotoFilmGrade.isBandNeutral(cfg, i)
-                Row(
-                    Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(Fp.rChip))
-                        .background(if (sel) Fp.selectedFill else Color.Transparent)
-                        .border(1.dp, if (sel) Fp.selectedEdge else Fp.cardEdge, RoundedCornerShape(Fp.rChip))
-                        .iosTap(pressDim = 0.82f, haptic = true) { band = i }
-                        .padding(horizontal = 6.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (dirty && !sel) {
-                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accent))
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    Text(n, color = if (sel) Fp.accentText else Dv.label2, fontSize = Fp.label.sp,
-                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
-                    if (dirty && sel) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accent))
-                    }
-                }
-            }
-        }
+        // ① 三档切换：[DvChip 暗舱键列 A] 整组 Bay + 滑片 Plate/Glow，非中性档保留琥珀点
+        val dirtyBands = names.indices.filter { !FotoFilmGrade.isBandNeutral(cfg, it) }.toSet()
+        DvChipGroup(names.toList(), band, { band = it },
+            modifier = Modifier.fillMaxWidth(), dots = dirtyBands)
 
         // 读数行：当前档名 / 一句人话读数 / 本档回中
         Row(
@@ -1311,7 +1419,7 @@ private fun FpGradeDeck(
         ) {
             Text(names[band], color = Dv.label1, fontSize = Fp.label.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.width(6.dp))
-            Text(hints[band], color = Dv.label3, fontSize = Fp.micro.sp)
+            Text(hints[band], color = Dv.label2, fontSize = Fp.micro.sp)
             Spacer(Modifier.weight(1f))
             Text(reading, color = if (bandDirty) Fp.accentText else Dv.label3,
                 fontSize = Fp.micro.sp, fontWeight = if (bandDirty) FontWeight.SemiBold else FontWeight.Medium,
@@ -1324,10 +1432,13 @@ private fun FpGradeDeck(
             }
         }
 
-        // ② 色盘：横 = 冷暖，纵 = 绿品
+        // ② 色盘：横 = 冷暖，纵 = 绿品；21dp 滚花珠标
+        BoxWithConstraints(Modifier.fillMaxWidth().height(172.dp)) {
+        val halfW = (maxWidth - 32.dp) / 2f
+        val halfH = (172.dp - 32.dp) / 2f
         Canvas(
-            Modifier.fillMaxWidth().height(172.dp).clip(padShape)
-                .border(1.dp, Color.White.copy(alpha = 0.10f), padShape)
+            Modifier.matchParentSize().clip(padShape)
+                .border(1.dp, Dv.track.copy(alpha = 0.55f), padShape)
                 .pointerInput(band) {
                     fun setPad(p: Offset) {
                         val inset = 16.dp.toPx()
@@ -1393,21 +1504,19 @@ private fun FpGradeDeck(
             // 中心准星
             drawCircle(Color.White.copy(alpha = 0.80f), radius = 4.5.dp.toPx(),
                 center = Offset(w / 2f, h / 2f), style = Stroke(width = 1.4.dp.toPx()))
-            // 白珠游标
-            val kx = w / 2f + bx * (w / 2f - inset)
-            val ky = h / 2f - by * (h / 2f - inset)
-            drawCircle(Color.Black.copy(alpha = 0.30f), radius = 8.6.dp.toPx(),
-                center = Offset(kx, ky + 1.2.dp.toPx()))
-            drawCircle(Color.Black.copy(alpha = 0.16f), radius = 7.8.dp.toPx(),
-                center = Offset(kx, ky + 0.6.dp.toPx()))
-            drawCircle(Color.White, radius = 7.dp.toPx(), center = Offset(kx, ky))
-            drawCircle(Color.Black.copy(alpha = 0.28f), radius = 7.dp.toPx(),
-                center = Offset(kx, ky), style = Stroke(width = 1.dp.toPx()))
+        }
+        Image(
+            painterResource(thumbRes), contentDescription = null, contentScale = ContentScale.Fit,
+            modifier = Modifier.size(21.dp)
+                .offset(x = maxWidth / 2f + halfW * bx - 10.5.dp,
+                        y = 86.dp - halfH * by - 10.5.dp),
+        )
         }
 
-        // ③ 本档明暗胶囊
+        // ③ 本档明暗：2dp 凹槽 + 20dp 小滚花珠
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp).height(28.dp)) {
         Canvas(
-            Modifier.fillMaxWidth().padding(top = 8.dp).height(28.dp).clip(capShape)
+            Modifier.matchParentSize()
                 .pointerInput(band) {
                     fun setLevel(p: Offset) {
                         val h = size.height.toFloat()
@@ -1435,20 +1544,23 @@ private fun FpGradeDeck(
                 }
         ) {
             val h = size.height
-            drawRect(brush = Brush.horizontalGradient(colors = caps[band]),
-                topLeft = Offset.Zero, size = size)
-            // 中间零位竖线
+            val railW = maxOf(size.width - 20.dp.toPx(), 1f)
+            val railY = (h - 2.dp.toPx()) / 2f
+            drawRoundRect(
+                color = if (DvTheme.night.value) Color(0xFF0C0C0E) else Color(0xFFCFC6BE),
+                topLeft = Offset(10.dp.toPx(), railY),
+                size = Size(railW, 2.dp.toPx()),
+                cornerRadius = CornerRadius(1.dp.toPx()),
+            )
             drawRect(color = Color.White.copy(alpha = 0.35f),
                 topLeft = Offset(size.width / 2f - 0.5.dp.toPx(), h * 0.25f),
                 size = Size(1.dp.toPx(), h * 0.5f))
-            val usable = maxOf(size.width - h, 1f)
-            val kx = h / 2f + ((bl + 1f) / 2f) * usable
-            val r = (h - 4.dp.toPx()) / 2f
-            drawCircle(Color.Black.copy(alpha = 0.40f), radius = r + 1.dp.toPx(),
-                center = Offset(kx, h / 2f + 1.dp.toPx()))
-            drawCircle(Color.White, radius = r, center = Offset(kx, h / 2f))
-            drawCircle(Color.Black.copy(alpha = 0.22f), radius = r,
-                center = Offset(kx, h / 2f), style = Stroke(width = 0.8.dp.toPx()))
+        }
+        Image(
+            painterResource(thumbRes), contentDescription = null, contentScale = ContentScale.Fit,
+            modifier = Modifier.size(20.dp)
+                .offset(x = (maxWidth - 20.dp) * ((bl + 1f) / 2f), y = 4.dp),
+        )
         }
 
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1459,7 +1571,7 @@ private fun FpGradeDeck(
     }
 }
 
-/** 一张发丝描边卡（外壳）：只裁圆角、铺底、勾边，不加内边距，内边距由各组件自己给。 */
+/** [v2.9 §7.2] 平底发丝容器：无圆角大卡、无投影、无橙色描边。 */
 private fun Modifier.fpCard(shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(Fp.rMd),
                             edge: Color = Fp.cardEdge, fill: Color = Fp.raisedCard): Modifier =
     this.clip(shape).background(fill).border(1.dp, edge, shape)
@@ -1470,9 +1582,9 @@ private fun SectionLabel(text: String, count: Int = -1) {
         Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = Fp.groupTop, bottom = Fp.groupBottom).height(18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(2.dp).height(11.dp).clip(RoundedCornerShape(1.dp)).background(Dv.tertiary))
+        Box(Modifier.width(2.dp).height(11.dp).clip(RoundedCornerShape(1.dp)).background(Dv.track))
         Spacer(Modifier.width(8.dp))
-        Text(text, color = Dv.label1, fontSize = Fp.label.sp,
+        Text(text, color = Dv.label1, fontSize = 18.sp,
             fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal, maxLines = 1)
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f).height(1.dp).background(Fp.groupRule))
@@ -1511,7 +1623,7 @@ private fun FpTabs(
             tabs.forEach { (key, label) ->
                 val sel = key == current
                 val ink by animateColorAsState(
-                    if (sel) Fp.accentText else Dv.label2,
+                    if (sel) Dv.label1 else Dv.label3,
                     if (reduceMotion) snap() else tween(Motion.QUICK), label = "subTabInk")
                 Row(
                     Modifier.weight(1f).fillMaxHeight()
@@ -1520,53 +1632,73 @@ private fun FpTabs(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(label, color = ink, fontSize = Fp.label.sp,
+                    Text(label, color = ink, fontSize = 14.sp,
                         fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
-                        letterSpacing = 0.3.sp, maxLines = 1)
+                        letterSpacing = 0.sp, maxLines = 1)
                     if (!sel && key in dirty) {
                         Spacer(Modifier.width(4.dp))
-                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accent))
+                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accentText))
                     }
                 }
             }
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).align(Alignment.BottomCenter)
+            .background(Dv.track.copy(alpha = 0.55f)))
         Canvas(Modifier.matchParentSize()) {
             val cell = size.width / n
             val cx = (pos + 0.5f) * cell
             val hh = 2.dp.toPx()
-            val hw = 8.dp.toPx()
-            val top = size.height - hh - 3.dp.toPx()
-            drawRoundRect(
-                color = Dv.accent,
-                topLeft = Offset(cx - hw, top),
-                size = Size(hw * 2, hh),
-                cornerRadius = CornerRadius(hh / 2f),
+            val top = size.height - hh
+            // [第 9 轮 P1-1] 选中文字正下方 2dp×32dp 短下划线，初始态与滚动后逐像素一致
+            val uw = 32.dp.toPx()
+            drawRect(
+                color = Dv.accentText,
+                topLeft = Offset(cx - uw / 2f, top),
+                size = Size(uw, hh),
             )
         }
     }
 }
 
-/** 一枚选择格：未选是透明底幽灵描边，选中是琥珀淡底 + 琥珀描边 + 琥珀字。 */
+/** [DvChip 暗舱键列 B] 等宽网格选择格：未选中纯文字，选中 Plate 28dp + Glow 44dp（外扩 8dp）。 */
 @Composable
 private fun FpOption(label: String, selected: Boolean, modifier: Modifier = Modifier,
                      sub: String? = null, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(Fp.rMd)
-    Column(
-        modifier.heightIn(min = 40.dp).clip(shape)
-            .background(if (selected) Fp.selectedFill else Color.Transparent)
-            .border(1.dp, if (selected) Fp.selectedEdge else Fp.cardEdge, shape)
-            .iosTap(pressDim = 0.84f, haptic = true) { onClick() }
-            .padding(horizontal = 4.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+    val night = DvTheme.night.value
+    val plateL = rememberProgressBitmap(chipRes("plate_l", night))
+    val plateM = rememberProgressBitmap(chipRes("plate_m", night))
+    val plateR = rememberProgressBitmap(chipRes("plate_r", night))
+    val glowL = rememberProgressBitmap(chipRes("glow_l", night))
+    val glowM = rememberProgressBitmap(chipRes("glow_m", night))
+    val glowR = rememberProgressBitmap(chipRes("glow_r", night))
+    androidx.compose.foundation.layout.BoxWithConstraints(
+        modifier.heightIn(min = 40.dp)
+            .iosTap(pressScale = 1f, pressDim = 1f, haptic = true) { onClick() },
+        contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = if (selected) Fp.accentText else Dv.label2,
-            fontSize = Fp.micro.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 2, lineHeight = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        if (!sub.isNullOrEmpty()) {
-            Spacer(Modifier.height(2.dp))
-            Text(sub, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1,
+        val gw = maxWidth
+        if (selected) {
+            Box(Modifier.offset(x = (-8).dp, y = (-2).dp).size(gw + 16.dp, 44.dp)) {
+                ThreeSlice(glowL, glowM, glowR, 22.dp, Modifier.matchParentSize())
+            }
+            Box(Modifier.size(gw, 28.dp)) {
+                ThreeSlice(plateL, plateM, plateR, 18.dp, Modifier.matchParentSize())
+            }
+        }
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(label, color = chipInk(night, selected),
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 2, lineHeight = 14.sp,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            if (!sub.isNullOrEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(sub, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
         }
     }
 }
@@ -1590,14 +1722,20 @@ private fun ChoiceRow(title: String, options: List<Pair<String, String>>, curren
 
 @Composable
 private fun ToggleRow(label: String, note: String, on: Boolean, onChange: (Boolean) -> Unit, enabled: Boolean = true) {
-    val shape = RoundedCornerShape(Fp.rMd)
-    val active = on && enabled
+    val cardShape = RoundedCornerShape(Fp.rMd)
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)
-            .fpCard(shape,
-                edge = if (active) Fp.selectedEdge.copy(alpha = 0.5f) else Fp.cardEdge,
-                fill = if (active) Fp.selectedFill else Fp.raisedCard)
-            .padding(horizontal = Fp.cardPadH, vertical = 11.dp),
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = Fp.gutter)
+            // [第 9 轮 P1-4 / P0-4] 条件行：透明底 + 1dp track 4dp 圆角 + 1px 内衬高光，
+            // 不再铺 panelTop 平色、不用 1px 直角线框；左右 16dp、上下 14dp。
+            .clip(cardShape)
+            .drawBehind {
+                if (on && enabled) drawLine(
+                    if (DvTheme.night.value) Color(0xFF6E6B68) else Color.White.copy(alpha = 0.7f),
+                    Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
+            }
+            .border(1.dp, Fp.track.copy(alpha = 0.55f), cardShape)
+            .iosTap(enabled = enabled, pressDim = 0.85f) { onChange(!on) }
+            .padding(horizontal = Fp.cardPadH, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -1617,28 +1755,28 @@ private fun ToggleRow(label: String, note: String, on: Boolean, onChange: (Boole
 private fun DvTextRow(label: String, value: String, placeholder: String, onChange: (String) -> Unit) {
     var editing by remember { mutableStateOf(false) }
     var draft by remember(value) { mutableStateOf(value) }
-    val shape = RoundedCornerShape(Fp.rMd)
-    Column(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)
-        .fpCard(shape).padding(Fp.cardPadH, Fp.cardPadV)) {
-        Text(label, color = Dv.label3, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium)
-        Spacer(Modifier.height(6.dp))
-        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(Fp.rSm)).background(Fp.well)
-            .border(1.dp, if (editing) Fp.selectedEdge else Fp.wellEdge, RoundedCornerShape(Fp.rSm))
-            .iosTap { editing = !editing }.padding(horizontal = 10.dp, vertical = 9.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 6.dp)) {
+        Text(label, color = Dv.label3, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(2.dp))
+        Box(Modifier.fillMaxWidth().background(Color.Transparent)
+            .border(if (editing) 2.dp else 1.dp,
+                if (editing) Dv.accentText else Fp.wellEdge,
+                androidx.compose.ui.graphics.RectangleShape)
+            .iosTap { editing = !editing }.padding(horizontal = 2.dp, vertical = 8.dp)) {
             Text(if (value.isEmpty()) placeholder else value,
                 color = if (value.isEmpty()) Dv.label3 else Dv.label1,
-                fontSize = Fp.label.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (editing) {
-            Spacer(Modifier.height(6.dp))
-            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(Fp.rSm)).background(Fp.well)
-                .border(1.dp, Fp.selectedEdge, RoundedCornerShape(Fp.rSm))
-                .padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.fillMaxWidth().background(Color.Transparent)
+                .border(2.dp, Dv.accentText, androidx.compose.ui.graphics.RectangleShape)
+                .padding(horizontal = 2.dp, vertical = 8.dp)) {
                 androidx.compose.foundation.text.BasicTextField(
                     value = draft,
                     onValueChange = { draft = it },
                     singleLine = true,
-                    textStyle = androidx.compose.ui.text.TextStyle(color = Dv.label1, fontSize = Fp.label.sp),
+                    textStyle = androidx.compose.ui.text.TextStyle(color = Dv.label1, fontSize = 14.sp),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -1654,48 +1792,47 @@ private fun DvTextRow(label: String, value: String, placeholder: String, onChang
 @Composable
 private fun FpAction(text: String, compact: Boolean = false, enabled: Boolean = true,
                      bg: Color? = null, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(Fp.rChip)
+    val shape = RoundedCornerShape(3.dp)
     Box(
-        Modifier.height(32.dp).clip(shape)
-            .background(bg ?: if (enabled) Fp.selectedFill else Fp.well)
-            .border(1.dp, if (enabled) Fp.selectedEdge.copy(alpha = 0.5f) else Fp.wellEdge, shape)
+        Modifier.height(34.dp).clip(shape)
+            .background(bg ?: if (enabled) Dv.panelTop else Color.Transparent)
+            .border(1.dp, if (enabled) Fp.track else Fp.wellEdge, shape)
             .iosTap(enabled = enabled, pressDim = 0.8f) { onClick() }
             .padding(horizontal = if (compact) 12.dp else 16.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, color = if (enabled) Fp.accentText else Fp.disabledInk,
+        Text(text, color = if (enabled) Dv.accentText else Fp.disabledInk,
             fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
 @Composable
 private fun FpParamBlock(title: String, value: String, note: String? = null,
-                         dirty: Boolean = false, content: @Composable () -> Unit) {
-    val shape = RoundedCornerShape(Fp.rMd)
+                         dirty: Boolean = false, dotReadout: Boolean = false,
+                         content: @Composable () -> Unit) {
     Column(
         Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp)
-            .fpCard(shape, edge = if (dirty) Fp.selectedEdge.copy(alpha = 0.55f) else Fp.cardEdge)
-            .padding(start = Fp.cardPadH, end = 8.dp, top = 10.dp, bottom = 2.dp)
+            .border(1.dp, Fp.track.copy(alpha = 0.55f), RoundedCornerShape(Fp.rMd))
+            .padding(start = Fp.cardPadH, end = 8.dp, top = 8.dp, bottom = 2.dp)
     ) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 22.dp).padding(end = 6.dp),
+            Modifier.fillMaxWidth().heightIn(min = 26.dp).padding(end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (dirty) {
-                Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accent))
+                Box(Modifier.size(Fp.dirtyDot).clip(CircleShape).background(Dv.accentText))
                 Spacer(Modifier.width(6.dp))
             }
-            Text(title, color = Dv.label1, fontSize = Fp.body.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            Text(title, color = Dv.label1, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
             if (!note.isNullOrEmpty()) {
                 Spacer(Modifier.width(8.dp))
-                Text(note, color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1,
+                Text(note, color = Dv.label3, fontSize = 11.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             } else {
                 Spacer(Modifier.weight(1f))
             }
             Spacer(Modifier.width(8.dp))
-            Mono(value, color = Dv.accentText, size = Fp.body,
-                modifier = Modifier.wrapContentWidth(Alignment.End))
+            DotReadout(value)
         }
         Spacer(Modifier.height(2.dp))
         content()
@@ -1705,25 +1842,30 @@ private fun FpParamBlock(title: String, value: String, note: String? = null,
 @Composable
 private fun FpAdvSection(title: String, count: Int, expanded: Boolean,
                          onToggle: () -> Unit, content: @Composable () -> Unit) {
-    val shape = RoundedCornerShape(Fp.rMd)
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.padding(horizontal = Fp.gutter, vertical = 4.dp).fillMaxWidth()
-                .fpCard(shape)
+                .clip(RoundedCornerShape(Fp.rMd))
+                .drawBehind {
+                    if (expanded) drawLine(
+                        if (DvTheme.night.value) Color(0xFF6E6B68) else Color.White.copy(alpha = 0.7f),
+                        Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
+                }
+                .border(1.dp, Fp.track.copy(alpha = 0.55f), RoundedCornerShape(Fp.rMd))
                 .iosTap(pressDim = 0.86f) { onToggle() }
                 .padding(horizontal = Fp.cardPadH, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(2.dp).height(11.dp).clip(RoundedCornerShape(1.dp)).background(Dv.tertiary))
+            Box(Modifier.width(2.dp).height(11.dp).clip(RoundedCornerShape(1.dp)).background(Dv.track))
             Spacer(Modifier.width(8.dp))
-            Text(title, color = Dv.label1, fontSize = Fp.body.sp, fontWeight = FontWeight.Medium,
+            Text(title, color = Dv.label1, fontSize = 18.sp, fontFamily = Dv.nameSerif,
                 maxLines = 1, modifier = Modifier.weight(1f))
             Text("进阶", color = Dv.label3, fontSize = Fp.micro.sp)
             if (count > 0) { Spacer(Modifier.width(6.dp)); Mono("$count", color = Dv.label3, size = Fp.micro) }
             Spacer(Modifier.width(10.dp))
-            Text(if (expanded) "收起" else "展开", color = Fp.accentText, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.width(4.dp))
-            Text(if (expanded) "⌃" else "⌄", color = Fp.accentText, fontSize = Fp.label.sp)
+            val chev = if (DvTheme.night.value) R.drawable.ic_sub_chevron_night else R.drawable.ic_sub_chevron_day
+            Image(painterResource(chev), contentDescription = null, contentScale = ContentScale.Fit,
+                modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = if (expanded) 180f else 0f })
         }
         if (expanded) content()
     }
@@ -1733,17 +1875,21 @@ private fun FpAdvSection(title: String, count: Int, expanded: Boolean,
 private fun FpDepSection(title: String, gateName: String, count: Int, on: Boolean, expanded: Boolean, flash: Boolean,
                          onExpand: () -> Unit, onEnable: () -> Unit, onDisabledTap: () -> Unit,
                          content: @Composable () -> Unit) {
-    val shape = RoundedCornerShape(Fp.rMd)
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.padding(horizontal = Fp.gutter, vertical = 4.dp).fillMaxWidth()
-                .fpCard(shape, edge = if (on) Fp.selectedEdge.copy(alpha = 0.4f) else Fp.cardEdge,
-                    fill = if (flash) androidx.compose.ui.graphics.lerp(Fp.raisedCard, Dv.accent, 0.16f) else Fp.raisedCard)
+                .clip(RoundedCornerShape(Fp.rMd))
+                .drawBehind {
+                    if (on) drawLine(
+                        if (DvTheme.night.value) Color(0xFF6E6B68) else Color.White.copy(alpha = 0.7f),
+                        Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
+                }
+                .border(1.dp, Fp.track.copy(alpha = 0.55f), RoundedCornerShape(Fp.rMd))
                 .padding(start = Fp.cardPadH, end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
-                Modifier.weight(1f).clip(RoundedCornerShape(Fp.rSm)).iosTap { onExpand() }.padding(vertical = 3.dp)
+                Modifier.weight(1f).iosTap { onExpand() }.padding(vertical = 3.dp)
             ) {
                 Text(title, color = if (on) Dv.label1 else Dv.label2, fontSize = Fp.body.sp,
                     fontWeight = FontWeight.Medium, maxLines = 1)
@@ -1754,7 +1900,6 @@ private fun FpDepSection(title: String, gateName: String, count: Int, on: Boolea
             FpAction(
                 text = if (on) (if (expanded) "收起" else "展开") else "开启",
                 compact = true,
-                bg = if (flash) androidx.compose.ui.graphics.lerp(Dv.root, Dv.accent, 0.10f) else null,
                 onClick = { if (on) onExpand() else onEnable() },
             )
         }
@@ -1776,16 +1921,16 @@ private fun FpDisabledArea(onTap: () -> Unit, content: @Composable () -> Unit) {
 @Composable
 private fun FpTipBar(text: String, withUndo: Boolean, goSetting: Boolean,
                      onUndo: () -> Unit, onGo: () -> Unit) {
-    val shape = RoundedCornerShape(Fp.rMd)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 8.dp)
-            .fpCard(shape, edge = Fp.selectedEdge.copy(alpha = 0.45f))
-            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            .heightIn(min = 36.dp).background(Dv.panelTop)
+            .border(1.dp, Fp.track.copy(alpha = 0.55f), androidx.compose.ui.graphics.RectangleShape)
+            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(2.dp).height(14.dp).clip(RoundedCornerShape(1.dp)).background(Dv.accent))
-        Spacer(Modifier.width(10.dp))
-        Text(text, color = Dv.label1, fontSize = Fp.label.sp, modifier = Modifier.weight(1f))
+        Box(Modifier.width(4.dp).height(4.dp).clip(CircleShape).background(Dv.accentText))
+        Spacer(Modifier.width(8.dp))
+        Text(text, color = Dv.label2, fontSize = 11.sp, modifier = Modifier.weight(1f))
         if (goSetting) {
             Spacer(Modifier.width(8.dp))
             FpAction("去设置", compact = true) { onGo() }
@@ -1801,12 +1946,13 @@ private fun FpTipBar(text: String, withUndo: Boolean, goSetting: Boolean,
 private fun FpSectionHead(title: String, count: Int) {
     Row(Modifier.fillMaxWidth().padding(start = Fp.gutter, end = Fp.gutter, top = 12.dp, bottom = 2.dp).height(20.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(2.dp).height(9.dp).clip(RoundedCornerShape(1.dp)).background(Dv.tertiary))
+        Box(Modifier.width(2.dp).height(9.dp).clip(RoundedCornerShape(1.dp)).background(Dv.track))
         Spacer(Modifier.width(6.dp))
-        Text(title, color = Dv.label2, fontSize = Fp.micro.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.4.sp)
+        Text(title, color = Dv.label2, fontSize = 11.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.sp)
         Spacer(Modifier.width(6.dp))
         Mono("$count", color = Dv.label3, size = Fp.micro)
         Spacer(Modifier.weight(1f))
+        Box(Modifier.height(1.dp).weight(1f).background(Fp.groupRule))
     }
 }
 
@@ -1839,11 +1985,11 @@ private fun FpFormatGrid(current: String, onPick: (String) -> Unit) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Fp.cellGap)) {
                 row.forEach { f ->
                     val sel = current == f.id
-                    val shape = RoundedCornerShape(Fp.rMd)
+                    val shape = RoundedCornerShape(3.dp)
                     Row(
                         Modifier.weight(1f).heightIn(min = 46.dp).clip(shape)
                             .background(if (sel) Fp.selectedFill else Color.Transparent)
-                            .border(1.dp, if (sel) Fp.selectedEdge else Fp.cardEdge, shape)
+                            .border(1.dp, if (sel) Fp.selectedEdge else Fp.idleEdge, shape)
                             .iosTap(pressDim = 0.84f, haptic = true) { onPick(f.id) }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1855,12 +2001,12 @@ private fun FpFormatGrid(current: String, onPick: (String) -> Unit) {
                         else { tw = 22f * a; th = 22f }
                         Box(Modifier.width(38.dp).height(26.dp), contentAlignment = Alignment.Center) {
                             Box(Modifier.size(tw.dp, th.dp).clip(RoundedCornerShape(1.dp))
-                                .background(if (sel) Dv.accent.copy(alpha = 0.22f) else Dv.label3.copy(alpha = 0.10f))
-                                .border(1.dp, if (sel) Dv.accent else Dv.label3.copy(alpha = 0.7f), RoundedCornerShape(1.dp)))
+                                .background(Color.Transparent)
+                                .border(1.dp, Dv.track, RoundedCornerShape(1.dp)))
                         }
                         Spacer(Modifier.width(8.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(f.label, color = if (sel) Fp.accentText else Dv.label1, fontSize = Fp.label.sp,
+                            Text(f.label, color = if (sel) Dv.label1 else Dv.label2, fontSize = Fp.label.sp,
                                 fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.height(1.dp))
@@ -1963,7 +2109,7 @@ private fun FilmsPane(cfg: FotufilmCfg, onPick: (FotufilmCfg) -> Unit,
                         Spacer(Modifier.width(10.dp))
                         Text(name, color = Dv.label1, fontSize = Fp.label.sp, fontFamily = Dv.nameSerif,
                             fontWeight = FontWeight.Normal, modifier = Modifier.weight(1f))
-                        Text("${list.size}", color = Dv.secondary, fontSize = Fp.micro.sp)
+                        Text("${list.size}", color = Dv.label3, fontSize = Fp.micro.sp)
                         Spacer(Modifier.width(8.dp))
                         Text(if (opened == name) "⌃" else "⌄", color = Fp.accentText, fontSize = Fp.micro.sp)
                     }
@@ -1973,7 +2119,7 @@ private fun FilmsPane(cfg: FotufilmCfg, onPick: (FotufilmCfg) -> Unit,
                         list.chunked(3).forEach { row ->
                             Row(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(Fp.tabGap)) {
-                                row.forEach { f -> FilmCard(f, f.id == cfg.filmId, Modifier.weight(1f)) {
+                                row.forEachIndexed { idx, f -> FilmCard(f, f.id == cfg.filmId, Modifier.weight(1f), slot = idx % 3) {
                                     onPick(cfg.copy(filmId = f.id, mediumId = FotufilmEngine.defaultMedium(f.id)))
                                 } }
                                 if (row.size == 1) Spacer(Modifier.weight(1f))
@@ -2056,25 +2202,62 @@ private fun filmKitId(f: FotuFilm.Stock): String {
 }
 
 @Composable
-private fun FilmCard(f: FotuFilm.Stock, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    // 和引擎一、相机选片页调用同一个 FilmPackageArt —— 同一只胶片盒，不是另一套卡。
-    // 选中态沿用引擎一的 2dp 琥珀环：环是"框住"，不是"贴条"，和圆角同曲率。
-    val shape = RoundedCornerShape(Fp.rMd)
-    val ring = if (selected) 2.dp else 1.dp
-    val ringColor = if (selected) Dv.accent else Fp.idleEdge
-    Column(modifier.clip(shape)
-        .background(if (selected) Fp.raisedCard else Dv.panel)
-        .border(ring, ringColor, shape)
-        .fpEtchedEdge(selected, with(androidx.compose.ui.platform.LocalDensity.current) { Fp.rMd.toPx() })
-        .iosTap(pressDim = 0.72f) { onClick() }
-        .padding(8.dp)) {
-        FilmPackageArt(filmKitId(f), Modifier.fillMaxWidth().aspectRatio(1.35f), showSpeed = true)
-        Spacer(Modifier.height(6.dp))
-        Text(f.name, color = if (selected) Fp.accentText else Dv.label1, fontSize = Fp.body.sp,
-            fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.height(2.dp))
-        Text(f.brand + (f.kindMark().takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""),
-            color = Dv.label3, fontSize = Fp.micro.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun FilmCard(
+    f: FotuFilm.Stock, selected: Boolean, modifier: Modifier = Modifier,
+    slot: Int = 0, onClick: () -> Unit,
+) {
+    // [v2.5 规格 §4.6] 与引擎一共用 FilmBoxMap 成品盒图，盒面文字已烘焙，禁止叠字
+    val night = DvTheme.night.value
+    val boxRes = FilmBoxMap.box(f.id, night)
+    val rotation = when (slot % 3) { 0 -> -10f; 1 -> -7f; else -> -11f }
+    val sub = f.brand + (f.kindMark().takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
+    Column(modifier.width(112.dp).padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        if (night) {
+            Box(Modifier.size(width = 108.dp, height = 106.dp)
+                .iosTap(pressScale = 0.96f, pressDim = 0.92f, haptic = true, onClick = onClick)) {
+                Image(painterResource(R.drawable.skin_film_well_night), null,
+                    contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
+                Image(painterResource(boxRes), contentDescription = f.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.width(84.dp).align(Alignment.Center).offset(y = (-6).dp)
+                        .graphicsLayer { rotationZ = rotation })
+                Text(f.name, color = Dv.label1, fontSize = 13.sp,
+                    fontFamily = Dv.serif, fontWeight = FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).fillMaxWidth())
+                if (selected) Box(Modifier.matchParentSize()
+                    .border(1.5.dp, Dv.accent, RoundedCornerShape(12.dp)))
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                Text(sub, color = Dv.label2, fontSize = 11.sp, maxLines = 1)
+                if (selected) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("使用中", color = Dv.accentText, fontSize = 11.sp, maxLines = 1)
+                }
+            }
+        } else {
+            Column(Modifier.iosTap(pressScale = 0.96f, pressDim = 0.92f, haptic = true, onClick = onClick),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Image(painterResource(boxRes), contentDescription = f.name,
+                    contentScale = ContentScale.Fit, modifier = Modifier.width(84.dp))
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selected) {
+                        Box(Modifier.size(4.dp).clip(CircleShape).background(Dv.accent))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(f.name, color = if (selected) Dv.accent else Dv.label1,
+                        fontSize = 13.sp, fontFamily = Dv.serif, fontWeight = FontWeight.Normal,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+                        modifier = Modifier.semantics { contentDescription = f.name })
+                }
+                Text(sub, color = Dv.label2, fontSize = 11.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 
@@ -2091,8 +2274,12 @@ private fun MediumGroup(name: String, note: String, items: List<String>, current
             val selected = m == current
             val shape = RoundedCornerShape(Fp.rMd)
             Row(Modifier.fillMaxWidth().padding(horizontal = Fp.gutter, vertical = 4.dp).clip(shape)
-                .background(if (selected) Fp.selectedFill else Color.Transparent)
-                .border(0.8.dp, if (selected) Fp.selectedEdge else Fp.idleEdge, shape)
+                .drawBehind {
+                    if (selected) drawLine(
+                        if (DvTheme.night.value) Color(0xFF6E6B68) else Color.White.copy(alpha = 0.7f),
+                        Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
+                }
+                .border(1.dp, Fp.track.copy(alpha = if (selected) 0.85f else 0.55f), shape)
                 .iosTap(pressDim = 0.72f) { onPick(m) }.padding(horizontal = Fp.cardPadH, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -2116,6 +2303,14 @@ object FotufilmRecipe {
         o.put("diffusionGrade", cfg.diffusionGrade.toDouble())
         o.put("diffusionStrength", cfg.diffusionStrength.toDouble())
         o.put("diffusionFocal", cfg.diffusionFocal.toDouble())
+        o.put("shitsukanThreshold", cfg.shitsukanThreshold.toDouble())
+        o.put("shitsukanSoftness", cfg.shitsukanSoftness.toDouble())
+        o.put("shitsukanVeil", cfg.shitsukanVeil.toDouble())
+        o.put("shitsukanHighlightStart", cfg.shitsukanHighlightStart.toDouble())
+        o.put("shitsukanDesat", cfg.shitsukanDesat.toDouble())
+        o.put("shitsukanBlackSuppress", cfg.shitsukanBlackSuppress.toDouble())
+        o.put("shitsukanBloomGain", cfg.shitsukanBloomGain.toDouble())
+        o.put("shitsukanRadius", cfg.shitsukanRadius.toDouble())
         o.put("scanNegative", cfg.scanNegative)
         o.put("gradeEncoded", cfg.gradeEncoded); o.put("pfCamera", cfg.pfCamera)
         o.put("pushStops", cfg.pushStops.toDouble())
@@ -2253,6 +2448,14 @@ object FotufilmRecipe {
             diffusionGrade = o.optDouble("diffusionGrade", base.diffusionGrade.toDouble()).toFloat(),
             diffusionStrength = o.optDouble("diffusionStrength", base.diffusionStrength.toDouble()).toFloat(),
             diffusionFocal = o.optDouble("diffusionFocal", base.diffusionFocal.toDouble()).toFloat(),
+            shitsukanThreshold = o.optDouble("shitsukanThreshold", base.shitsukanThreshold.toDouble()).toFloat(),
+            shitsukanSoftness = o.optDouble("shitsukanSoftness", base.shitsukanSoftness.toDouble()).toFloat(),
+            shitsukanVeil = o.optDouble("shitsukanVeil", base.shitsukanVeil.toDouble()).toFloat(),
+            shitsukanHighlightStart = o.optDouble("shitsukanHighlightStart", base.shitsukanHighlightStart.toDouble()).toFloat(),
+            shitsukanDesat = o.optDouble("shitsukanDesat", base.shitsukanDesat.toDouble()).toFloat(),
+            shitsukanBlackSuppress = o.optDouble("shitsukanBlackSuppress", base.shitsukanBlackSuppress.toDouble()).toFloat(),
+            shitsukanBloomGain = o.optDouble("shitsukanBloomGain", base.shitsukanBloomGain.toDouble()).toFloat(),
+            shitsukanRadius = o.optDouble("shitsukanRadius", base.shitsukanRadius.toDouble()).toFloat(),
             scanNegative = o.optBoolean("scanNegative", base.scanNegative),
             gradeEncoded = o.optBoolean("gradeEncoded", base.gradeEncoded),
             pfCamera = o.optString("pfCamera", base.pfCamera),

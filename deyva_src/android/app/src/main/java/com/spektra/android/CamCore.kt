@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.util.Size
+import com.hinnka.mycamera.camera.HighResolutionHelper
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.sqrt
@@ -130,7 +131,50 @@ class CamScan(
 
 object CamProbe {
 
-    private const val MACRO_DIOPTER = 30f      // 3.3 cm，专用微距镜头的门槛
+    private const val MACRO_DIOPTER = 30f
+    private const val PREFS = "lab_prefs"
+    private const val KEY_CUSTOM_LENSES = "custom_lens_ids"
+    private const val KEY_FAILED_LENSES = "failed_lens_keys"
+
+    fun loadCustomLensIds(ctx: Context): Set<String> =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_CUSTOM_LENSES, emptySet()) ?: emptySet()
+
+    fun addCustomLensId(ctx: Context, id: String): Boolean {
+        val v = id.trim()
+        if (v.isEmpty() || !v.all { it.isDigit() }) return false
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val next = loadCustomLensIds(ctx) + v
+        prefs.edit().putStringSet(KEY_CUSTOM_LENSES, next).apply()
+        return true
+    }
+
+    fun removeCustomLensId(ctx: Context, id: String) {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(KEY_CUSTOM_LENSES, loadCustomLensIds(ctx) - id).apply()
+    }
+
+    fun failedLensKeys(ctx: Context): Set<String> =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_FAILED_LENSES, emptySet()) ?: emptySet()
+
+    fun blacklistLens(ctx: Context, key: String) {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(KEY_FAILED_LENSES, failedLensKeys(ctx) + key).apply()
+    }
+
+    fun clearBlacklist(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putStringSet(KEY_FAILED_LENSES, emptySet()).apply()
+    }
+
+    private fun customIdAvailable(mgr: CameraManager, id: String): Boolean = runCatching {
+        val ch = mgr.getCameraCharacteristics(id)
+        ch.get(CameraCharacteristics.LENS_FACING) ?: return@runCatching false
+        val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: return@runCatching false
+        !map.getOutputSizes(ImageFormat.JPEG).isNullOrEmpty()
+    }.getOrDefault(false)      // 3.3 cm，专用微距镜头的门槛
 
     /**
      * 这台机器能出的 JPEG 尺寸，**含高像素档**。
@@ -159,6 +203,31 @@ object CamProbe {
             .sortedByDescending { it.width.toLong() * it.height }
     }
 
+    /**
+     * 厂商私有 key 里的高像素档（照搬上游 HighResolutionHelper）。
+     *
+     * 小米 / 高通 QCFA 这类 50MP 传感器，标准 `getOutputSizes` 和
+     * `getHighResolutionOutputSizes` 都只给 binning 后的 4096×3072；
+     * 真正全像素的 8192×6144 只写在 `xiaomi.scaler.availableStreamConfigurations`
+     * 和 `org.codeaurora.qcamera3.quadra_cfa.availableStreamConfigurations` 里。
+     *
+     * HAL stream config 中 JPEG 的 format 码是 33 (HAL_PIXEL_FORMAT_BLOB)，
+     * 而 ImageFormat.JPEG 是 256；YUV_420_888 两边都是 35。
+     *
+     * **实测警示（2026-12-24，小米 QCFA 50MP）**：私有 key 声明 8192×6144 且
+     * Camera2 会话配置成功，但无论 YUV 还是 JPEG 流，实际出帧都被 HAL 静默降到
+     * 预览尺寸 1440×1920。因此本函数只用于能力探测，不要并入 [jpegSizesOf]
+     * 或拍照尺寸列表。上游 PhotonCamera 1.17.1.1 同样只用标准 API，最高也是 12MP 档。
+     */
+    fun highResSizesOf(ch: CameraCharacteristics, halFormats: Set<Int>): List<Size> =
+        runCatching {
+            HighResolutionHelper.getHighResolutionConfigs(ch, 1L)
+                .filter { it.format in halFormats && it.size.width > 0 && it.size.height > 0 }
+                .map { it.size }
+                .distinctBy { it.width to it.height }
+                .sortedByDescending { it.width.toLong() * it.height }
+        }.getOrDefault(emptyList())
+
     fun scan(ctx: Context): CamScan {
         val mgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val ids = runCatching { mgr.cameraIdList.toList() }.getOrDefault(emptyList()).toMutableList()
@@ -169,6 +238,11 @@ object CamProbe {
         if (hidden.isNotEmpty()) {
             Diagnostics.log("cam", "隐藏 camera id 命中：${hidden.joinToString()}")
             ids += hidden
+        }
+        val custom = loadCustomLensIds(ctx).filter { it !in ids && customIdAvailable(mgr, it) }
+        if (custom.isNotEmpty()) {
+            Diagnostics.log("cam", "自定义 camera id 命中：${custom.joinToString()}")
+            ids += custom
         }
 
         val chars = LinkedHashMap<String, CameraCharacteristics>()
@@ -217,10 +291,15 @@ object CamProbe {
             }
         }
 
+        val failed = failedLensKeys(ctx)
+        val usable = found.filterNot { it.key in failed }
+        if (usable.size != found.size) {
+            Diagnostics.log("cam", "已跳过失效镜头 ${found.size - usable.size} 颗")
+        }
         // 去重：同一朝向、焦距差 <2% 的只留一颗，**直开的优先**。
         // 直开的少一次 setPhysicalCameraId 失败的机会，能用就用它。
-        val deduped = ArrayList<Lens>(found.size)
-        for (l in found.sortedBy { if (it.physicalId == null) 0 else 1 }) {
+        val deduped = ArrayList<Lens>(usable.size)
+        for (l in usable.sortedBy { if (it.physicalId == null) 0 else 1 }) {
             val dup = deduped.indexOfFirst { it.sameOptics(l) }
             if (dup < 0) deduped += l
         }
@@ -252,7 +331,9 @@ object CamProbe {
         val previewSizes = runCatching {
             map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         }.getOrDefault(emptyList()).sortedByDescending { it.width.toLong() * it.height }
-        // 高像素档只有 getHighResolutionOutputSizes 里才有 —— 见 [jpegSizesOf]
+        // 高像素档只认标准 API（含 getHighResolutionOutputSizes）—— 见 [jpegSizesOf]。
+        // 厂商私有 key 里的 50MP 档（如 8192×6144）实测 HAL 会在出帧时静默降到预览尺寸，
+        // 不能作为拍照尺寸暴露给用户，否则「最高」档反而拍出 2.7MP 废片。
         val jpegSizes = jpegSizesOf(map)
 
         val iso = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
@@ -373,6 +454,8 @@ object CamOpticsLabels {
         abs(a - 4f / 3f) < 0.02f -> "4:3"
         abs(a - 16f / 9f) < 0.02f -> "16:9"
         abs(a - 1f) < 0.02f -> "1:1"
+        abs(a - 65f / 24f) < 0.02f -> "XPAN"
+        abs(a - 21f / 9f) < 0.02f -> "21:9"
         abs(a - 3f / 4f) < 0.02f -> "3:4"
         abs(a - 9f / 16f) < 0.02f -> "9:16"
         else -> String.format(java.util.Locale.US, "%.2f:1", a)

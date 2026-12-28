@@ -1,5 +1,9 @@
 package com.spektra.android
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
+
 import android.content.Context
 import java.io.File
 
@@ -289,6 +293,26 @@ object CamLut {
             sample(lut, v, v - warm * 0.4f, v - warm)
         }
     }
+
+    /** 把 3D LUT 直接烘进相机出来的 JPEG（连拍实时上色用）。 */
+    fun applyToJpeg(src: ByteArray, lut: ByteArray, quality: Int = 95): ByteArray? = runCatching {
+        val bmp = BitmapFactory.decodeByteArray(src, 0, src.size) ?: return@runCatching null
+        val w = bmp.width; val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        for (i in px.indices) {
+            val c = px[i]
+            px[i] = sample(lut,
+                ((c shr 16) and 0xFF) / 255f,
+                ((c shr 8) and 0xFF) / 255f,
+                (c and 0xFF) / 255f)
+        }
+        bmp.setPixels(px, 0, w, 0, 0, w, h)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        bmp.recycle()
+        out.toByteArray()
+    }.getOrNull()
 
     /** 后台烘焙 + 缓存读写。 */
     fun obtain(ctx: Context, eng: SpektraEngine?, film: String, print: String, look: CamLook): ByteArray? {

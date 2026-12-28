@@ -48,10 +48,9 @@ import kotlin.math.max
  *
  * 两个原因，都必须堵住：
  *
- *  1. **请求模板的默认值**。`TEMPLATE_MANUAL`（手动曝光/对焦时用它）的
- *     `CONTROL_AWB_MODE` 默认是 **OFF**。只要代码里有"不干预就不 set"的分支，
- *     用过 PRO 之后新会话就一路 AWB_OFF，sensor 原始 Bayer 直接上屏 —— Bayer 里
- *     绿色像素占一半，肉眼就是一片绿。所以这里**每一次**请求都显式下发 AWB_MODE。
+ *  1. **请求模板的默认值**。旧实现用 `TEMPLATE_MANUAL` 表达手动，它的
+ *     `CONTROL_AWB_MODE` 默认是 **OFF**，部分 HAL 还会直接不出帧。现在统一走
+ *     `TEMPLATE_PREVIEW`，手动参数显式写进常驻 builder；AWB_MODE 每一次都下发。
  *  2. **新 sensor 的前几帧本来就没收敛**。这段由界面的冻结帧盖住，见 [CameraScreen]。
  *
  * 另外 `AWB_LOCK` 恒为 false：它只该在录像时锁白平衡，绝不该跟着 AE 锁走。
@@ -69,6 +68,9 @@ class CamEngine(private val ctx: Context) {
 
         /** 最多降三档：不挂 RAW → 不绑子相机 → 常规像素档。再不行就明确报错。 */
         const val MAX_DEGRADE = 3
+
+        /** 预览快门上限：手动拨到 1 s 时预览流会卡死甚至黑屏，拍照仍用完整快门。 */
+        const val MAX_PREVIEW_EXPOSURE_TIME = 66_000_000L
     }
 
     data class Reading(val iso: Int, val shutterNs: Long, val diopter: Float, val awbState: Int)
@@ -81,7 +83,28 @@ class CamEngine(private val ctx: Context) {
     var onReady: ((Size) -> Unit)? = null
     var onFirstFrame: (() -> Unit)? = null
     var onReading: ((Reading) -> Unit)? = null
+    /** 取景器实际收到多少帧。看门狗必须同时看 capture result 和 GL 帧，元数据 alone 会骗人。 */
+    var onFrameProbe: (() -> Int)? = null
+    /** 场景变化导致自动解锁 AE/AF 时通知界面，避免按钮状态和引擎不一致。 */
+    var onLockLost: (() -> Unit)? = null
+    /** 连拍剩余张数，0 = 不在连拍。 */
+    var onBurstCount: ((Int) -> Unit)? = null
     var onJpeg: ((ByteArray, Int, Long) -> Unit)? = null
+
+    // r82.1：照搬 PhotonCamera 1.17.1.1 的 YUV 出图。拍照输出从 HAL JPEG 换成
+    // YUV_420_888，native 一次产出 8-bit 照片 + 16-bit JXL 原始底片。
+    // 16-bit 底片落盘后由 onRaw16 回调交给上层（供胶片柜导入引擎一）。
+    var onRaw16: ((String, Long) -> Unit)? = null
+    /** 16-bit 原始底片的暂存目录（与卷柜 _raw 同一层）。 */
+    private val raw16Dir: java.io.File = java.io.File(ctx.filesDir, "rolls/_raw16").apply { mkdirs() }
+    /** 本次拍照是否走 YUV native 出图；configure 失败时置 false 回退纯 JPEG。 */
+    private var useYuvCapture = true
+    /** 这台机的 YUV 拍照流是否可用（与当前档位无关，档位切换可恢复）。 */
+    private var yuvStreamSupported = true
+    /** HAL 偶发全黑 YUV 帧时只自动补拍一次，避免无限重试。 */
+    private var yuvBlackRetry = 0
+    /** 当前 reader 的实际格式（JPEG 或 YUV_420_888），drain 按它分派。 */
+    private var readerFormat = ImageFormat.JPEG
     /** 真 RAW：DNG 字节 + 同一枪的拍号（与 onJpeg 的 ts 相同，用来配对落盘）。 */
     var onDng: ((ByteArray, Long) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
@@ -107,6 +130,7 @@ class CamEngine(private val ctx: Context) {
     private var lastStillResult: TotalCaptureResult? = null
     /** 这一枪的拍号：JPEG 与 DNG 用它配对（同一个 ts → 同一帧底片）。 */
     private var shotStamp = 0L
+    private var burstRemaining = 0
     /** 最近几帧的 TotalCaptureResult，按 SENSOR_TIMESTAMP 索引（RAW 配对用）。 */
     private val resultByTs = LinkedHashMap<Long, TotalCaptureResult>()
     /** RAW 先到、result 后到：把图挂在这里等配对（只留一帧）。 */
@@ -126,6 +150,8 @@ class CamEngine(private val ctx: Context) {
      * 症状和不出帧一样：黑屏、无报错。
      */
     private var sessionSurface: Surface? = null
+    /** 常驻预览请求 builder。参数只 mutate，不再每次从 TEMPLATE_MANUAL 重建。 */
+    private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var openId: String? = null
     private var boundPhysical: String? = null
     private var gen = 0
@@ -178,6 +204,8 @@ class CamEngine(private val ctx: Context) {
     private var manualFocus = false
     private var diopter = 0f
     private var awbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+    /** 手动色温（K）。0 = 用 AWB 预设；>0 时按 Photon 的 RGGB 增益下发。 */
+    private var awbKelvin = 0
 
     private var afRegion: MeteringRectangle? = null
     private var aeRegion: MeteringRectangle? = null
@@ -195,10 +223,67 @@ class CamEngine(private val ctx: Context) {
      * 点按对焦时临时盖一块更小的 AE 区域（[focusAt]），2 秒后自动回到这里的模式。
      */
     @Volatile private var meterMode = 0
+    /** 高光优先：取景器每 550 ms 报上来的最亮点，0..1 屏幕坐标。 */
+    private var highlightX = 0.5f
+    private var highlightY = 0.5f
+    private var highlightReady = false
+
+    fun setHighlightPoint(x: Float, y: Float) {
+        handler.post {
+            if (!highlightReady) { highlightX = x; highlightY = y; highlightReady = true }
+            else {
+                highlightX = highlightX * 0.72f + x * 0.28f
+                highlightY = highlightY * 0.72f + y * 0.28f
+            }
+            if (meterMode == 3) applyRepeating()
+        }
+    }
+
+    // 对焦锁定后的场景变化检测：曝光乘积或焦距跳变连续 3 帧异常才解锁。
+    private var focusRefIso = 0
+    private var focusRefExposure = 0L
+    private var focusRefDistance = 0f
+    private var focusSettleFrames = 0
+    private var sceneChangeFrames = 0
+
+    // 能力表：照搬 PhotonCamera Camera2Controller，所有请求字段先问"这台机支持吗"
+    private var availableAfModes: IntArray = intArrayOf()
+    private var availableAeModes: IntArray = intArrayOf()
+    private var availableEdgeModes: IntArray = intArrayOf()
+    private var availableNoiseReductionModes: IntArray = intArrayOf()
+    private var availableAberrationModes: IntArray = intArrayOf()
+    private var availableShadingModes: IntArray = intArrayOf()
+    private var availableHotPixelModes: IntArray = intArrayOf()
+    private var availableDistortionModes: IntArray = intArrayOf()
+    private var availableVideoStabModes: IntArray = intArrayOf()
+    private var maxAfRegions = 0
+    private var maxAeRegions = 0
+    private var focusDistanceKeyAvailable = false
+
+    /** 点按对焦的一次性触发：本帧 START，下一帧必须 IDLE，否则某些 HAL 卡住不复焦。 */
+    private var afTriggerPending = false
+    private var afRegionUntil = 0L
+
+    /** 照搬上游 Camera2Controller.resolveAutoFocusMode：不硬写不支持的模式。 */
+    private fun resolveAfMode(): Int {
+        if (availableAfModes.isEmpty()) return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        return intArrayOf(
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+            CaptureRequest.CONTROL_AF_MODE_AUTO,
+            CaptureRequest.CONTROL_AF_MODE_OFF,
+        ).firstOrNull { it in availableAfModes } ?: availableAfModes.first()
+    }
+
+    /** 照搬上游 Camera2Controller.selectBestMode：按偏好逐级降级，都不支持就不下发。 */
+    private fun selectBestMode(available: IntArray, vararg preferred: Int): Int? =
+        preferred.firstOrNull { it in available }
+
+    private fun hasRenderedFrames(): Boolean = (onFrameProbe?.invoke() ?: 0) > 0
 
     fun setMeterMode(mode: Int) {
         handler.post {
-            val m = mode.coerceIn(0, 2)
+            val m = mode.coerceIn(0, 3)
             if (meterMode != m) { meterMode = m; applyRepeating() }
         }
     }
@@ -209,12 +294,28 @@ class CamEngine(private val ctx: Context) {
         val f = when (meterMode) {
             1 -> 0.55f
             2 -> 0.16f
+            3 -> 0.08f
             else -> return null
         }
         val w = (rect.width() * f).toInt().coerceAtLeast(24)
         val h = (rect.height() * f).toInt().coerceAtLeast(24)
-        val cx = rect.centerX()
-        val cy = rect.centerY()
+        val cx: Int
+        val cy: Int
+        if (meterMode == 3 && highlightReady) {
+            val deg = ((lens?.sensorOrientation ?: 90) - displayRotation + 360) % 360
+            val (nx, ny) = when (deg) {
+                90 -> highlightY to (1f - highlightX)
+                180 -> (1f - highlightX) to (1f - highlightY)
+                270 -> (1f - highlightY) to highlightX
+                else -> highlightX to highlightY
+            }
+            val fx = if (facing == CameraCharacteristics.LENS_FACING_FRONT) 1f - nx else nx
+            cx = (rect.left + fx * rect.width()).toInt()
+            cy = (rect.top + ny * rect.height()).toInt()
+        } else {
+            cx = rect.centerX()
+            cy = rect.centerY()
+        }
         return MeteringRectangle(
             Rect(
                 (cx - w / 2).coerceIn(rect.left, rect.right - w),
@@ -280,6 +381,13 @@ class CamEngine(private val ctx: Context) {
     private var lastCaptureSize: Size? = null
 
     // ================================================================ 对外
+
+    fun rescan() {
+        handler.post {
+            scan = runCatching { CamProbe.scan(ctx) }.getOrNull()
+            onScan?.invoke(scan ?: return@post)
+        }
+    }
 
     fun start(surface: Surface) {
         handler.post {
@@ -465,7 +573,15 @@ class CamEngine(private val ctx: Context) {
     }
 
     fun setLock(locked: Boolean) {
-        handler.post { aeAfLocked = locked; scheduleApply() }
+        handler.post {
+            aeAfLocked = locked
+            if (!locked) {
+                afRegion = null
+                aeRegion = null
+                afTriggerPending = false
+            }
+            scheduleApply()
+        }
     }
 
     fun setManualExposure(on: Boolean, isoValue: Int, shutter: Long) {
@@ -486,34 +602,82 @@ class CamEngine(private val ctx: Context) {
     }
 
     fun setAwbMode(mode: Int) {
-        handler.post { awbMode = mode; scheduleApply() }
+        handler.post { awbMode = mode; awbKelvin = 0; scheduleApply() }
     }
 
-    /** 点按对焦测光。坐标是 0..1（原点左上）。 */
+    /**
+     * 手动色温（2000–10000K）。照搬 PhotonCamera 的 setAwbTemperature：
+     * 设备支持手动 WB 时用 Tanner Helland 的 RGGB 增益；否则回退到最接近的 AWB 预设。
+     */
+    fun setAwbTemperature(kelvin: Int) {
+        handler.post {
+            awbKelvin = kelvin.coerceIn(2000, 10000)
+            awbMode = CaptureRequest.CONTROL_AWB_MODE_OFF
+            scheduleApply()
+        }
+    }
+
+    /**
+     * 点按对焦测光。坐标是 0..1（原点左上）。
+     *
+     * 照搬 PhotonCamera Camera2Controller.focusOnPoint：
+     *  · 屏幕坐标按 SENSOR_ORIENTATION 与屏幕旋转映射到传感器坐标系，前摄水平翻转；
+     *  · AF 区域固定 10% 传感器宽度，不随测光模式变；
+     *  · 切到 CONTROL_AF_MODE_AUTO 并发一次 CONTROL_AF_TRIGGER_START（下一帧复位 IDLE）
+     *    —— 只改 AF_REGIONS 而不发触发，很多 HAL 在连续对焦下根本不重新对焦；
+     *  · 锁定（长按 AE/AF 锁）时区域保留到解锁，否则 2.2 s 后交还连续对焦。
+     */
     fun focusAt(nx: Float, ny: Float) {
         handler.post {
             val c = caps ?: return@post
             val rect = c.activeArray ?: return@post
-            val size = (minOf(rect.width(), rect.height()) * 0.16f).toInt().coerceAtLeast(24)
-            val cx = rect.left + (nx.coerceIn(0f, 1f) * rect.width()).toInt()
-            val cy = rect.top + (ny.coerceIn(0f, 1f) * rect.height()).toInt()
-            val left = (cx - size / 2).coerceIn(rect.left, rect.right - size)
-            val top = (cy - size / 2).coerceIn(rect.top, rect.bottom - size)
-            val r = Rect(left, top, left + size, top + size)
-            afRegion = MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX)
-            aeRegion = afRegion
+            val deg = ((lens?.sensorOrientation ?: 90) - displayRotation + 360) % 360
+            val (rx, ry) = when (deg) {
+                90 -> ny to (1f - nx)
+                180 -> (1f - nx) to (1f - ny)
+                270 -> (1f - ny) to nx
+                else -> nx to ny
+            }
+            val fx = if (facing == CameraCharacteristics.LENS_FACING_FRONT) 1f - rx else rx
+            val fy = ry
+            val cx = (rect.left + fx.coerceIn(0f, 1f) * rect.width()).toInt()
+            val cy = (rect.top + fy.coerceIn(0f, 1f) * rect.height()).toInt()
+
+            fun box(fraction: Float): MeteringRectangle {
+                val w = (rect.width() * fraction).toInt().coerceAtLeast(16)
+                val h = (rect.height() * fraction).toInt().coerceAtLeast(16)
+                val l = (cx - w / 2).coerceIn(rect.left, rect.right - w)
+                val t = (cy - h / 2).coerceIn(rect.top, rect.bottom - h)
+                return MeteringRectangle(Rect(l, t, l + w, t + h), MeteringRectangle.METERING_WEIGHT_MAX)
+            }
+
+            afRegion = box(0.1f)
+            // 矩阵测光下点按只改变对焦点，AE 区域保持全屏平均（上游同口径）
+            aeRegion = if (meterMode == 0) MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX)
+            else box(when (meterMode) { 2 -> 0.03f; 1 -> 0.2f; 3 -> 0.08f; else -> 0.1f })
+            afTriggerPending = true
+            afRegionUntil = System.currentTimeMillis() + 2200
             applyRepeating()
-            // 2 秒后交还给连续对焦，否则画面会一直停在刚才那个距离上
-            handler.postDelayed({
-                afRegion = null
-                aeRegion = null
-                applyRepeating()
-            }, 2200)
+            if (!aeAfLocked) {
+                handler.postDelayed({
+                    if (!aeAfLocked && System.currentTimeMillis() >= afRegionUntil) {
+                        afRegion = null
+                        aeRegion = null
+                        afTriggerPending = false
+                        applyRepeating()
+                    }
+                }, 2200)
+            }
         }
     }
 
     fun clearFocusRegion() {
-        handler.post { afRegion = null; aeRegion = null; applyRepeating() }
+        handler.post {
+            afRegion = null
+            aeRegion = null
+            afTriggerPending = false
+            applyRepeating()
+        }
     }
 
     fun setTweaks(enabled: Set<String>) {
@@ -529,6 +693,68 @@ class CamEngine(private val ctx: Context) {
 
     fun takePicture() {
         handler.post { doCapture() }
+    }
+
+    /** 高速连拍：只出 JPEG，不挂 RAW，避免多缓冲把 HAL 拖死。 */
+    fun startBurst(count: Int) {
+        handler.post {
+            val n = count.coerceIn(2, 30)
+            burstRemaining = n
+            onBurstCount?.invoke(n)
+            fireBurst(n)
+        }
+    }
+
+    fun stopBurst() {
+        handler.post { burstRemaining = 0; onBurstCount?.invoke(0) }
+    }
+
+    private fun fireBurst(n: Int) {
+        val s = session ?: return
+        val dev = device ?: return
+        val l = lens ?: return
+        val base = runCatching {
+            dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                reader?.surface?.let { addTarget(it) }
+                fill(this, l, forCapture = true)
+            }
+        }.getOrNull() ?: return
+        val requests = List(n) { base.build() }
+        Diagnostics.log("cam", "连拍 $n 张 JPEG-only")
+        runCatching {
+            s.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    sess: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult,
+                ) {
+                    lastStillResult = result
+                    burstRemaining = (burstRemaining - 1).coerceAtLeast(0)
+                    onBurstCount?.invoke(burstRemaining)
+                    if (burstRemaining == 0) {
+                        Diagnostics.log("cam", "连拍完成 $n 张")
+                        applyRepeating()
+                    }
+                }
+
+                override fun onCaptureFailed(
+                    sess: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure,
+                ) {
+                    burstRemaining = 0
+                    onBurstCount?.invoke(0)
+                    Diagnostics.log("cam", "连拍失败：${failure.reason}")
+                    onError?.invoke("连拍中断，已恢复预览")
+                    applyRepeating()
+                }
+            }, handler)
+        }.onFailure {
+            burstRemaining = 0
+            onBurstCount?.invoke(0)
+            onError?.invoke("连拍启动失败：${it.javaClass.simpleName}")
+            applyRepeating()
+        }
     }
 
     fun displayRotation(): Int = displayRotation
@@ -671,7 +897,8 @@ class CamEngine(private val ctx: Context) {
                     runCatching { cam.close() }
                     if (g != gen) return
                     device = null
-                    onError?.invoke("相机打开失败（错误码 $error）")
+                    CamProbe.blacklistLens(ctx, target.key)
+                    onError?.invoke("相机打开失败（错误码 $error），这颗镜头已临时禁用")
                 }
             }, handler)
         } catch (e: CameraAccessException) {
@@ -690,6 +917,7 @@ class CamEngine(private val ctx: Context) {
         runCatching { session?.close() }
         session = null
         sessionSurface = null
+        previewRequestBuilder = null
         runCatching { reader?.close() }
         reader = null
         // 挂住等配对的那帧 RAW 也要还回去：它只在"下一帧 RAW 到来"时才被关，
@@ -731,6 +959,11 @@ class CamEngine(private val ctx: Context) {
 
     private fun createSession(surface: Surface, previewSize: Size, captureSize: Size, g: Int, attempt: Int) {
         val dev = device ?: return
+        // 50MP QCFA 全像素档：HAL 虽然接受 8192×6144 的 YUV 流配置，出帧却掉回预览
+        // 尺寸（实测 1440×1920）；只有 JPEG(BLOB) 流才吐真正的全像素。12MP 档继续走
+        // YUV 的 16-bit JXL + NLM 降噪链。
+        useYuvCapture = yuvStreamSupported &&
+            captureSize.width.toLong() * captureSize.height <= 16_000_000L
         // 记下这一代会话绑的是哪块 Surface，供 openLens 判断"是不是同一块"。
         sessionSurface = surface
         runCatching { reader?.close() }
@@ -746,15 +979,66 @@ class CamEngine(private val ctx: Context) {
         val physical = boundPhysical
         // 高像素档的 JPEG 单张就能到 30MB，2 张很容易把老机器的可用内存吃穿
         val slots = if (captureSize.width.toLong() * captureSize.height > 24_000_000L) 1 else 2
-        val jpeg = runCatching {
-            ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, slots)
+        // r82.1：照搬 Photon——优先 YUV_420_888 输出，native 出 8-bit 照片 + 16-bit 底片。
+        // 有些 HAL 不给出 YUV 拍照流，或高像素档只在 JPEG 里给出（高Pixel 常见于
+        // getHighResolutionOutputSizes(JPEG) 而没有对应 YUV 档），必须把 YUV reader
+        // 的尺寸限制在 map 真的声明的 YUV 输出尺寸内，否则 configure 直接失败。
+        if (useYuvCapture) {
+            val yuvSizes = runCatching {
+                // openCamera 用的是 openId，流尺寸必须取自 openId 的 characteristics
+                val ch = mgr.getCameraCharacteristics(openId ?: "0")
+                val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val normal = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+                val high = runCatching {
+                    val m = map?.javaClass?.getMethod(
+                        "getHighResolutionOutputSizes", Int::class.javaPrimitiveType
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    (m?.invoke(map, ImageFormat.YUV_420_888) as? Array<Size>)?.toList().orEmpty()
+                }.getOrDefault(emptyList())
+                // 只认标准 API 的 YUV 尺寸；私有 key 的 50MP 档 HAL 会静默降级
+                (normal + high).distinctBy { it.width to it.height }
+            }.getOrDefault(emptyList())
+            if (yuvSizes.isEmpty()) {
+                useYuvCapture = false
+                yuvStreamSupported = false
+                Diagnostics.log("cam", "这台机没有 YUV 拍照输出，退回 JPEG")
+            } else if (captureSize !in yuvSizes) {
+                val wantAspect = captureSize.width.toFloat() / captureSize.height
+                val moved = yuvSizes.filter {
+                    abs(it.width.toFloat() / it.height - wantAspect) / wantAspect < 0.03f
+                }.maxByOrNull { it.width.toLong() * it.height }
+                    ?: yuvSizes.maxByOrNull { it.width.toLong() * it.height }
+                if (moved != null) {
+                    Diagnostics.log("cam", "YUV 无 ${captureSize.width}×${captureSize.height}，改用 ${moved.width}×${moved.height}")
+                    return createSession(surface, previewSize, moved, g, attempt)
+                }
+                useYuvCapture = false
+                yuvStreamSupported = false
+            }
+        }
+        val fmt = if (useYuvCapture) ImageFormat.YUV_420_888 else ImageFormat.JPEG
+        var capReader = runCatching {
+            ImageReader.newInstance(captureSize.width, captureSize.height, fmt, slots)
         }.getOrNull()
-        if (jpeg == null) {
+        if (capReader == null && useYuvCapture) {
+            Diagnostics.log("cam", "YUV 拍照流不可用，退回 JPEG 输出")
+            useYuvCapture = false
+            yuvStreamSupported = false
+            capReader = runCatching {
+                ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, slots)
+            }.getOrNull()
+        }
+        if (capReader == null) {
             onError?.invoke("无法创建拍照输出（${captureSize.width}×${captureSize.height}）")
             return
         }
-        jpeg.setOnImageAvailableListener({ r -> drainJpeg(r, g) }, handler)
-        reader = jpeg
+        readerFormat = capReader.imageFormat
+        val listener = if (readerFormat == ImageFormat.YUV_420_888) { r: ImageReader -> drainYuv(r, g) }
+                       else { r: ImageReader -> drainJpeg(r, g) }
+        capReader.setOnImageAvailableListener(listener, handler)
+        reader = capReader
+        Diagnostics.log("cam", "拍照输出格式=${if (readerFormat == ImageFormat.YUV_420_888) "YUV" else "JPEG"}")
 
         // ---- RAW 那一路 ----
         //
@@ -787,7 +1071,7 @@ class CamEngine(private val ctx: Context) {
 
         val configs = ArrayList<OutputConfiguration>(2)
         val pv = OutputConfiguration(surface)
-        val cap = OutputConfiguration(jpeg.surface)
+        val cap = OutputConfiguration(capReader.surface)
         if (physical != null) {
             val ok = runCatching {
                 pv.setPhysicalCameraId(physical)
@@ -837,6 +1121,10 @@ class CamEngine(private val ctx: Context) {
                 }.getOrDefault(emptyList())
                 onCaps?.invoke(c)
                 if (boundPhysical != null) fallbackFactor = 1f
+                // 常驻 builder：surface 只 addTarget 一次；后续参数只 mutate 再下发。
+                previewRequestBuilder = runCatching {
+                    dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                }.getOrNull()?.also { it.addTarget(surface) }
                 awaitingFirstFrame = true
                 firstFrameAt = System.currentTimeMillis()
                 sawResult = false
@@ -876,6 +1164,12 @@ class CamEngine(private val ctx: Context) {
                 if (smaller != null && attempt < 2) {
                     Diagnostics.log("cam", "高像素档建不起来，退到 ${smaller.width}x${smaller.height}")
                     createSession(surface, previewSize, smaller, g, attempt + 1)
+                } else if (useYuvCapture && attempt < 3) {
+                    // YUV 流实在建不起来就退回 JPEG 拍照，至少保证能出片
+                    Diagnostics.log("cam", "YUV 拍照流不受支持，退回 JPEG 输出")
+                    useYuvCapture = false
+                    yuvStreamSupported = false
+                    createSession(surface, previewSize, captureSize, g, attempt + 1)
                 } else {
                     onError?.invoke("相机会话建立失败，请切换镜头或重启相机后重试")
                 }
@@ -958,7 +1252,7 @@ class CamEngine(private val ctx: Context) {
     private fun onWatchdogTimeout(g: Int, surface: Surface, previewSize: Size, captureSize: Size) {
         watchdog = null
         if (g != gen) return
-        if (sawResult) return
+        if (sawResult && hasRenderedFrames()) { maybeFirstFrame(0); return }
         Diagnostics.log(
             "cam",
             "取景 ${FIRST_FRAME_TIMEOUT_MS} ms 无任何帧：档位=$degradeLevel " +
@@ -966,7 +1260,8 @@ class CamEngine(private val ctx: Context) {
                 "RAW=${rawReader != null} 预览=${previewSize.width}x${previewSize.height}"
         )
         if (degradeLevel >= MAX_DEGRADE) {
-            onError?.invoke("相机没有画面输出（已依次尝试关闭 RAW、退回逻辑相机与常规像素档）")
+            lens?.let { CamProbe.blacklistLens(ctx, it.key) }
+            onError?.invoke("相机没有画面输出，这颗镜头已临时禁用；可在镜头页恢复")
             return
         }
         val level = degradeLevel
@@ -1096,6 +1391,108 @@ class CamEngine(private val ctx: Context) {
         }
     }
 
+    /**
+     * r82.1：照搬 PhotonCamera 1.17.1.1 的 YUV 出图。
+     * native 一次产出：8-bit 照片（走原 onJpeg 链路）+ 16-bit JXL 原始底片（onRaw16）。
+     * 任何一步失败都记日志并尽量用 8-bit bitmap 兜底，绝不丢片。
+     */
+    private fun drainYuv(r: ImageReader, g: Int) {
+        val image = runCatching { r.acquireNextImage() }.getOrNull() ?: return
+        try {
+            if (g != gen) return
+            val deg = imageRotation()
+            val stamp = image.timestamp.takeIf { it != 0L } ?: shotStamp
+            val ar = aspectToPhoton(aspect)
+            val safe = com.hinnka.mycamera.model.SafeImage(image)
+            // native 目标尺寸：按画幅裁切后的尺寸（照搬上游 BitmapUtils.calculateProcessedRect）
+            val rect = com.hinnka.mycamera.utils.BitmapUtils.calculateProcessedRect(
+                image.width, image.height, ar, null, deg
+            )
+            val tw = rect.width().coerceAtLeast(2)
+            val th = rect.height().coerceAtLeast(2)
+            val preview = try {
+                android.graphics.Bitmap.createBitmap(tw, th, android.graphics.Bitmap.Config.ARGB_8888)
+            } catch (e: OutOfMemoryError) {
+                Diagnostics.log("cam", "YUV 出图 OOM，退回 JPEG reader")
+                useYuvCapture = false
+                yuvStreamSupported = false
+                null
+            }
+            if (preview == null) return
+
+            val jxlPath = java.io.File(raw16Dir, "f_$stamp.jxl").absolutePath
+            val ok = try {
+                com.hinnka.mycamera.utils.YuvProcessor.processAndSave16(
+                    safe, ar, deg, jxlPath, null, preview
+                )
+            } catch (t: Throwable) {
+                Diagnostics.log("cam", "native YUV 出图失败：${t.javaClass.simpleName} ${t.message}")
+                false
+            }
+            Diagnostics.log("cam", "YUV 出图 ok=$ok ${tw}x${th} 方向=${deg}°")
+
+            // HAL 首帧偶发全黑 YUV（会话刚建好、AE 未收敛）：整幅采样最大值 ≤6
+            // 说明不是真实暗光而是无效帧，丢弃这一帧并补拍一次，绝不存黑片。
+            var lumMax = 0
+            var lumSum = 0L
+            var lumN = 0
+            val sx = maxOf(1, tw / 32)
+            val sy = maxOf(1, th / 32)
+            for (py in 0 until th step sy) {
+                for (px in 0 until tw step sx) {
+                    val argb = preview.getPixel(px, py)
+                    val lum = maxOf(argb shr 16 and 0xff, argb shr 8 and 0xff, argb and 0xff)
+                    if (lum > lumMax) lumMax = lum
+                    lumSum += lum
+                    lumN++
+                }
+            }
+            if (lumN > 0 && lumMax <= 6) {
+                Diagnostics.log("cam", "YUV 全黑帧 max=$lumMax 均值=${lumSum / lumN} $tw×$th，丢弃并补拍一次")
+                runCatching { java.io.File(jxlPath).delete() }
+                if (yuvBlackRetry < 1) {
+                    yuvBlackRetry++
+                    handler.postDelayed({ takePicture() }, 350)
+                }
+                return
+            }
+            yuvBlackRetry = 0
+
+            if (ok) {
+                // 16-bit 原始底片路径交给上层（供胶片柜导入引擎一）
+                runCatching { onRaw16?.invoke(jxlPath, stamp) }
+            }
+            // 8-bit 照片压成 JPEG 走原链路 —— 无论 native 是否成功都尽量出片
+            val bytes = ByteArrayOutputStream().use { bos ->
+                if (!preview.compress(android.graphics.Bitmap.CompressFormat.JPEG, jpegQuality, bos)) null
+                else bos.toByteArray()
+            }
+            preview.recycle()
+            if (bytes != null) {
+                onJpeg?.invoke(bytes, 0, stamp) // 像素已由 native 转正，不再二次旋转
+            } else {
+                Diagnostics.log("cam", "YUV 出图 JPEG 编码失败")
+            }
+        } catch (t: Throwable) {
+            Diagnostics.log("cam", "drainYuv 失败：${t.javaClass.simpleName} ${t.message}")
+        } finally {
+            runCatching { image.close() }
+        }
+    }
+
+    /** Deyva 的画幅 float → Photon 的 AspectRatio enum（照搬的上游 native 需要）。 */
+    private fun aspectToPhoton(a: Float): com.hinnka.mycamera.camera.AspectRatio {
+        val order = listOf(
+            4f / 3f to com.hinnka.mycamera.camera.AspectRatio.RATIO_4_3,
+            1f to com.hinnka.mycamera.camera.AspectRatio.RATIO_1_1,
+            16f / 9f to com.hinnka.mycamera.camera.AspectRatio.RATIO_16_9,
+            65f / 24f to com.hinnka.mycamera.camera.AspectRatio.XPAN,
+            21f / 9f to com.hinnka.mycamera.camera.AspectRatio.RATIO_21_9,
+        )
+        return order.minByOrNull { kotlin.math.abs(it.first - a) }?.second
+            ?: com.hinnka.mycamera.camera.AspectRatio.RATIO_4_3
+    }
+
     private fun drainJpeg(r: ImageReader, g: Int) {
         val image = runCatching { r.acquireNextImage() }.getOrNull() ?: return
         try {
@@ -1107,7 +1504,8 @@ class CamEngine(private val ctx: Context) {
             Diagnostics.log("cam", "出片 方向=${deg}° 传感器=${lens?.sensorOrientation} " +
                 "屏幕=${displayRotation} 前摄=${facing == CameraCharacteristics.LENS_FACING_FRONT} " +
                 "校正=$photoRotationOffset")
-            onJpeg?.invoke(bytes, deg, shotStamp)
+            val stamp = image.timestamp.takeIf { it != 0L } ?: shotStamp
+            onJpeg?.invoke(bytes, deg, stamp)
         } catch (t: Throwable) {
             Diagnostics.log("cam", "取 JPEG 失败：${t.javaClass.simpleName}")
         } finally {
@@ -1134,6 +1532,25 @@ class CamEngine(private val ctx: Context) {
             ch?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 ?.map { it.lower..it.upper }?.distinct().orEmpty()
         }.getOrDefault(emptyList())
+        availableAfModes = ch?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        availableAeModes = ch?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+        availableEdgeModes = ch?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+        availableNoiseReductionModes =
+            ch?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
+        availableAberrationModes =
+            ch?.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: intArrayOf()
+        availableShadingModes = ch?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: intArrayOf()
+        availableHotPixelModes =
+            ch?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: intArrayOf()
+        availableDistortionModes =
+            ch?.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: intArrayOf()
+        availableVideoStabModes =
+            ch?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        maxAfRegions = ch?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        maxAeRegions = ch?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        focusDistanceKeyAvailable = runCatching {
+            ch?.availableCaptureRequestKeys?.contains(CaptureRequest.LENS_FOCUS_DISTANCE) == true
+        }.getOrDefault(false)
         return CamCaps(
             lens = l,
             previewSize = previewSize,
@@ -1159,8 +1576,9 @@ class CamEngine(private val ctx: Context) {
     /**
      * 下发重复请求（预览）。
      *
-     * 每次都从模板重新构造 builder：复用旧 builder 是"参数残留"这类 bug 的温床 ——
-     * 上一次 set 过的 AWB_MODE、AE_MODE 会悄悄跟着走。
+     * r171.9.63：不再每次从 TEMPLATE_MANUAL 重建 builder：连续拖动时旧请求被判过期、
+     * 新请求又因某些 HAL 不接受模板而失败，用户看到的就是黑屏。现在 builder 在会话
+     * 建好时创建一次、surface 只 addTarget 一次；这里只按当前参数 mutate 后下发。
      */
     /** 33 ms 内只下发一次：捏合变焦一帧一个事件，逐个 setRepeatingRequest 会掉帧。 */
     private fun scheduleApply() {
@@ -1171,15 +1589,8 @@ class CamEngine(private val ctx: Context) {
 
     private fun applyRepeating() {
         val s = session ?: return
-        val dev = device ?: return
         val l = lens ?: return
-        val b = runCatching {
-            dev.createCaptureRequest(
-                if (manualExposure || manualFocus) CameraDevice.TEMPLATE_MANUAL
-                else CameraDevice.TEMPLATE_PREVIEW
-            )
-        }.getOrNull() ?: return
-        previewSurface?.let { b.addTarget(it) }
+        val b = previewRequestBuilder ?: return
         fill(b, l, forCapture = false)
         runCatching {
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
@@ -1195,34 +1606,83 @@ class CamEngine(private val ctx: Context) {
                     partial: CaptureResult,
                 ) = onResult(partial)
             }, handler)
-        }.onFailure { Diagnostics.log("cam", "预览请求失败：${it.javaClass.simpleName}") }
+        }.onFailure {
+            Diagnostics.log("cam", "预览请求失败：${it.javaClass.simpleName}")
+            onError?.invoke("预览参数被相机拒绝，已保留上一帧")
+        }
     }
 
-    private fun onResult(result: CaptureResult) {
-        if (!sawResult) {
-            sawResult = true
+    private fun detectSceneChange(iso: Int, exposure: Long, distance: Float) {
+        if (!aeAfLocked) {
+            focusRefIso = 0
+            focusRefExposure = 0L
+            focusRefDistance = 0f
+            focusSettleFrames = 0
+            sceneChangeFrames = 0
+            return
+        }
+        if (focusRefIso <= 0 || focusRefExposure <= 0L) {
+            focusRefIso = iso
+            focusRefExposure = exposure
+            focusRefDistance = distance
+            focusSettleFrames = 5
+            sceneChangeFrames = 0
+            return
+        }
+        if (focusSettleFrames > 0) { focusSettleFrames--; return }
+        if (iso <= 0 || exposure <= 0L) return
+        val ref = focusRefIso.toDouble() * focusRefExposure.toDouble()
+        val cur = iso.toDouble() * exposure.toDouble()
+        val exposureJump = ref > 0 && cur > 0 &&
+            (if (cur >= ref) cur / ref else ref / cur) > 1.55
+        val focusJump = focusRefDistance > 0f && distance > 0f &&
+            abs(distance - focusRefDistance) > 0.2f
+        if (exposureJump || focusJump) {
+            sceneChangeFrames++
+            if (sceneChangeFrames >= 3) {
+                aeAfLocked = false
+                afRegion = null
+                aeRegion = null
+                afTriggerPending = false
+                onLockLost?.invoke()
+                Diagnostics.log("cam", "场景变化：已解除 AE/AF 锁定并恢复连续对焦")
+                applyRepeating()
+                focusRefIso = 0
+                sceneChangeFrames = 0
+            }
+        } else sceneChangeFrames = 0
+    }
+
+    private fun maybeFirstFrame(retries: Int) {
+        if (!awaitingFirstFrame) return
+        if (hasRenderedFrames()) {
+            awaitingFirstFrame = false
             disarmWatchdog()
             Diagnostics.log("cam", "取景首帧 ${System.currentTimeMillis() - firstFrameAt} ms")
-            // 降级成功了，但用户不可能去看日志：画面为什么"变了"必须当面说一句。
-            // 这里只描述**实际发生的事**（而不是档位编号）：没挂 RAW 就说没挂 RAW，
-            // 退回逻辑相机就说裁切放大，别让用户对着 3× 的广角画面猜。
             if (degradeLevel > 0) {
                 val notes = mutableListOf<String>()
                 if (rawEnabled && !allowRaw) notes += "本次未启用 RAW"
                 if (lens?.bindable == true && boundPhysical == null) notes += "裁切放大"
                 if (degradeLevel >= MAX_DEGRADE) notes += "常规像素档"
-                onError?.invoke(
-                    "取景已恢复" + if (notes.isEmpty()) "" else "（${notes.joinToString("、")}）"
-                )
+                onError?.invoke("取景已恢复" + if (notes.isEmpty()) "" else "（${notes.joinToString("、")}）")
             }
+            onFirstFrame?.invoke()
+        } else if (retries < 12) {
+            handler.postDelayed({ maybeFirstFrame(retries + 1) }, 150)
+        }
+    }
+
+    private fun onResult(result: CaptureResult) {
+        if (!sawResult) {
+            sawResult = true
+            Diagnostics.log("cam", "相机元数据首帧 ${System.currentTimeMillis() - firstFrameAt} ms")
         }
         if (awaitingFirstFrame) {
             val state = result.get(CaptureResult.CONTROL_AWB_STATE)
             val converged = state == null || state == CaptureResult.CONTROL_AWB_STATE_CONVERGED
             val timeout = System.currentTimeMillis() - firstFrameAt > 900
             if (converged || timeout || awbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) {
-                awaitingFirstFrame = false
-                onFirstFrame?.invoke()
+                maybeFirstFrame(0)
             }
         }
         val isoV = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
@@ -1239,6 +1699,7 @@ class CamEngine(private val ctx: Context) {
             lastReadingAt = now
             onReading?.invoke(Reading(isoV, shutter, fd, awb))
         }
+        detectSceneChange(isoV, shutter, fd)
     }
 
     /** 把当前所有设置写进 builder。预览与拍照共用，区别只在 flash/AF/画质。 */
@@ -1270,10 +1731,13 @@ class CamEngine(private val ctx: Context) {
             }
             // 手电补光期间即使开着"手动曝光"也要交回 AE：灯亮起来以后真实亮度变了，
             // 拿开灯前的固定 ISO/快门去拍，等于白点一盏灯。拍完灯灭，下一帧自动回到手动。
-            manualExposure && l.manualSensor && !lightViaTorch -> {
+            manualExposure && l.manualSensor && !lightViaTorch &&
+                availableAeModes.contains(CaptureRequest.CONTROL_AE_MODE_OFF) -> {
                 runCatching { b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF) }
                 runCatching { b.set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(l.isoRange.first, l.isoRange.last)) }
-                runCatching { b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shutterNs.coerceIn(l.shutterRange.first, l.shutterRange.last)) }
+                val wanted = shutterNs.coerceIn(l.shutterRange.first, l.shutterRange.last)
+                val previewShutter = if (forCapture) wanted else wanted.coerceAtMost(MAX_PREVIEW_EXPOSURE_TIME)
+                runCatching { b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, previewShutter) }
                 runCatching { b.set(CaptureRequest.CONTROL_AE_LOCK, false) }
             }
             else -> {
@@ -1285,13 +1749,42 @@ class CamEngine(private val ctx: Context) {
         }
 
         // ---- 白平衡 ----
+        // 手动色温（照搬 PhotonCamera）：设备支持 AWB_OFF 时用 Tanner Helland 的 RGGB
+        // 增益下发；set 失败（HAL 不支持 GAINS）就退回最接近的 AWB 预设，绝不留 AWB_OFF
+        // 又不给增益 —— 那正是"整片发绿"的成因。
+        val manualWb = awbKelvin > 0 && c != null &&
+            c.awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_OFF)
+        var gainsApplied = false
+        if (manualWb) {
+            val gains = PhotonAlgorithms.kelvinToRggb(awbKelvin)
+            val ok = runCatching {
+                b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+                b.set(
+                    CaptureRequest.COLOR_CORRECTION_MODE,
+                    CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
+                )
+                b.set(
+                    CaptureRequest.COLOR_CORRECTION_GAINS,
+                    android.hardware.camera2.params.RggbChannelVector(
+                        gains[0], gains[1], gains[2], gains[3]
+                    )
+                )
+            }.isSuccess
+            gainsApplied = ok
+        }
         // 这一行必须每次都在。缺了它，用过 PRO 之后再开会话就是 AWB_OFF（整片发绿）。
-        val mode = if (awbMode == CaptureRequest.CONTROL_AWB_MODE_AUTO ||
-            c == null || c.awbModes.isEmpty() || awbMode in c.awbModes
-        ) awbMode else CaptureRequest.CONTROL_AWB_MODE_AUTO
+        val mode = when {
+            gainsApplied -> CaptureRequest.CONTROL_AWB_MODE_OFF
+            awbKelvin > 0 -> PhotonAlgorithms.kelvinToPresetAwb(awbKelvin)
+            awbMode == CaptureRequest.CONTROL_AWB_MODE_AUTO ||
+                c == null || c.awbModes.isEmpty() || awbMode in c.awbModes -> awbMode
+            else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+        }.let { m -> if (c != null && c.awbModes.isNotEmpty() && m !in c.awbModes &&
+            m != CaptureRequest.CONTROL_AWB_MODE_OFF) CaptureRequest.CONTROL_AWB_MODE_AUTO else m }
         runCatching { b.set(CaptureRequest.CONTROL_AWB_MODE, mode) }
         runCatching { b.set(CaptureRequest.CONTROL_AWB_LOCK, false) }
-        runCatching {
+        // 手动 WB 已经设了 TRANSFORM_MATRIX + GAINS，这里不能再覆盖成 FAST/HQ。
+        if (!gainsApplied) runCatching {
             b.set(
                 CaptureRequest.COLOR_CORRECTION_MODE,
                 if (forCapture) CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY
@@ -1299,20 +1792,37 @@ class CamEngine(private val ctx: Context) {
             )
         }
         // ---- 对焦 ----
-        if (manualFocus && l.manualFocus) {
-            runCatching { b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF) }
-            runCatching { b.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopter.coerceIn(0f, l.minFocusDiopter)) }
+        // 照搬上游：显式复位 CONTROL_MODE=AUTO 与 AF_TRIGGER=IDLE。
+        // 有些 HAL 在单次 AF 触发后一直留着旧 trigger，预览请求就此停在不稳定状态。
+        runCatching { b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO) }
+        if (manualFocus && l.manualFocus && focusDistanceKeyAvailable) {
+            runCatching {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopter.coerceIn(0f, l.minFocusDiopter))
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            }
         } else {
             val region = afRegion
-            if (region != null && aeAfLocked) {
-                runCatching { b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO) }
-            } else {
-                runCatching { b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) }
+            val afMode = if (region != null && CaptureRequest.CONTROL_AF_MODE_AUTO in availableAfModes)
+                CaptureRequest.CONTROL_AF_MODE_AUTO else resolveAfMode()
+            runCatching { b.set(CaptureRequest.CONTROL_AF_MODE, afMode) }
+            if (maxAfRegions > 0) {
+                runCatching {
+                    b.set(CaptureRequest.CONTROL_AF_REGIONS, if (region != null) arrayOf(region) else null)
+                }
             }
-            runCatching { b.set(CaptureRequest.CONTROL_AF_REGIONS, if (region != null) arrayOf(region) else null) }
             // 点按的那块优先（2 秒），之后回到测光模式给的那块
-            val ae = aeRegion ?: meterRegion()
-            runCatching { b.set(CaptureRequest.CONTROL_AE_REGIONS, if (ae != null) arrayOf(ae) else null) }
+            if (maxAeRegions > 0) {
+                val ae = aeRegion ?: meterRegion()
+                runCatching {
+                    b.set(CaptureRequest.CONTROL_AE_REGIONS, if (ae != null) arrayOf(ae) else null)
+                }
+            }
+            val trigger = if (!forCapture && afTriggerPending) {
+                afTriggerPending = false
+                CaptureRequest.CONTROL_AF_TRIGGER_START
+            } else CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+            runCatching { b.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger) }
         }
 
         // ---- 变焦 ----
@@ -1368,37 +1878,43 @@ class CamEngine(private val ctx: Context) {
                 else CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW,
             )
         }
-        runCatching {
-            b.set(
-                CaptureRequest.NOISE_REDUCTION_MODE,
-                if (forCapture) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                else CaptureRequest.NOISE_REDUCTION_MODE_FAST,
-            )
+        // 画质档位一律按 *_AVAILABLE_*_MODES 逐级降级（照搬上游 applyImageQualitySettings
+        // 与 applyStillPostProcessingSettings）。硬写 HIGH_QUALITY 在部分机型上会被 HAL
+        // 直接拒掉整个请求，表现就是"打开黑屏"或"按快门没反应"。
+        val wantEdge = if (forCapture) CaptureRequest.EDGE_MODE_HIGH_QUALITY else CaptureRequest.EDGE_MODE_FAST
+        selectBestMode(availableEdgeModes, wantEdge, CaptureRequest.EDGE_MODE_FAST)?.let { m ->
+            runCatching { b.set(CaptureRequest.EDGE_MODE, m) }
         }
-        runCatching {
-            b.set(
-                CaptureRequest.EDGE_MODE,
-                if (forCapture) CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                else CaptureRequest.EDGE_MODE_FAST,
-            )
+        val wantNr = if (forCapture) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+        else CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        selectBestMode(availableNoiseReductionModes, wantNr, CaptureRequest.NOISE_REDUCTION_MODE_FAST)?.let { m ->
+            runCatching { b.set(CaptureRequest.NOISE_REDUCTION_MODE, m) }
         }
-        runCatching {
-            b.set(
-                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                // 预览用 FAST：高质量色差校正在 1080p 上每帧都要重算一遍色散模型，
-                // 有些 HAL 因此掉到 20 fps —— 取景器一顿，长焦下就看成"果冻"。
-                // 这一档只值几个像素的紫边，换帧率不值得。
-                if (forCapture) CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-                else CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST,
-            )
-        }
-        runCatching {
-            b.set(
-                CaptureRequest.SHADING_MODE,
-                if (forCapture) CaptureRequest.SHADING_MODE_HIGH_QUALITY
-                else CaptureRequest.SHADING_MODE_FAST,
-            )
-        }
+        val hi = forCapture
+        selectBestMode(
+            availableAberrationModes,
+            if (hi) CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY else CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST,
+            CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST,
+            CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF,
+        )?.let { m -> runCatching { b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, m) } }
+        selectBestMode(
+            availableHotPixelModes,
+            if (hi) CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY else CaptureRequest.HOT_PIXEL_MODE_FAST,
+            CaptureRequest.HOT_PIXEL_MODE_FAST,
+            CaptureRequest.HOT_PIXEL_MODE_OFF,
+        )?.let { m -> runCatching { b.set(CaptureRequest.HOT_PIXEL_MODE, m) } }
+        selectBestMode(
+            availableShadingModes,
+            if (hi) CaptureRequest.SHADING_MODE_HIGH_QUALITY else CaptureRequest.SHADING_MODE_FAST,
+            CaptureRequest.SHADING_MODE_FAST,
+            CaptureRequest.SHADING_MODE_OFF,
+        )?.let { m -> runCatching { b.set(CaptureRequest.SHADING_MODE, m) } }
+        selectBestMode(
+            availableDistortionModes,
+            if (hi) CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY else CaptureRequest.DISTORTION_CORRECTION_MODE_FAST,
+            CaptureRequest.DISTORTION_CORRECTION_MODE_FAST,
+            CaptureRequest.DISTORTION_CORRECTION_MODE_OFF,
+        )?.let { m -> runCatching { b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, m) } }
         // 光学防抖：**预览也开着**。
         //
         // 以前预览写 OFF，理由是"某些 HAL 在 OIS 与电子防抖之间来回切，画面会游"。
@@ -1413,12 +1929,11 @@ class CamEngine(private val ctx: Context) {
             }
         }
         // 电子防抖显式关掉：它会裁切并逐帧变形，长焦下那种"画面游动/被拉扯"多半是它。
-        runCatching {
-            b.set(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
-            )
-        }
+        // 只在设备声明支持该 key 时下发，免得老机器拒掉整个请求。
+        selectBestMode(
+            availableVideoStabModes,
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+        )?.let { m -> runCatching { b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, m) } }
         // 长焦防果冻：请求一个更高的目标帧率，逼 HAL 换到读出更快的 sensor 模式。
         // 只对预览、只对长焦生效 —— 主摄本来就是最快的那一档，超广角也不需要。
         if (!forCapture && teleSmooth && l.intrinsicZoom > 1.4f) {

@@ -86,6 +86,8 @@ data class RollFrame(
     val dev: Boolean = false,
     /** 同一枪的 RAW（DNG 文件名，在同一个卷目录里）。没有就是 null。 */
     val raw: String? = null,
+    /** r82.1：同一枪的 16-bit 原始底片（JXL，照搬 Photon native 出图）。没有就是 null。 */
+    val raw16: String? = null,
     /**
      * r153：这一张实际用的胶片/相纸（逐张覆盖卷的设置）。
      * null = 跟随所在卷（旧卷、没临时改过胶片的所有照片都是 null）。
@@ -280,6 +282,17 @@ object RollStore {
         return out
     }
 
+    /** r82.1：16-bit JXL 原始底片归位（晚于 JPEG 落地时走这条）。 */
+    @Synchronized
+    fun attachRaw16(ctx: Context, rolls: List<FilmRoll>, frameId: String, raw16Name: String): List<FilmRoll> {
+        val out = rolls.map { r ->
+            if (r.frames.none { it.id == frameId }) r
+            else r.copy(frames = r.frames.map { f -> if (f.id == frameId) f.copy(raw16 = raw16Name) else f })
+        }
+        save(ctx, out)
+        return out
+    }
+
     @Synchronized
     fun append(ctx: Context, rolls: List<FilmRoll>, rollId: String, frame: RollFrame): List<FilmRoll> {
         // 连点快门的兜底：上一张刚好把这一卷拍满时，这一张不能再挤进那个"36 张"的罐子，
@@ -434,7 +447,7 @@ private object RollThumbCache {
 }
 
 @Composable
-private fun rememberFrameBitmap(file: File, edge: Int): Bitmap? {
+internal fun rememberFrameBitmap(file: File, edge: Int): Bitmap? {
     val key = "${file.absolutePath}@$edge@${file.lastModified()}"
     val bmp by produceState<Bitmap?>(RollThumbCache.get(key), key) {
         if (value != null) return@produceState

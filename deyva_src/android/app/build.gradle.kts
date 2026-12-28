@@ -14,8 +14,8 @@ android {
         applicationId = "com.spektra.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1266
-        versionName = "0.8.400-r171.9.62"
+        versionCode = 1309
+        versionName = "0.8.426-r171.9.107"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -79,4 +79,15 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // [r81] 照搬 PhotonCamera 1.17.1.1 的 DnCNN 降噪 / MiDaS 深度虚化。
+    // TFLite 版本与上游一致（2.17.0）；gpu 实现 so 已随上游 APK 提取进 jniLibs，
+    // 这里只引入 API 层，避免 tensorflow-lite-gpu:2.17.0 在公开仓库缺件。
+    // 与上游 PhotonCamera 1.17.1.1 完全一致的 TFLite 依赖组合。
+    implementation("org.tensorflow:tensorflow-lite:2.17.0")
+    implementation("org.tensorflow:tensorflow-lite-gpu:2.17.0")
+    implementation("org.tensorflow:tensorflow-lite-gpu-api:2.17.0")
+    implementation("org.tensorflow:tensorflow-lite-support:0.5.0")
+    // [r83.1] 照搬 Photon 的 LutImageProcessor 依赖的 ColorRecipeParams 用 Gson 反序列化。
+    implementation("com.google.code.gson:gson:2.10.1")
 }

@@ -64,7 +64,11 @@ object CamVendor {
 
     /** 试隐藏 id 会不会有收获 —— 华为/荣耀基本没有，试了白等。 */
     private val probeWorthwhile: Boolean
-        get() = kind != Kind.HUAWEI && kind != Kind.HONOR
+        get() = kind != Kind.HUAWEI && kind != Kind.HONOR &&
+            (kind != Kind.VIVO || Build.MODEL !in VIVO_SKIP_PROBE_MODELS)
+
+    /** 照搬上游 CameraDiscovery：这些 vivo 机型探测不存在的 camera id 会崩。 */
+    private val VIVO_SKIP_PROBE_MODELS = setOf("V1914A", "V2023EA")
 
     /**
      * 反射读 `android.os.SystemProperties.get()`。

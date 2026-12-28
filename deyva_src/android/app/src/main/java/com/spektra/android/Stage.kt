@@ -118,6 +118,40 @@ fun photoTint(bmp: Bitmap?): Color {
 fun stageBackground(tint: Color): Brush = androidx.compose.ui.graphics.SolidColor(Dv.stage)
 
 /**
+ * 舞台矩形（第 2 轮规格 §2.1 / §2.3 纯函数）。
+ *
+ * 顶 = TopBar 底 + 8dp，底 = 控制台上沿，左右 16dp。
+ * 控制台高度 = 屏高 × [sheetFrac] − 8dp、贴底且 bottom padding 8dp，
+ * 故控制台上沿 = 屏高 × (1 − [sheetFrac])。
+ *
+ * 该函数只做算术，不读任何 Composition 状态；拖动时 [sheetFrac] 仅在
+ * `graphicsLayer { }` 的 lambda 里读取以实现 deferred 缩放。
+ */
+data class StageRect(
+    val left: Dp, val top: Dp, val right: Dp, val bottom: Dp,
+) {
+    val width: Dp get() = (right - left).coerceAtLeast(0.dp)
+    val height: Dp get() = (bottom - top).coerceAtLeast(0.dp)
+}
+
+fun stageRect(
+    sheetFrac: Float,
+    screenW: Dp,
+    screenH: Dp,
+    topBarBottom: Dp,
+    gutter: Dp = Dv.Space.gutter,
+    gap: Dp = Dv.Space.float,
+    capsuleRow: Dp = 0.dp,
+): StageRect {
+    // [第 10 轮] 对焦胶囊已移回控制台头，舞台不再预留 40dp 空带；
+    // 照片在「顶栏下沿 → 控制台上沿」的完整舞台内居中，消除上方大片空白。
+    val top = topBarBottom + gap + capsuleRow
+    val consoleTop = screenH * (1f - sheetFrac.coerceIn(0f, 1f))
+    val bottom = consoleTop.coerceAtLeast(top)
+    return StageRect(gutter, top, screenW - gutter, bottom)
+}
+
+/**
  * 舞台底衬 = **照片放在亮面黑台上**（r119.2）。
  *
  * ## 为什么不是"同一张照片的放大模糊版"
@@ -170,7 +204,10 @@ fun PhotoBackdrop(
     //
     // 参数全部保留（调用方不改），实现收缩成一层底色。写真需要的层次
     // 交给照片自己的投影和面板的发丝边，不再伪造一个反射面。
-    Box(modifier.background(stageBackground(tint)))
+    // 第 2 轮：舞台底色 = stage 纯色 + 一层静态细颗粒（不开时间 uniform，无动态噪声）。
+    Box(modifier
+        .background(stageBackground(tint))
+        .fpGrainUnder(Mate.grainSigma, Mate.GRAIN_SCALE, dark = DvTheme.blend.value >= 0.5f))
 }
 
 /**
@@ -201,20 +238,26 @@ fun CropMarks(photoW: Dp, photoH: Dp, alpha: Float = 1f) {
  * 三段之间用一根极淡的竖线 —— 不用圆点，圆点是"标签组"。
  */
 @Composable
-fun ParamStrip(items: List<Pair<String, String>>, modifier: Modifier = Modifier) {
+fun ParamStrip(
+    items: List<Pair<String, String>>,
+    modifier: Modifier = Modifier,
+    fontSp: Float = 10.5f,
+    separatorGap: Dp = 4.dp,
+) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         items.forEachIndexed { i, (k, v) ->
             if (i > 0) {
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(separatorGap))
                 Box(Modifier.width(1.dp).height(10.dp).background(Dv.Surface.active))
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(separatorGap))
             }
             // [r127] 头部右侧三名按钮变紧凑后，参数条反而被压到"EV +0.00"
             // 断成两行（真机可见 "+0." / "00"）。读数是等宽数字，断行等于读错。
-            // 收窄分隔符 + 用字号下限 10.5sp + 强制单行，三段读数永远各占一行。
-            Text(k, color = Dv.label2, fontSize = 10.5.sp, maxLines = 1, softWrap = false)
-            Spacer(Modifier.width(4.dp))
-            Mono(v, color = Dv.label1, size = 10.5f, maxLines = 1)
+            // 收窄分隔符 + 强制单行；字号由 [第 7 轮 §1] 调用方按可用宽度等比自动缩，
+            // 保证「片幅 135 | 相纸 Endura | EV +0.00」三段永远完整可见。
+            Text(k, color = Dv.label2, fontSize = fontSp.sp, maxLines = 1, softWrap = false)
+            Spacer(Modifier.width((fontSp * 0.32f).dp))
+            Mono(v, color = Dv.label1, size = fontSp, maxLines = 1)
         }
     }
 }

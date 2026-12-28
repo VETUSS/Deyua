@@ -41,6 +41,19 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
     val renderer = Renderer()
 
     @Volatile var onSurfaceReady: ((Surface) -> Unit)? = null
+    /** 高光优先测光用：从 32×18 离屏小图里找最亮的一点（屏幕左上为原点的 0..1）。 */
+    @Volatile var onHighlightPoint: ((Float, Float) -> Unit)? = null
+
+    fun setFocusPeaking(on: Boolean) {
+        renderer.focusPeak = on
+        requestRender()
+    }
+
+    /** DCP 相机矩阵（camera RGB → 工作 RGB）。null 就退回原机直出。 */
+    fun setDcpMatrix(m: FloatArray?) {
+        renderer.dcp = m
+        requestRender()
+    }
 
     init {
         setEGLContextClientVersion(3)
@@ -52,6 +65,26 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
     fun previewSurface(): Surface? = renderer.surface
 
     /**
+     * 离开相机页时立刻撤掉取景 Surface（r171.9.96）。
+     *
+     * GLSurfaceView 是独立的窗口层：只靠 Compose 从树里移除它，底层黑色 Surface
+     * 要等 EGL 上下文异步销毁才消失，真机上会留一块黑框 3~4 秒盖在调节界面上。
+     * 这里先 GONE 让黑层立即退出，再关掉保留上下文并显式释放相机纹理。
+     */
+    @Volatile private var closed = false
+
+    fun shutdown() {
+        if (closed) return
+        closed = true
+        onSurfaceReady = null
+        onHighlightPoint = null
+        visibility = GONE
+        runCatching { preserveEGLContextOnPause = false }
+        runCatching { onPause() }
+        renderer.release()
+    }
+
+    /**
      * 已经收到多少帧。
      *
      * 诊断用，也是"黑屏"这件事唯一能分清两种成因的证据：
@@ -59,6 +92,11 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
      * 没有这个数，两种故障在日志里长得一模一样。
      */
     fun framesSeen(): Int = renderer.frames
+
+    /** 抓当前取景帧（异步）。用于真实 Live Photo 的帧环形缓冲。 */
+    fun capture(cb: (android.graphics.Bitmap?) -> Unit) {
+        renderer.requestCapture(cb)
+    }
 
     /** 取景画布当前是横是竖（姿态判定的旁证：窗口横着，姿态就该是 90/270）。 */
     fun viewLandscape(): Boolean = renderer.viewW >= renderer.viewH
@@ -164,6 +202,11 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
         var halation = 0.35f
         var glow = 0.18f
         var vignette = 0.16f
+        @Volatile var focusPeak = false
+        @Volatile var dcp: FloatArray? = null
+        // 高光优先测光的历史高光点（照搬 Photon LutRenderer 的滞后逻辑）。GL 线程内访问。
+        private var lastBestX = -1
+        private var lastBestY = -1
 
         private var uSrc = 0
         private var uLut = 0
@@ -181,6 +224,9 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
         private var uVig = 0
         private var uSeed = 0
         private var uInv = 0
+        private var uPeak = 0
+        private var uDcp = 0
+        private var uDcpMix = 0
 
         private var histFbo = 0
         private var histTex = 0
@@ -260,6 +306,11 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
                 buf.rewind()
                 val bins = IntArray(HIST_BINS)
                 var peak = 1
+                // 高光优先：照搬 PhotonCamera 1.17.1.1 / LutRenderer.calculateMeteringResults
+                // 的"最亮簇核定位"。单找最亮像素会被两个分离光源带偏到中间暗处；
+                // 先按直方图取 Top 2% 动态阈值，再在 5x5 窗口里找亮度总和最大的簇。
+                val fullHist = IntArray(256)
+                val lumaGrid = IntArray(w * h)
                 for (i in 0 until w * h) {
                     val r = buf.get().toInt() and 0xFF
                     val g = buf.get().toInt() and 0xFF
@@ -267,8 +318,47 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
                     // 一个像素 4 个字节（RGBA）。这里原来多读了一个 —— 每像素吃 5 字节，
                     // 走完 4/5 就 BufferUnderflow，整条直方图一直是空的（从来没画出来过）。
                     buf.get()
-                    val y = (r * 54 + g * 183 + b * 19) shr 8
+                    // Rec.709 亮度，与 Photon 的 (0.2126,0.7152,0.0722) 一致。
+                    val y = ((r * 54 + g * 183 + b * 19) shr 8).coerceIn(0, 255)
+                    fullHist[y]++
+                    lumaGrid[i] = y
                     bins[(y * HIST_BINS / 256).coerceIn(0, HIST_BINS - 1)]++
+                }
+                // Top 2% 动态阈值，且不低于 128；32x18=576 像素，2%≈12。
+                var countP98 = 0
+                var dynamicThreshold = 128
+                for (v in 255 downTo 0) {
+                    countP98 += fullHist[v]
+                    if (countP98 >= (w * h) / 50) {
+                        dynamicThreshold = v.coerceAtLeast(128)
+                        break
+                    }
+                }
+                // 离屏图太小（宽 32 高 18），5x5 内核放不下；按短边收敛到半径 2。
+                val k = minOf(2, (minOf(w, h) - 1) / 2).coerceAtLeast(1)
+                var maxCluster = -1.0
+                var bestX = -1
+                var bestY = -1
+                for (y in k until h - k) {
+                    for (x in k until w - k) {
+                        if (lumaGrid[y * w + x] < dynamicThreshold) continue
+                        var sum = 0.0
+                        for (ky in -k..k) for (kx in -k..k) sum += lumaGrid[(y + ky) * w + (x + kx)]
+                        // 历史偏置：靠近上一帧高光点给 20% 加成，避免来回跳。
+                        val historyBias = if (lastBestX >= 0 && lastBestY >= 0) {
+                            val dx = x - lastBestX; val dy = y - lastBestY
+                            if (dx * dx + dy * dy < 4) 1.2 else 1.0
+                        } else 1.0
+                        val score = sum * historyBias
+                        if (score > maxCluster) { maxCluster = score; bestX = x; bestY = y }
+                    }
+                }
+                if (bestX >= 0) {
+                    lastBestX = bestX; lastBestY = bestY
+                    onHighlightPoint?.invoke(
+                        bestX.toFloat() / (w - 1).coerceAtLeast(1),
+                        1f - bestY.toFloat() / (h - 1).coerceAtLeast(1),
+                    )
                 }
                 for (v in bins) if (v > peak) peak = v
                 for (i in bins.indices) bins[i] = bins[i] * 100 / peak
@@ -337,6 +427,14 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             }
         }
 
+        /** 释放相机纹理与 BufferQueue，避免退出相机页后仍占着取景帧。 */
+        fun release() {
+            runCatching { surface?.release() }
+            runCatching { tex?.release() }
+            surface = null
+            tex = null
+        }
+
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             // 上下文重建 = 上一次的 SurfaceTexture 已经没人用了，但它的 BufferQueue
             // 还挂着（相机那一侧仍可能往里送帧）。不显式 release，反复进出相机页
@@ -362,6 +460,9 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             uVig = GLES30.glGetUniformLocation(prog, "uVignette")
             uSeed = GLES30.glGetUniformLocation(prog, "uSeed")
             uInv = GLES30.glGetUniformLocation(prog, "uInv")
+            uPeak = GLES30.glGetUniformLocation(prog, "uPeak")
+            uDcp = GLES30.glGetUniformLocation(prog, "uDcp")
+            uDcpMix = GLES30.glGetUniformLocation(prog, "uDcpMix")
 
             val ids = IntArray(1)
             GLES30.glGenTextures(1, ids, 0)
@@ -555,6 +656,11 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             GLES30.glUniform1f(uGlow, glow.coerceIn(0f, 1f))
             GLES30.glUniform1f(uVig, vignette.coerceIn(0f, 1f))
             GLES30.glUniform1f(uSeed, (System.nanoTime() % 100000L).toFloat())
+            GLES30.glUniform1f(uPeak, if (focusPeak) 1f else 0f)
+            val dm = dcp
+            GLES30.glUniformMatrix3fv(uDcp, 1, false,
+                dm ?: floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), 0)
+            GLES30.glUniform1f(uDcpMix, if (dm != null) 1f else 0f)
 
             if (lutReady && lutTex != 0) {
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -620,6 +726,9 @@ uniform float uHalation;
 uniform float uGlow;
 uniform float uVignette;
 uniform float uSeed;
+uniform float uPeak;
+uniform mat3 uDcp;
+uniform float uDcpMix;
 
 out vec4 fragColor;
 
@@ -720,7 +829,8 @@ void main() {
     vec2 t = q * 0.5 + 0.5;
     vec2 uv = (uST * vec4(t, 0.0, 1.0)).xy;
 
-    vec3 base = texture(uSrc, uv).rgb;
+    vec3 rawBase = texture(uSrc, uv).rgb;
+    vec3 base = mix(rawBase, clamp(uDcp * rawBase, 0.0, 1.0), uDcpMix);
 
     vec3 spill = vec3(0.0);
     if (uHalation > 0.001 || uGlow > 0.001) {
@@ -804,6 +914,26 @@ void main() {
         c = mix(vec3(l), c, 1.0 + 0.42 * uRich * inhib);
         // 轻微的胶片 S 曲线：暗部压一点、亮部提一点，中段保持。
         c = clamp((c - 0.5) * (1.0 + 0.14 * uRich) + 0.5, 0.0, 1.0);
+    }
+
+    // 峰值对焦：照搬 PhotonCamera 1.17.1.1 / Shaders.FRAGMENT_SHADER_FOCUS_PEAKING。
+    // 3x3 Sobel 求亮度边缘，smoothstep(threshold, threshold*1.5) 出合焦掩膜。
+    // 之前用的两点差分会把平坦色块误判成"合焦"，Sobel 的 8 邻域才是验证过的写法。
+    if (uPeak > 0.5) {
+        vec2 px = uInv * 1.5;
+        float l00 = luma(texture(uSrc, uv + vec2(-px.x, -px.y)).rgb);
+        float l10 = luma(texture(uSrc, uv + vec2( 0.0, -px.y)).rgb);
+        float l20 = luma(texture(uSrc, uv + vec2( px.x, -px.y)).rgb);
+        float l01 = luma(texture(uSrc, uv + vec2(-px.x,  0.0)).rgb);
+        float l21 = luma(texture(uSrc, uv + vec2( px.x,  0.0)).rgb);
+        float l02 = luma(texture(uSrc, uv + vec2(-px.x,  px.y)).rgb);
+        float l12 = luma(texture(uSrc, uv + vec2( 0.0,  px.y)).rgb);
+        float l22 = luma(texture(uSrc, uv + vec2( px.x,  px.y)).rgb);
+        float gx = l00 + 2.0 * l01 + l02 - l20 - 2.0 * l21 - l22;
+        float gy = l00 + 2.0 * l10 + l20 - l02 - 2.0 * l12 - l22;
+        float edge = sqrt(gx * gx + gy * gy);
+        float peakFactor = smoothstep(0.10, 0.15, edge);
+        c = mix(c, vec3(0.08, 0.86, 0.52), peakFactor * 0.9);
     }
 
     if (uVignette > 0.0005) {

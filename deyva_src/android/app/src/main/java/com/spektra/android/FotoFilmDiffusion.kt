@@ -47,7 +47,12 @@ object FotoFilmDiffusion {
         Family("black-glimmerglass", "Black Glimmerglass", 0.50f, 35f, "黑柔 · 大颗粒紧光晕"),
         Family("fog", "Fog", 0.97f, 5f, "白雾 · 细密整幅雾化"),
         Family("black-fog", "Black Fog", 0.50f, 5f, "黑雾 · 细密只绕高光"),
+        Family("shitsukan", "Shitsukan 柔光", 0.90f, 12f, "MIT · 4-tap 场景线性柔光"),
     )
+
+    /** 由「开源组件」页的 Shitsukan 开关控制；关掉后该类型不参与计算。 */
+    @Volatile
+    var shitsukanAllowed: Boolean = false
 
     /** 上游 `Grade`：interactedFraction（1/8、1/4、1/2、1、2 档）。 */
     val grades: List<Pair<Float, String>> = listOf(
@@ -72,8 +77,10 @@ object FotoFilmDiffusion {
     fun gradeLabel(f: Float): String =
         grades.minByOrNull { abs(it.first - f) }?.second ?: "%.2f".format(f)
 
-    fun active(cfg: FotufilmCfg): Boolean =
-        cfg.diffusionFamily != "none" && cfg.diffusionGrade > 1e-4f && cfg.diffusionStrength > 1e-3f
+    fun active(cfg: FotufilmCfg): Boolean {
+        if (cfg.diffusionFamily == "shitsukan" && !shitsukanAllowed) return false
+        return cfg.diffusionFamily != "none" && cfg.diffusionGrade > 1e-4f && cfg.diffusionStrength > 1e-3f
+    }
 
     // ---- sRGB 8bit ↔ 线性光 查表 ----
     private val decode = FloatArray(256) { i ->
@@ -280,6 +287,7 @@ object FotoFilmDiffusion {
     // ============================================================
     fun apply(src: Bitmap, cfg: FotufilmCfg): Bitmap {
         if (!active(cfg)) return src
+        if (cfg.diffusionFamily == "shitsukan") return applyShitsukan(src, cfg)
         val fam = family(cfg.diffusionFamily)
         // 有效散射份额 g：档位 × 强度 × 感知增益
         val g = (cfg.diffusionGrade * cfg.diffusionStrength * GRADE_GAIN).coerceIn(0f, 0.94f)
@@ -372,6 +380,131 @@ object FotoFilmDiffusion {
                     val rg = encode8(lg * direct + hg * scattered)
                     val rb = encode8(lb * direct + hb * scattered)
                     outBuf[oi] = (0xFF shl 24) or (rr shl 16) or (rg shl 8) or rb
+                    oi++
+                }
+            }
+            out.setPixels(outBuf, 0, w, 0, y0, w, rows)
+            y0 += rows
+        }
+        return out
+    }
+
+    // ============================================================
+    // Shitsukan Diffusion Kit 1.0.2（MIT · Stephan Wagner）配方移植
+    // ------------------------------------------------------------
+    // 照搬上游 dctl/HighlightExtract.dctl 与 dctl/ProMistVeil.dctl 的公式，
+    // 并把 Resolve 节点树里的「4 级几何递增半径 bloom + 加法混合」落到盒式高斯：
+    //   Tap 1/2/3/4 半径比 1:2:4:8，增益 0.50/0.35/0.20/0.10（上游默认预设）。
+    // 全部在线性光里做，最后才编码回 sRGB 8bit；不依赖 Resolve / Metal。
+    // ============================================================
+    private fun softstep(a: Float, b: Float, x: Float): Float {
+        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun applyShitsukan(src: Bitmap, cfg: FotufilmCfg): Bitmap {
+        val w = src.width; val h = src.height
+        if (w < 8 || h < 8) return src
+        val workMax = 820
+        val ratio = if (max(w, h) > workMax) workMax.toFloat() / max(w, h) else 1f
+        val sw = max(8, (w * ratio).roundToInt())
+        val sh = max(8, (h * ratio).roundToInt())
+        val work = if (sw == w && sh == h) src else Bitmap.createScaledBitmap(src, sw, sh, true)
+        val wp = IntArray(sw * sh)
+        work.getPixels(wp, 0, sw, 0, 0, sw, sh)
+        if (work !== src) work.recycle()
+
+        val n = sw * sh
+        val r = FloatArray(n); val g = FloatArray(n); val b = FloatArray(n)
+        val hlR = FloatArray(n); val hlG = FloatArray(n); val hlB = FloatArray(n)
+        val threshold = cfg.shitsukanThreshold
+        val softness = cfg.shitsukanSoftness.coerceAtLeast(0.001f)
+        for (i in 0 until n) {
+            val c = wp[i]
+            val cr = decode[(c ushr 16) and 0xFF]
+            val cg = decode[(c ushr 8) and 0xFF]
+            val cb = decode[c and 0xFF]
+            r[i] = cr; g[i] = cg; b[i] = cb
+            // HighlightExtract：软阈值高光隔离
+            val luma = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb
+            val m = softstep(threshold - softness, threshold + softness, luma)
+            hlR[i] = cr * m; hlG[i] = cg * m; hlB[i] = cb * m
+        }
+
+        // 四级 bloom：1× / 2× / 4× / 8× 半径，0.50 / 0.35 / 0.20 / 0.10 权重
+        val tapGains = floatArrayOf(0.50f, 0.35f, 0.20f, 0.10f)
+        val tapRatios = floatArrayOf(1f, 2f, 4f, 8f)
+        val baseSigma = max(1.1f, 2.0f * cfg.shitsukanRadius * sw / 820f)
+        val bloomGain = cfg.diffusionStrength * cfg.diffusionGrade * 3.2f * cfg.shitsukanBloomGain
+        val scratchA = FloatArray(n); val scratchB = FloatArray(n); val blurred = FloatArray(n)
+        val accR = FloatArray(n); val accG = FloatArray(n); val accB = FloatArray(n)
+        for (t in 0 until 3) {
+            val sig = max(0.4f, baseSigma * tapRatios[t])
+            val rad = max(1, ((sqrt(4f * sig * sig + 1f) - 1f) / 2f).roundToInt())
+            val srcC = when (t) { 0 -> hlR; 1 -> hlG; else -> hlB }
+            val accC = when (t) { 0 -> accR; 1 -> accG; else -> accB }
+            for (tap in 0 until 4) {
+                val rw = (rad * tapRatios[tap].toInt()).coerceAtLeast(1)
+                gaussBlur(srcC, blurred, sw, sh, rw, scratchA, scratchB)
+                val k = tapGains[tap] * bloomGain
+                for (i in 0 until n) accC[i] += k * blurred[i]
+            }
+        }
+
+        // ProMistVeil：高光去饱和 + 黑位抑制的薄雾。
+        // 与上游主路径一致：仅在 820px 工作图上算 4-tap bloom，
+        // 再按 64 行带把 bloom 双线性上采样回全分辨率与原图线性相加，
+        // 避免整幅降采样放大把导出照片糊掉。
+        val veil = cfg.shitsukanVeil * cfg.diffusionStrength
+        val hStart = cfg.shitsukanHighlightStart
+        val desat = cfg.shitsukanDesat
+        val bSuppress = cfg.shitsukanBlackSuppress
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val bandRows = 64
+        val outBuf = IntArray(w * min(bandRows, h))
+        val fx = sw.toFloat() / w
+        val fy = sh.toFloat() / h
+        var y0 = 0
+        while (y0 < h) {
+            val rows = min(bandRows, h - y0)
+            val inBuf = IntArray(w * rows)
+            src.getPixels(inBuf, 0, w, 0, y0, w, rows)
+            var oi = 0
+            for (yy in 0 until rows) {
+                val gfy = ((y0 + yy) * fy).coerceIn(0f, sh - 1f)
+                val iy = gfy.toInt()
+                val iy1 = min(sh - 1, iy + 1)
+                val ty = gfy - iy
+                val row0 = iy * sw
+                val row1 = iy1 * sw
+                for (x in 0 until w) {
+                    val gfx = (x * fx).coerceIn(0f, sw - 1f)
+                    val ix = gfx.toInt()
+                    val ix1 = min(sw - 1, ix + 1)
+                    val tx = gfx - ix
+                    val a = row0 + ix; val b0 = row0 + ix1
+                    val c = row1 + ix; val d = row1 + ix1
+                    val w00 = (1f - tx) * (1f - ty); val w10 = tx * (1f - ty)
+                    val w01 = (1f - tx) * ty; val w11 = tx * ty
+                    val br = accR[a] * w00 + accR[b0] * w10 + accR[c] * w01 + accR[d] * w11
+                    val bg = accG[a] * w00 + accG[b0] * w10 + accG[c] * w01 + accG[d] * w11
+                    val bb = accB[a] * w00 + accB[b0] * w10 + accB[c] * w01 + accB[d] * w11
+                    val p = inBuf[oi]
+                    val cr = (decode[(p ushr 16) and 0xFF] + br).coerceIn(0f, 1.3f)
+                    val cg = (decode[(p ushr 8) and 0xFF] + bg).coerceIn(0f, 1.3f)
+                    val cb = (decode[p and 0xFF] + bb).coerceIn(0f, 1.3f)
+                    val luma = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb
+                    val hi = softstep(hStart, hStart + 0.25f, luma)
+                    val dk = desat * hi
+                    val dr = cr + (luma - cr) * dk
+                    val dg = cg + (luma - cg) * dk
+                    val db = cb + (luma - cb) * dk
+                    val shadowProtect = softstep(0f, 0.15f, luma)
+                    val veilAmt = veil * ((1f - shadowProtect) * bSuppress + shadowProtect)
+                    outBuf[oi] = (0xFF shl 24) or
+                        (encode8(dr + veilAmt) shl 16) or
+                        (encode8(dg + veilAmt) shl 8) or
+                        encode8(db + veilAmt)
                     oi++
                 }
             }

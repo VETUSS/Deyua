@@ -657,6 +657,10 @@ object LiveMovie {
      *
      * @param width 静图宽高，回填进 Exif 模板的 ImageWidth / ImageLength
      */
+    fun attachJpegWithMp4(
+        jpeg: ByteArray, mp4: ByteArray, width: Int, height: Int, stillUs: Int = 0,
+    ): ByteArray = attachMotionPhoto(jpeg, mp4, width, height, stillUs)
+
     private fun attachMotionPhoto(
         jpeg: ByteArray, mp4: ByteArray, width: Int, height: Int, stillUs: Int,
     ): ByteArray {

@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -14,6 +16,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -34,6 +37,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -66,11 +70,17 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.stateDescription
@@ -128,9 +138,8 @@ import kotlin.math.roundToInt
  * [dark] 给观片台用：灯箱是黑的，米白的系统栏悬在它上面像一道白框。
  */
 object SysBar {
-    /** 浅色界面用的栏色。r171.9.8 起跟随主题：夜色是黑，明亮是 Dv.stage 米白。 */
-    val light: Int get() = if (DvTheme.night.value) 0xFF0D0D0F.toInt()
-                          else android.graphics.Color.parseColor("#EDE8DF")
+    /** 浅色界面用的栏色：v2.5 规格 §3 取全局 bg（夜 #141416 / 日 #F4EFE9）。 */
+    val light: Int get() = Dv.root.toArgb()
     val dark: Int = 0xFF000000.toInt()
 }
 
@@ -193,15 +202,18 @@ fun DvSysBars(statusDark: Boolean, navDark: Boolean = statusDark) {
     // 不会重跑，状态栏就停在上一层留下的颜色。用户再切明/夜主题时，虽然
     // statusDark 变了，但 owner 检查（current !== token）会直接 return —— 
     // 于是"下半屏已切夜色、状态栏还是白的"。这里在 owner 为空时重新认领。
-    LaunchedEffect(statusDark, navDark, DvTheme.night.value) {
+    LaunchedEffect(statusDark, navDark, DvTheme.night.value, DvTheme.blend.value) {
         if (SysBarOwner.current == null) SysBarOwner.current = token
         if (SysBarOwner.current !== token) return@LaunchedEffect
         val w = ctx.dvActivity()?.window
         val ctl = w?.let { WindowCompat.getInsetsController(it, it.decorView) }
         ctl?.isAppearanceLightStatusBars = !statusDark
         ctl?.isAppearanceLightNavigationBars = !navDark
+        // [v2.5 规格 §3] 状态栏底色取 bg（夜 #141416 / 日 #F4EFE9），
+        // 含 300ms 过渡插值；日色主题的黑灯箱仍用 SysBar.dark。
         @Suppress("DEPRECATION")
-        w?.statusBarColor = if (statusDark) SysBar.dark else SysBar.light
+        w?.statusBarColor = if (statusDark)
+            (if (DvTheme.night.value) Dv.root.toArgb() else SysBar.dark) else SysBar.light
         @Suppress("DEPRECATION")
         w?.navigationBarColor = if (navDark) SysBar.dark else SysBar.light
     }
@@ -221,8 +233,24 @@ private object SysBarOwner {
  *
  * 持久化沿用相机页 cam_prefs 的惯例，另开一个 ui_prefs，不影响相机皮肤。
  */
+/** 开源字体切换状态（Barlow Semi Condensed + Glow Sans SC Condensed，OFL 1.1）。 */
+object OssFont {
+    val mode = mutableStateOf("default")
+}
+
 object DvTheme {
     val night = mutableStateOf(true)   // 默认夜色，与现状一致
+
+    /**
+     * 主题交叉淡入的连续插值：1f = 夜色，0f = 日光。
+     *
+     * 改版规格 §7 要求主题切换 300ms 交叉淡入。这里不用 Crossfade 包住整棵
+     * UI 树：[night] 是全局单例布尔量，Dv 的色值 getter 和几百处调用点都在
+     * 组合外直接读它，不可能在同一帧里同时维持两套相反的主题。改为让 [blend]
+     * 在 300ms 内按 Motion.glide 从 1 走到 0（或反向），Dv 的每个色值 getter
+     * 在两端色板间做 lerp —— 全界面一次连续淡入，调用点一行都不用动。
+     */
+    val blend = mutableStateOf(1f)
     private var prefs: android.content.SharedPreferences? = null
 
     /** MainActivity.onCreate 调一次，读取持久化选择。 */
@@ -230,13 +258,35 @@ object DvTheme {
         if (prefs != null) return
         prefs = ctx.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
         night.value = prefs!!.getBoolean("nightUi", true)
+        blend.value = if (night.value) 1f else 0f
     }
 
     fun toggle() {
-        night.value = !night.value
-        prefs?.edit()?.putBoolean("nightUi", night.value)?.apply()
+        val next = !night.value
+        night.value = next
+        prefs?.edit()?.putBoolean("nightUi", next)?.apply()
+        val from = blend.value
+        val to = if (next) 1f else 0f
+        if (from == to) return
+        // 第 1 轮裁定 1.a：系统「减少动态」时直接跳到目标值、时长归 0。
+        if (Motion.reduce) {
+            blend.value = to
+            return
+        }
+        val ease = Motion.glide
+        android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 300L
+            addUpdateListener { a ->
+                blend.value = from + (to - from) * ease.transform(a.animatedFraction)
+            }
+            start()
+        }
     }
 }
+
+/** 夜 / 日色板的 300ms 连续插值（DvTheme.blend = 1 夜、0 日）。 */
+internal fun dvTone(day: Long, night: Long): Color =
+    lerp(Color(day), Color(night), DvTheme.blend.value)
 
 object Dv {
     // ==================================================================
@@ -248,26 +298,42 @@ object Dv {
     // 完全相反 —— 玻璃是**一块白色的、半透的、有厚度的东西压在纸上**，
     // 投影、白边、折射三样同时成立，这才是 iOS 26 在浅色下的样子。
     // ==================================================================
-    val stage: Color get() = if (DvTheme.night.value) Color(0xFF0B0A08) else Color(0xFFF7F4EC)         // 舞台纸：照片像一张相纸压在米白纸上
-    val root: Color get() = if (DvTheme.night.value) Color(0xFF0B0A08) else Color(0xFFF7F4EC)          // app 底：米白
-    val panel: Color get() = if (DvTheme.night.value) Color(0xFF181612) else Color(0xFFFFFFFF)         // 面板 / 表：暖白
-    val panelRaised: Color get() = if (DvTheme.night.value) Color(0xFF24211B) else Color(0xFFFFFFFF)   // 抬起一级：纯白
-    val raisedHigh: Color get() = if (DvTheme.night.value) Color(0xFF2E2A23) else Color(0xFFEAE4D9)    // 抬起两级
-    val separator: Color get() = if (DvTheme.night.value) Color(0xFF35312A) else Color(0xFFDDD6C9)
-    val label4: Color get() = if (DvTheme.night.value) Color(0xFF7D766B) else Color(0xFF9A9488)        // 只用于图形，永远不要用它写字
+    // [r171.9.92] 日光色板整体降一档眩光：原 #F7F4EC 舞台 + #FFFFFF 纯白面板在
+    // 高亮度屏上刺眼（"日光模式这个白有点太刺眼了"）。改成纸白阶梯：舞台
+    // #EDE8DE → 面板 #F6F2E9 → 抬起 #FAF7F0，靠"纸的层次"而不是"纯白"分层；
+    // 同时 strict 保持 4.5:1 正文对比（ui-ux-pro-max: Contrast Readability）。
+    // [r171.9.95] 「暗房余温 / Amber Halide」：r94 把色板抽成黑白灰 + 冷白顶光，
+    // 用户指出「胶片是有温度的，黑白不等于审美」。这一版保留 r94 的结构提纯
+    // （零拉丝、零五金堆砌、排印作主角），把**温度**还给光与片基：
+    //   · 夜色 = 暗房安全灯下的暖炭片基（#15100C → #3B2D22），不是中性墨黑；
+    //   · 日光 = 未漂白银盐相纸（#F3E9D9 → #FFF8ED），不是档案冷白；
+    //   · 强调 = 安全灯琥珀回归（#E9A444 / #E09A3A），辅色改为显影铜橙与暖橄榄，
+    //     剔除冷雾青；所有文字/图形对比度按 WCAG AA 实算通过。
+    // [v2.5 规格 §3] 整机皮肤色板：夜 / 日严格取规格数值
+    val bg: Color get() = dvTone(0xFFF4EFE9, 0xFF141416)
+    val stage: Color get() = dvTone(0xFFF1EBE5, 0xFF171719)         // 舞台：浅灰纸 / 深石墨
+    val root: Color get() = bg                                       // app 底：与 SysBar.light 同色
+    val panel: Color get() = dvTone(0xFFE8E1DA, 0xFF262527)         // 面板 / 表
+    val panelRaised: Color get() = dvTone(0xFFE7E0D9, 0xFF313031)   // 抬起一级 = panelTop
+    val panelTop: Color get() = panelRaised
+    val topbar: Color get() = dvTone(0xFFE9E6E3, 0xFF3D3C3F)
+    val raisedHigh: Color get() = dvTone(0xFFE7E0D9, 0xFF313031)    // 抬起两级
+    val separator: Color get() = dvTone(0xFFC9C0B8, 0xFF4A484A)     // track
+    val track: Color get() = separator
+    val exportOrange: Color get() = Color(0xFFD9632B)
+    val pointer: Color get() = dvTone(0xFFD9632B, 0xFFE0662A)
+    val label4: Color get() = dvTone(0xFF9A918A, 0xFF77726E)        // 只用于图形，永远不要用它写字
 
     // ---- 玻璃层：叠在纸上的半透明白 ----
     //
     // 亮底上"玻璃"的主语变成了**填充**：一块白度 70% 左右、把背后内容乳浊
     // 掉、只在边缘露出一点点折射的东西。边缘光反而退到第二位 —— 白玻璃的
     // 白边在白纸上是看不见的，看得见的是**投影**和**下缘的内阴影**。
-    val glassThin = Color(0x12FFFFFF)
-    // [r134] 0x99(60%白) → 0x7A(48%白)：玻璃按钮的默认填充。用户反馈"所有
-    // 按钮米白太白了、要更透亮"，把白度降一档、下层内容透得更多。其余几档
-    // 相对关系不变。
-    val glassRegular = Color(0x1EFFFFFF)
-    val glassBar = Color(0x26FFFFFF)
-    val glassHighlight = Color(0x33FFFFFF)
+    // [r171.9.96] 玻璃并回暖色温：全部改为暖白，避免在银盐纸底上泛冷灰。
+    val glassThin = Color(0x12FFF3DF)
+    val glassRegular = Color(0x1EFFF3DF)
+    val glassBar = Color(0x26FFF3DF)
+    val glassHighlight = Color(0x33FFF3DF)
 
     /**
      * 面的四档（r115 / r121 翻亮）。
@@ -284,16 +350,16 @@ object Dv {
      * 上等于看不见。那些地方应该用 [label4]。
      */
     object Surface {
-        val sunken: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.04f)
-        val flat: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.07f) else Color.Black.copy(alpha = 0.06f)
-        val raised: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.09f)
-        val active: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.12f)
+        val sunken: Color get() = dvTone(0x0A000000, 0x0DFFFFFF)
+        val flat: Color get() = dvTone(0x0F000000, 0x12FFFFFF)
+        val raised: Color get() = dvTone(0x17000000, 0x1CFFFFFF)
+        val active: Color get() = dvTone(0x1F000000, 0x26FFFFFF)
     }
 
     /** 描边的两档：静置 / 选中。亮底上的描边是**深色**的。 */
     object Edge {
-        val idle: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.12f)
-        val live: Color get() = if (DvTheme.night.value) Color.White.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.24f)
+        val idle: Color get() = dvTone(0x1F000000, 0x1AFFFFFF)
+        val live: Color get() = dvTone(0x3D000000, 0x38FFFFFF)
     }
 
     /** 投影的三档。亮底上阴影是"浮起"的主要证据，必须比暗底更深、更散。 */
@@ -303,32 +369,35 @@ object Dv {
         val float = 44.dp
     }
 
-    // ---- 文字：近黑 → 三级暖灰（亮底语义）----
-    val label1: Color get() = if (DvTheme.night.value) Color(0xFFF4F1E9) else Color(0xFF1C1916)
-    val label2: Color get() = if (DvTheme.night.value) Color(0xFFC4BEB2) else Color(0xFF4A463F)
-    val label3: Color get() = if (DvTheme.night.value) Color(0xFFADA79C) else Color(0xFF6B6459)  // r167：从中性暖灰系取，不再偏紫
-    val paper: Color get() = if (DvTheme.night.value) Color(0xFF181612) else Color(0xFFFFFFFF)
+    // ---- 文字：深焙褐 → 三级暖灰褐（亮底语义）----
+    val label1: Color get() = dvTone(0xFF2A2521, 0xFFEFE9E2)
+    val label2: Color get() = dvTone(0xFF6F655C, 0xFFA9A39D)
+    val label3: Color get() = dvTone(0xFF9A918A, 0xFF77726E)
+    val label: Color get() = label1
+    val paper: Color get() = dvTone(0xFFE8E1DA, 0xFF262527)
 
-    // ---- 信号：一个暖琥珀，只标"当前 / 主操作" ----
+    // ---- 信号：暗房安全灯琥珀，只标「当前值 / 刻线 / 主操作」 ----
     //
-    // 亮底上琥珀要压深一档：原来的 #FFB43D 在米白上偏"贴纸黄"，
-    // #EE9412 才读得出"一块上过釉的橙色"。
-    val accent: Color get() = if (DvTheme.night.value) Color(0xFFF2B544) else Color(0xFF9A5F08)
-    val accentInk: Color get() = if (DvTheme.night.value) Color(0xFF17120A) else Color(0xFFFFFFFF)     // 琥珀实心上的字：白（深褐在亮底上发闷）
-    val accentSoft: Color get() = accent.copy(alpha = 0.20f)
-    val accentDim: Color get() = accent.copy(alpha = 0.10f)
-    val orangeLight: Color get() = if (DvTheme.night.value) Color(0xFFD98A63) else Color(0xFFA85B36)  // 铜橙：第三层强调   // 遗留：中性读数
-    val blue: Color get() = if (DvTheme.night.value) Color(0xFF8FB8B3) else Color(0xFF356B67)        // 雾青：次级信息          // 链接 / 次级动作
-    val green: Color get() = if (DvTheme.night.value) Color(0xFF7BC99A) else Color(0xFF1A7D49)
-    val red: Color get() = if (DvTheme.night.value) Color(0xFFFF7466) else Color(0xFFC5382B)           // 失败 / 破坏性
+    // r171.9.95：r94 的旧铜 #C5A16B 在低饱和下读起来是灰冷的金属，没有胶片温度。
+    // 回到安全灯琥珀 #E9A444 / #E09A3A：它仍只落在当前值与主操作上，不铺满界面，
+    // 但一束暖光已经足够让整套片基显出温度。辅色去冷雾青，改显影铜橙与暖橄榄。
+    val accent: Color get() = dvTone(0xFFB8501C, 0xFFC8551F)
+    /** 压在琥珀实底上的深焙字（AA 7.6~8.4:1），白底一律禁止 */
+    val accentInk: Color get() = Color(0xFF241407)
+    val accentSoft: Color get() = accent.copy(alpha = 0.16f)
+    val accentDim: Color get() = accent.copy(alpha = 0.09f)
+    val orangeLight: Color get() = dvTone(0xFF8F461F, 0xFFD8834F)
+    val blue: Color get() = dvTone(0xFF6C5932, 0xFFBCA37B)
+    val green: Color get() = dvTone(0xFF2F6E42, 0xFF9CC78A)
+    val red: Color get() = dvTone(0xFFB33B2B, 0xFFE57A62)           // 失败 / 破坏性
 
     // ---- r172 新色板语义别名（DESIGN.md 2026-12-18）----
-    /** 次级信息：冷调雾青，平衡暖石墨底 */
+    /** 次级信息：暖橄榄金，不用冷雾青 */
     val secondary: Color get() = blue
     /** 第三层强调：铜橙 */
     val tertiary: Color get() = orangeLight
-    /** 亮色文字专用琥珀：实色 accent 在白底只有 1.8:1，禁止写字 */
-    val accentText: Color get() = if (DvTheme.night.value) Color(0xFFF2B544) else Color(0xFF9A5F08)
+    /** 文字专用琥珀：实色 accent 在相纸底只有 ~2:1，禁止写字 */
+    val accentText: Color get() = dvTone(0xFFB8501C, 0xFFE8783A)
     /** 铭牌衬线：片名/卷名专用 */
     val nameSerif get() = serif
 
@@ -364,7 +433,22 @@ object Dv {
         val display = 40f    // 大读数（EV、进度数字）
     }
 
-    val mono = FontFamily.Monospace
+    /** Barlow Semi Condensed：窄体仪表数字 / 参数读数（OFL 1.1） */
+    val sansBarlow = FontFamily(
+        Font(R.font.barlow_regular, FontWeight.Normal),
+        Font(R.font.barlow_semibold, FontWeight.SemiBold),
+    )
+    /** Glow Sans SC Condensed：窄体中文正文（OFL 1.1） */
+    val sansGlow = FontFamily(
+        Font(R.font.glow_sans_sc_condensed_regular, FontWeight.Normal),
+        Font(R.font.glow_sans_sc_condensed_medium, FontWeight.Medium),
+    )
+    /** 默认正文随「开源组件」页的字体开关切换；关闭时保持系统无衬线。 */
+    val sans @Composable get() =
+        if (OssFont.mode.value == "barlow_glow") sansGlow else FontFamily.SansSerif
+    /** 读数与刻度的等宽位：开启开源字体后换成 Barlow Semi Condensed。 */
+    val mono @Composable get() =
+        if (OssFont.mode.value == "barlow_glow") sansBarlow else FontFamily.Monospace
     /**
      * 衬线（r136）。**只给片名用**。
      *
@@ -415,6 +499,10 @@ object Dv {
 fun hi(alpha: Float): Color = Color.White.copy(alpha = alpha)
 fun lo(alpha: Float): Color = Color.Black.copy(alpha = alpha)
 
+/** r171.9.95 暗房暖光常量：所有材质层的「白」与「影」都有色温，不再用纯白/纯黑。 */
+private val WarmIvory = Color(0xFFFFF1D6)
+private val WarmUmber = Color(0xFF4A2E16)
+
 // ================================================================ 材质
 
 /**
@@ -444,23 +532,24 @@ fun Modifier.glass(
         if (topHaze > 0f) {
             drawRoundRect(
                 Brush.verticalGradient(
-                    0f to Color.White.copy(alpha = topHaze),
+                    0f to WarmIvory.copy(alpha = topHaze),
                     1f to Color.Transparent,
                     endY = size.height * 0.34f,
                 ),
                 cornerRadius = r,
             )
         }
-        // 上缘白、下缘深 —— 一道垂直线性渐变同时给出两个方向
+        // 上缘暖白受光、下缘暖褐沉影 —— 一道垂直线性渐变同时给出两个方向
         drawRoundRect(
             brush = Brush.verticalGradient(
-                0f to Color.White.copy(alpha = rimTop),
-                0.55f to Color.Black.copy(alpha = (rimTop + rimBottom) * 0.06f),
-                1f to Color.Black.copy(alpha = rimBottom),
+                0f to WarmIvory.copy(alpha = rimTop),
+                0.55f to WarmUmber.copy(alpha = (rimTop + rimBottom) * 0.06f),
+                1f to WarmUmber.copy(alpha = rimBottom),
             ),
             cornerRadius = r,
             style = Stroke(width = 1.dp.toPx()),
         )
+        // [r171.9.95] 暖钨丝光方向保留；r94 已删横纹与内沿叠环。
     }
 
 /**
@@ -482,12 +571,13 @@ fun Modifier.cardSurface(
         drawRoundRect(fill, cornerRadius = r)
         drawRoundRect(
             brush = Brush.verticalGradient(
-                0f to Color.White.copy(alpha = rimTop),
-                1f to Color.Black.copy(alpha = rimBottom),
+                0f to WarmIvory.copy(alpha = rimTop),
+                1f to WarmUmber.copy(alpha = rimBottom),
             ),
             cornerRadius = r,
             style = Stroke(width = 1.dp.toPx()),
         )
+        // [r171.9.95] 一道暖发丝边，零纹理。
     }
 
 /**
@@ -507,32 +597,33 @@ fun Modifier.glassWell(
     // [r134] 0.055→0.015：槽底更透、更浅。原来叠在米白纸上仍是一层"灰白"，
     // 用户觉得托条太白了。降到 1.5% 黑，几乎只靠上缘阴影和下沿白边表达凹感，
     // 下层纸色基本透出来。
-    fill: Color = Color.Black.copy(alpha = 0.015f),
+    fill: Color = WarmUmber.copy(alpha = 0.025f),
     depth: Float = 0.06f,
 ): Modifier = this
     .clip(RoundedCornerShape(radius))
     .drawBehind {
         val r = CornerRadius(radius.toPx())
         drawRoundRect(fill, cornerRadius = r)
-        // 槽内上缘的阴影：光射进洞里，第一段一定最暗
+        // 槽内上缘的阴影：暖光射进洞里，第一段一定最暗
         drawRoundRect(
             Brush.verticalGradient(
-                0f to Color.Black.copy(alpha = depth),
+                0f to WarmUmber.copy(alpha = depth),
                 1f to Color.Transparent,
                 endY = size.height * 0.42f,
             ),
             cornerRadius = r,
         )
-        // 边：上深下白
+        // 边：上深下暖白
         drawRoundRect(
             brush = Brush.verticalGradient(
-                0f to Color.Black.copy(alpha = depth),
+                0f to WarmUmber.copy(alpha = depth),
                 0.72f to Color.Transparent,
-                1f to Color.White.copy(alpha = 0.80f),
+                1f to WarmIvory.copy(alpha = 0.65f),
             ),
             cornerRadius = r,
             style = Stroke(width = 1.dp.toPx()),
         )
+        // [r171.9.95] 凹槽收净：只留上深下浅一道暖受光。
     }
 
 /**
@@ -597,12 +688,12 @@ fun Modifier.glassBead(
         // 现在底色用 ~40% 白，透出下层玻璃与 scrim，材质从"贴纸"回到"玻璃"。
         // 上下明暗差保留（上亮下暗仍是玻璃厚度的来源）。
         drawRoundRect(
-            if (selected) Color(0xB3FFFFFF) else Color(0x66FFFFFF),
+            if (selected) Color(0xCCFFF3DF) else Color(0x80FFF3DF),
             cornerRadius = r, size = Size(w, h),
         )
         drawRoundRect(
             brush = Brush.verticalGradient(
-                0f to Color.White.copy(alpha = 0.55f),
+                0f to WarmIvory.copy(alpha = 0.55f),
                 1f to Color.Transparent,
                 startY = 0f, endY = h * 0.40f,
             ),
@@ -611,36 +702,31 @@ fun Modifier.glassBead(
         drawRoundRect(
             brush = Brush.verticalGradient(
                 0f to Color.Transparent,
-                1f to Color.Black.copy(alpha = if (selected) 0.055f else 0.065f),
+                1f to WarmUmber.copy(alpha = if (selected) 0.055f else 0.065f),
                 startY = h * 0.66f, endY = h,
             ),
             cornerRadius = r, size = Size(w, h),
         )
-        // [r128] 斜向高光。原来只有一条竖直渐变，读起来是"上面刷了一道白"；
-        // 真实玻璃的反射有方向 —— 光从左上进来，右下就该暗下去。
-        // 一条左上→右下的linearGradient，峰值很低（0.14），但它给了材质一个
-        // 光的方向，这是"平板"和"玻璃"最容易区分的一点。
+        // [r128] 斜向高光：光从左上进来，右下就该暗下去。r171.9.95 光色改暖钨丝。
         drawRoundRect(
             brush = Brush.linearGradient(
-                0f to Color.White.copy(alpha = 0.14f),
-                0.42f to Color.White.copy(alpha = 0.03f),
+                0f to WarmIvory.copy(alpha = 0.16f),
+                0.42f to WarmIvory.copy(alpha = 0.03f),
                 1f to Color.Transparent,
                 start = Offset(0f, 0f),
                 end = Offset(w * 0.92f, h * 0.85f),
             ),
             cornerRadius = r, size = Size(w, h),
         )
-        // [r128] 端头反光：左右两个圆角各一小块聚光。胶囊的"玻璃感"有一半
-        // 来自端头 —— 那是光的入射角最陡的地方。这里是径向渐变，不是描边，
-        // 所以不会像 r126 那样变成一条横贯的线。
+        // [r128] 端头反光：左右两个圆角各一小块聚光。
         if (w > h * 1.15f) {
             val rad = maxOf(h * 0.72f, 1f)
             val cy = h * 0.42f
             for (cx in listOf(r.x.coerceAtMost(w * 0.5f), w - r.x.coerceAtMost(w * 0.5f))) {
                 drawCircle(
                     brush = Brush.radialGradient(
-                        0f to Color.White.copy(alpha = if (selected) 0.30f else 0.22f),
-                        0.6f to Color.White.copy(alpha = 0.05f),
+                        0f to WarmIvory.copy(alpha = if (selected) 0.30f else 0.22f),
+                        0.6f to WarmIvory.copy(alpha = 0.05f),
                         1f to Color.Transparent,
                         center = Offset(cx, cy),
                         radius = rad,
@@ -650,6 +736,7 @@ fun Modifier.glassBead(
                 )
             }
         }
+        // [r171.9.95] 玻璃珠提纯：暖光、零拉丝、零内沿叠环。
     }
 
 /**
@@ -676,7 +763,7 @@ fun Modifier.ringShadow(radius: Dp, elevation: Dp): Modifier = this.drawBehind {
         val t = i / steps.toFloat()                 // 1.0 → 0.167
         val grow = e * t                            // 外扩量 = 环宽
         drawRoundRect(
-            color = Color.Black.copy(alpha = 0.042f * (1.30f - t)),
+            color = WarmUmber.copy(alpha = 0.055f * (1.30f - t)),
             topLeft = Offset(-grow, -grow + dy),
             size = Size(size.width + grow * 2f, size.height + grow * 2f),
             cornerRadius = CornerRadius(r0 + grow),
@@ -889,7 +976,7 @@ fun Hint(text: String, modifier: Modifier = Modifier, color: Color = Dv.label3, 
 fun Hairline(modifier: Modifier = Modifier, alpha: Float = 0.07f) {
     Box(
         modifier.fillMaxWidth().height(1.dp).drawBehind {
-            drawRect(Color.Black.copy(alpha = alpha), size = Size(size.width, 1f))
+            drawRect(WarmUmber.copy(alpha = alpha), size = Size(size.width, 1f))
         }
     )
 }
@@ -897,7 +984,7 @@ fun Hairline(modifier: Modifier = Modifier, alpha: Float = 0.07f) {
 /** 竖线（列表左缘的缩进辅助）。 */
 fun Modifier.vRule(alpha: Float = 0.06f, alignEnd: Boolean = true): Modifier = drawBehind {
     val x = if (alignEnd) size.width - 1f else 0f
-    drawRect(Color.Black.copy(alpha = alpha), topLeft = Offset(x, 0f), size = Size(1f, size.height))
+    drawRect(WarmUmber.copy(alpha = alpha), topLeft = Offset(x, 0f), size = Size(1f, size.height))
 }
 
 /**
@@ -911,29 +998,35 @@ fun Modifier.vRule(alpha: Float = 0.06f, alignEnd: Boolean = true): Modifier = d
 fun SectionHeader(index: Int, title: String, open: Boolean = true,
                   trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val arrow by animateFloatAsState(if (open) 0f else -90f, livelySpec(false), label = "secArrow")
-    Row(
-        Modifier.fillMaxWidth().height(50.dp)
-            .then(if (onClick != null) Modifier.iosTap(pressDim = 0.55f) { onClick() } else Modifier)
-            .padding(start = Dv.Space.gutter, end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("%02d".format(index),
-            color = if (open) Dv.label3 else Dv.accent,
-            fontSize = 11.sp, fontFamily = Dv.mono, modifier = Modifier.width(24.dp))
-        Text(title, color = Dv.label1, fontSize = Dv.Type.title.sp, fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.sp)
-        Spacer(Modifier.weight(1f))
-        trailing?.invoke()
-        if (onClick != null) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().height(50.dp)
+                .then(if (onClick != null) Modifier.iosTap(pressDim = 0.55f) { onClick() } else Modifier)
+                .padding(start = Dv.Space.gutter, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("%02d".format(index),
+                color = Dv.label3, fontSize = 10.sp, fontFamily = Dv.mono,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                modifier = Modifier.width(24.dp))
             Spacer(Modifier.width(8.dp))
-            androidx.compose.foundation.Canvas(Modifier.size(12.dp).graphicsLayer { rotationZ = arrow }) {
-                val w = size.width; val h = size.height
-                drawLine(Dv.label3, Offset(w * 0.22f, h * 0.64f), Offset(w * 0.5f, h * 0.34f),
-                    strokeWidth = 1.6.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                drawLine(Dv.label3, Offset(w * 0.5f, h * 0.34f), Offset(w * 0.78f, h * 0.64f),
-                    strokeWidth = 1.6.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+            Text(title, color = Dv.label1, fontSize = 18.sp, fontFamily = Dv.nameSerif,
+                fontWeight = FontWeight.Normal, letterSpacing = 0.sp)
+            Spacer(Modifier.weight(1f))
+            trailing?.invoke()
+            if (onClick != null) {
+                Spacer(Modifier.width(8.dp))
+                androidx.compose.foundation.Canvas(Modifier.size(12.dp).graphicsLayer { rotationZ = arrow }) {
+                    val w = size.width; val h = size.height
+                    drawLine(Dv.label3, Offset(w * 0.22f, h * 0.64f), Offset(w * 0.5f, h * 0.34f),
+                        strokeWidth = 1.6.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                    drawLine(Dv.label3, Offset(w * 0.5f, h * 0.34f), Offset(w * 0.78f, h * 0.64f),
+                        strokeWidth = 1.6.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                }
             }
         }
+        Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)
+            .height(1.dp).background(Dv.track.copy(alpha = 0.55f)))
     }
 }
 
@@ -996,11 +1089,16 @@ fun UnderlineTabs(
      * 横贯半屏。标准档忽略这个值。
      */
     cellWidth: Dp = 0.dp,
+    /**
+     * 第 2 轮主四页签规格：高 44dp、13sp、去凹玻璃槽与胶囊滑块，
+     * 改画 2×14dp 琥珀指针；[travel(280)] 与拖动跟手 / bend 回弹挂在指针上。
+     */
+    amberPointer: Boolean = false,
 ) {
     // [r131] 主分段条 46→40dp：截图里它比下面的筛选条高出一截，像一整块
     // 面板压在面板上；字 14→13sp，和「分类 / 校色」那两排更协调。
-    val h = if (compact) 30.dp else if (dense) 36.dp else 40.dp
-    val pad = if (compact) 2.dp else 3.dp
+    val h = if (amberPointer) 44.dp else if (compact) 30.dp else if (dense) 36.dp else 40.dp
+    val pad = if (amberPointer) 0.dp else if (compact) 2.dp else 3.dp
     val radius = if (dense) Dv.rBtn else Dv.rCard
     val n = labels.size.coerceAtLeast(1)
     val ctx = LocalContext.current
@@ -1033,7 +1131,8 @@ fun UnderlineTabs(
             index.coerceIn(0, n - 1).toFloat(),
             // [r117] 指示器跟着转场曲线走。弹簧 0.82 的过冲让白块"滑过去再
             // 弹回来"，在一排只有 4 格的控件上显得轻浮；tween 收得干净。
-            if (reduceMotion) snap() else tween(280, easing = Motion.glide),
+            // [r171.9.89] 统一走 Motion.travel（glide 曲线 + reduce 开关）。
+            Motion.travel(280),
         )
     }
 
@@ -1047,12 +1146,18 @@ fun UnderlineTabs(
             // 之前这条横贯整块的浅灰槽 + 内阴影，在面板上像"又一块面板"，
             // 里面的白胶囊再浮一层，两层面板叠三层玻璃。现在槽几乎看不见，
             // 只负责给选中块一个落点。
-            .glassWell(
+            .then(if (amberPointer) Modifier else Modifier.glassWell(
                 radius = radius,
-                fill = Color.Black.copy(alpha = 0.035f),
+                fill = WarmUmber.copy(alpha = 0.045f),
                 depth = 0.02f,
-            )
+            ))
             .padding(pad)
+            .drawBehind {
+                if (amberPointer) {
+                    val y = size.height - 0.5.dp.toPx() / 2f
+                    drawLine(Dv.track, Offset(0f, y), Offset(size.width, y), 0.5.dp.toPx())
+                }
+            }
             .pointerInput(n) {
                 val segPx = size.width.toFloat() / n
                 val slop = viewConfiguration.touchSlop
@@ -1113,12 +1218,13 @@ fun UnderlineTabs(
                                     if (noMotion) snap() else FpJelly.settle)
                             }
                         }
-                        // 松手的回弹：阻尼压到 0.42，晃两下才停 —— 液体的余振。
+                        // [r171.9.89] 松手回弹：原 0.42 低阻尼会连晃两下，和现在
+                        // 的铭牌语言不搭；收到 0.65 中等阻尼，只回一次就稳住。
                         scope.launch {
                             androidx.compose.animation.core.animate(
                                 bend, 0f,
                                 animationSpec = if (noMotion) snap()
-                                else spring(dampingRatio = 0.42f, stiffness = Spring.StiffnessLow),
+                                else spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
                             ) { v, _ -> bend = v }
                         }
                     }
@@ -1135,7 +1241,6 @@ fun UnderlineTabs(
                 (if (dragging) dragPos else pos.value).roundToInt().coerceIn(0, n - 1)
             }
         }
-        val segSource = rememberLiquidSource(active = true)
         // 铭牌底块（r171.9.45）：暖抬起底，先画在文字之下。
         //
         // 关键三件事（缺一就不是玻璃）：
@@ -1146,7 +1251,7 @@ fun UnderlineTabs(
         //     会把字冲成雾里的影子，就是用户说的"磨砂"。
         val glassRadius = radius - pad
         val pNow = { if (dragging) dragPos else pos.value }
-        Box(
+        if (!amberPointer) Box(
             Modifier.width(segW).fillMaxHeight()
                 .graphicsLayer {
                     val p = pNow()
@@ -1172,22 +1277,12 @@ fun UnderlineTabs(
                 // r171.9.47：启用玻璃折射到滑块底块。它和 segSource 是兄弟节点
                 // （同在 BoxWithConstraints 下），不构成"source 子树引用自己玻璃"的递归。
                 // 参数克制：小折射 + 低 tint + 关高光，维持仪器铭牌语言，不做弹珠。
-                .then(
-                    if (FpMaterials.quality(LocalContext.current).hasRefraction)
-                        Modifier.liquidGlass(
-                            source = segSource,
-                            radius = glassRadius,
-                            blur = 6.dp,
-                            refractionHeight = 14.dp,
-                            refractionAmount = 30.dp,
-                            dispersion = 0.18f,
-                            tint = Color.White.copy(alpha = 0.20f),
-                            rimTop = 0.55f, rimBottom = 0.08f,
-                            bevel = 0.40f, shine = true,
-                            refractionPad = true,
-                        )
-                    else Modifier.background(Dv.panelRaised, RoundedCornerShape(glassRadius))
-                )
+                // [r171.9.94] 去掉液态玻璃折射与高光：哑光铭牌 + 一道旧铜发丝边，
+                // 选中身份交给「字更亮 + 一道边」，不再靠一块发亮的玻璃弹珠。
+                // [第 6 轮 P1-6] 橙色纪律：非主四页签的选中块不再用橙色描边，
+                // 改 track 描边 + panelTop 底 + label 文字。
+                .instrumentSurface(glassRadius, Dv.panelTop,
+                    rim = Dv.track)
         )
         // 文字画在铭牌底块之上（r171.9.45）：底块不透明，若后画会盖住选中格的字，
         // 表现为"拖到哪一格哪一格没字"。先底后字，字永远可见。
@@ -1195,13 +1290,13 @@ fun UnderlineTabs(
         // 拖动时透镜全开（0.26），静止时收到极淡（0.05），维持"仪器铭牌"的克制。
         // 果冻透镜：选中格文字做各向异性放大 + 边缘色散（吃自己内容，不引用 source，安全）。
         // 拖动时透镜全开（0.26），静止时收到极淡（0.05），维持"仪器铭牌"的克制。
-        val lensZoom = if (dragging) 0.26f else 0.05f
-        Row(Modifier.fillMaxWidth().fillMaxHeight().liquidSource(segSource)
-            .fpPillLens(near, n, lensZoom, chroma = if (dragging) 0.7f else 0.25f)) {
+        // [r171.9.89] 拖动起止不再瞬切透镜强度：各向异性放大与色散走 settle
+        // 弹簧缓入缓出，起手和落手都不再"跳一下"。
+        Row(Modifier.fillMaxWidth().fillMaxHeight()) {
             labels.forEachIndexed { i, label ->
                 val sel = i == near
                 val ink by androidx.compose.animation.animateColorAsState(
-                    if (sel) Dv.accentText else Dv.label2,
+                    if (sel) Dv.label1 else (if (amberPointer) Dv.label3 else Dv.label2),
                     if (reduceMotion) snap() else spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
                     label = "segInk$i")
                 Box(
@@ -1220,13 +1315,44 @@ fun UnderlineTabs(
                         // 上四个字一样大。玻璃层、采样、高光参数一概未动。
                         // [r148.1] 指示块不再是凸透镜，选中格的字不会被放大，
                         // 所以不再做 -1sp 的抵消 —— 四个字必须一样大。
-                        fontSize = (if (compact) 11.5f else if (dense) 12.5f else 13f).sp,
-                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
-                        letterSpacing = 0.sp,
+                        fontSize = (if (amberPointer) 15f else if (compact) 11.5f else if (dense) 12.5f else 13f).sp,
+                        fontFamily = if (amberPointer) Dv.serif else null,
+                        fontWeight = if (amberPointer) FontWeight.Normal
+                                     else if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                        letterSpacing = if (amberPointer) 0.3.sp else 0.sp,
                         maxLines = 1,
                     )
                 }
             }
+        }
+        // [v2.5 规格 §4.4] 橙色小三角指针：底 9dp × 高 7dp，尖朝上，位于分隔线上，
+        // 300ms 弹簧 / DvTheme.blend 跟随；pos / dragPos / bend 在 graphicsLayer 里 deferred 读。
+        if (amberPointer) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(7.dp)
+                    .graphicsLayer {
+                        val p = pNow()
+                        translationX = (p + 0.5f) * segPx - size.width / 2f
+                        val b = bend.coerceIn(-1f, 1f)
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                            if (b >= 0f) 0f else 1f, 0.5f)
+                        scaleX = 1f + b * 0.45f
+                    }
+                    .drawBehind {
+                        val half = 4.5.dp.toPx()
+                        val h = 7.dp.toPx()
+                        val cx = size.width / 2f
+                        drawPath(
+                            Path().apply {
+                                moveTo(cx, 0f)
+                                lineTo(cx + half, h)
+                                lineTo(cx - half, h)
+                                close()
+                            },
+                            Dv.pointer,
+                        )
+                    }
+            )
         }
     }
 }
@@ -1414,135 +1540,228 @@ fun DvPickerBar(
  *
  * [dense] 只给"会横向滚动的一长排筛选项"用（号数）。
  */
+/**
+ * [DvChip 暗舱键列 B] 普通 chips / 纯动作 chip。
+ * 未选中只有文字（无底板无描边）；选中 = Plate 28dp + Glow 44dp（外扩 8dp）；
+ * 纯动作 chip（action=true）常驻 Plate + Glow（glow alpha 夜 0.45 / 日 0.30）。
+ */
 @Composable
 fun DvChip(
     label: String, selected: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier, size: Int = 12, dense: Boolean = false,
-    /** 选中态字色。默认仍是 Dv.accent，不改动其他调用点；FotoFilm 面板传 Fp.accentText
-     *  以在亮色皮肤下满足 5.5:1 AA（Dv.accent 亮色 #C77A10 对白底只有 3.3:1）。 */
-    ink: Color = Dv.accent,
-    // [r132] 短标签清晰模式：曲线通道切换 RGB/R/G/B 只有 11sp，玻璃折射会把
-    // 笔画拧弯冲淡、看起来像一块空玻璃（用户说的"色相按钮不见了"）。crisp 时
-    // 收掉强折射与色散，并在玻璃之上补一层与采样源完全重合的清晰字 —— 玻璃
-    // 继续负责边缘弯折与高光，字负责可读。其余胶囊一律走默认，效果不变。
+    ink: Color = Dv.label1,
     crisp: Boolean = false,
+    action: Boolean = false,
 ) {
-    val fg by androidx.compose.animation.animateColorAsState(
-        if (selected) ink else Dv.label2, fluidSpec(false), label = "chipFg")
-    // [r131] 和分段滑块**同款**的真凸透镜玻璃：每个 chip 自带一个采样源，
-    // 把自己的暖白底 + 文字录进去，再盖一层 lens 玻璃采样 —— 字在玻璃里被
-    // 轻轻放大、边缘弯折。之前用的 glassBead 是不透明的四层绘制，字画在玻璃
-    // **上面**，永远只是"白纸上压黑字"，用户原话："那些没有的都加上现在这个效果"。
-    val hp = if (dense) 9.dp else 12.dp
-    val vp = if (dense) 5.dp else 6.5.dp
-
-    // [r148.1] 胶囊从"真凸透镜玻璃"改成**平贴**。
-    //
-    // 之前每颗胶囊都是一个独立的采样源 + 折射层 + 高光环：在米白面板上，
-    // 一排四五个就等于四五块悬着的玻璃贴纸，字还被边缘的弯折啃掉一点。
-    // 用户原话是"选项胶囊那些玻璃效果比较突兀，想跟界面融在一起"。
-    //
-    // 现在的做法和页面里的滑杆、分隔线同一套语言：
-    //   · 未选：透明底 + 1px 发丝边，字取二级灰 —— 它是"一排选项里的一个"，
-    //     不是一枚按钮；
-    //   · 选中：琥珀 15% 的淡底 + 琥珀字，只保留一层颜色，不描边、不投影。
-    // 层级仍然清楚（颜色比描边更直接），但不再有第二层玻璃。
-    val bg by androidx.compose.animation.animateColorAsState(
-        if (selected) Dv.accent.copy(alpha = 0.16f) else Color.Transparent,
-        fluidSpec(false), label = "chipBg")
+    val night = DvTheme.night.value
+    val reduce = Motion.reduce
+    val shown = selected || action
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val tw = measurer.measure(
+        androidx.compose.ui.text.AnnotatedString(label),
+        androidx.compose.ui.text.TextStyle(fontSize = 13.sp,
+            fontWeight = if (shown) FontWeight.Medium else FontWeight.Normal),
+    ).size.width
+    val d = LocalDensity.current
+    val chipW = with(d) { (tw + 24.dp.toPx()).toDp() }.coerceAtLeast(48.dp)
+    val plateL = rememberProgressBitmap(chipRes("plate_l", night))
+    val plateM = rememberProgressBitmap(chipRes("plate_m", night))
+    val plateR = rememberProgressBitmap(chipRes("plate_r", night))
+    val glowL = rememberProgressBitmap(chipRes("glow_l", night))
+    val glowM = rememberProgressBitmap(chipRes("glow_m", night))
+    val glowR = rememberProgressBitmap(chipRes("glow_r", night))
+    val fade by animateFloatAsState(
+        if (shown) 1f else 0f,
+        if (reduce) snap() else tween(140, easing = Motion.out),
+        label = "chipFade",
+    )
+    var pressed by remember { mutableStateOf(false) }
+    val press by animateFloatAsState(
+        if (pressed) 0.97f else 1f,
+        if (pressed) tween(90) else spring(dampingRatio = 0.78f, stiffness = 320f),
+        label = "chipPress",
+    )
     Box(
-        modifier.padding(end = if (dense) 5.dp else 6.dp)
-            .clip(RoundedCornerShape(Dv.rChip))
-            // [r148.2] 未选不再描 1px 边。
-            // 一排筛选项各带一圈框，读起来是一排按钮而不是一条状态带；
-            // 在近黑面板上那圈 2A2A2A 还会把每个字框成一个小格子。现在
-            // 未选就是一粒字，选中才出现一层淡琥珀 —— 和刻字键同一套。
-            .background(bg)
-            .iosTap(pressScale = 0.96f, pressDim = 0.85f, haptic = true, onClick = onClick)
-            .padding(horizontal = hp, vertical = vp),
+        modifier.padding(end = if (dense) 6.dp else 8.dp)
+            .size(chipW, 40.dp)
+            .graphicsLayer { scaleY = if (reduce) 1f else press }
+            .semantics { contentDescription = label }
+            .iosTap(pressScale = 1f, pressDim = 1f, haptic = true,
+                onPressedChange = { pressed = it }, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label, color = fg, fontSize = size.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            letterSpacing = 0.sp, maxLines = 1,
-        )
+        if (fade > 0.01f) {
+            Box(Modifier.offset(x = (-8).dp, y = (-2).dp).size(chipW + 16.dp, 44.dp)) {
+                ThreeSlice(glowL, glowM, glowR, 22.dp, Modifier.matchParentSize(),
+                    alpha = fade * (if (action) (if (night) 0.45f else 0.30f) else 1f))
+            }
+            Box(Modifier.size(chipW, 28.dp)) {
+                ThreeSlice(plateL, plateM, plateR, 18.dp, Modifier.matchParentSize(), alpha = fade)
+            }
+        }
+        Text(label, color = chipInk(night, shown), fontSize = 13.sp,
+            fontWeight = if (shown) FontWeight.Medium else FontWeight.Normal, maxLines = 1)
     }
 }
 
 // ---------------------------------------------------------------- 开关
 
 /**
- * 开关（r114）。iOS 的胶囊轨：开 = 琥珀轨 + 白 knob；关 = 白 14% 轨 + 白 knob。
+ * [DvToggle v4] 滑条同源滚花滚轮 + 内凹槽 + 暖白灯带。
  *
- * knob 36→26dp 的换算比（轨 48×28、knob 22）来自 iOS 的真实比例：knob 直径
- * 略大于轨高减两侧留白，看起来"嵌进去"而不是"飘在上面"。
+ * 视觉占位 50×28dp 不变，7 层素材严格按 外晕 → 轨道 → 内唇 → 灯带 → 投影 → 滚轮光晕 → 滚轮 叠放；
+ * 行程 13→37dp（24dp），可中断弹簧 ζ=0.78 / stiffness=320，切换带 0.55s 余烬脉冲（+30% 辉光），
+ * 减少动态直接 snapshot 到终态。不再画旧橙色状态点。
  */
 @Composable
 fun DvToggle(checked: Boolean, onChange: (Boolean) -> Unit, desc: String? = null,
              enabled: Boolean = true) {
-    val knob by animateFloatAsState(if (checked) 1f else 0f, fluidSpec(false), label = "knob")
-    // [r148.2] 轨道从"黑 16%"改成 **Dv.raisedHigh**。
-    // 那个 16% 黑是给米白纸用的，在近黑面板上等于没有轨道 —— 关掉的开关
-    // 只剩一颗白 knob 浮着，用户根本不知道能点。同时整体 48×28 → 36×20：
-    // 设置行里的开关是状态指示，不该和主按钮抢体积。
-    val track by androidx.compose.animation.animateColorAsState(
-        if (checked) Dv.accent else Dv.raisedHigh, fluidSpec(false), label = "track")
+    val night = DvTheme.night.value
+    val reduce = Motion.reduce
+    val scope = rememberCoroutineScope()
+    val progress = remember { Animatable(if (checked) 1f else 0f) }
+    val flare = remember { Animatable(0f) }
+    val press = remember { Animatable(1f) }
+    var pressed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(checked) {
+        if (reduce) {
+            progress.snapTo(if (checked) 1f else 0f)
+            flare.snapTo(0f)
+            press.snapTo(1f)
+        } else {
+            launch {
+                progress.animateTo(
+                    if (checked) 1f else 0f,
+                    spring(dampingRatio = 0.78f, stiffness = 320f, visibilityThreshold = 0.001f),
+                    initialVelocity = progress.velocity,
+                )
+            }
+            launch {
+                flare.snapTo(0f)
+                flare.animateTo(1f, tween(140, easing = LinearEasing))
+                flare.animateTo(0f, tween(410, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+    LaunchedEffect(pressed) {
+        if (reduce) {
+            press.snapTo(1f)
+        } else if (pressed) {
+            press.animateTo(1.045f, tween(90, easing = Motion.out))
+        } else {
+            press.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 320f))
+        }
+    }
+
+    val p = progress.value.coerceIn(-0.02f, 1.05f)
+    val p01 = p.coerceIn(0f, 1f)
+    val glow = (0.82f * p01 + 0.30f * flare.value).coerceIn(0f, 1f)
+    val thumbCx = 13.dp + 24.dp * p
+    val trackRes = if (night) R.drawable.skin_toggle_track_night else R.drawable.skin_toggle_track_day
+    val lipRes = if (night) R.drawable.skin_toggle_lip_night else R.drawable.skin_toggle_lip_day
+    val fillRes = if (night) R.drawable.skin_toggle_fill_night else R.drawable.skin_toggle_fill_day
+    val shadowRes = if (night) R.drawable.skin_toggle_thumb_shadow_night else R.drawable.skin_toggle_thumb_shadow_day
+    val glowThumbRes = if (night) R.drawable.skin_toggle_glow_thumb_night else R.drawable.skin_toggle_glow_thumb_day
+    val glowTrackRes = if (night) R.drawable.skin_toggle_glow_track_night else R.drawable.skin_toggle_glow_track_day
+    val thumbRes = if (night) R.drawable.skin_toggle_thumb_night else R.drawable.skin_toggle_thumb_day
+    val tTrack = if (night) 0.90f else 0.66f
+    val tLip = if (night) 0.92f else 0.76f
+    val tThumb = if (night) 0.92f else 0.66f
+
     Box(
-        Modifier.width(36.dp).height(20.dp)
+        Modifier.size(50.dp, 28.dp)
             .semantics {
                 if (desc != null) contentDescription = desc
                 stateDescription = if (checked) "已开启" else "已关闭"
             }
-            .iosTap(enabled = enabled, pressScale = 0.94f, pressDim = 0.85f, haptic = true) { onChange(!checked) }
-            .clip(CircleShape)
-            .then(if (checked) Modifier else Modifier.border(1.dp, Dv.separator, CircleShape))
-            .background(track)
-            .padding(3.dp),
-        contentAlignment = Alignment.CenterStart,
+            .iosTap(enabled = enabled, pressScale = 1f, pressDim = 1f, haptic = true,
+                onPressedChange = { pressed = it }) { onChange(!checked) }
     ) {
-        Box(Modifier.offset(x = (16.dp * knob)).size(14.dp)
-            .clip(CircleShape).background(Color.White)
-            .then(Modifier.drawBehind {
-                // knob 的下缘一道淡影，让它看起来嵌在轨里
-                drawCircle(Color.Black.copy(alpha = 0.18f), radius = size.minDimension / 2f,
-                    center = Offset(size.width / 2f, size.height / 2f + 1f), style = Stroke(1f))
-            }))
+        // 1 轨道外晕：80×48dp，用 matchParentSize + Center 严格居中于 50×28 轨道中心，不占布局
+        if (glow > 0.01f) {
+            Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                Image(painterResource(glowTrackRes), contentDescription = null,
+                    modifier = Modifier.requiredSize(80.dp, 48.dp),
+                    contentScale = ContentScale.FillBounds, alpha = glow * tTrack)
+            }
+        }
+        // 2 轨道：50×28dp（凹槽与灯槽已烘焙）
+        Image(painterResource(trackRes), contentDescription = null,
+            modifier = Modifier.matchParentSize(), contentScale = ContentScale.FillBounds)
+        // 3 内唇受光
+        if (p01 > 0.01f) {
+            Image(painterResource(lipRes), contentDescription = null,
+                modifier = Modifier.matchParentSize(), contentScale = ContentScale.FillBounds,
+                alpha = p01 * tLip)
+        }
+        // 4 灯带：左端 x=7dp，右端 1:1 接 thumbCx，高 8dp 居中 y=10dp
+        if (p01 > 0.01f) {
+            val fillW = (thumbCx - 7.dp).coerceAtLeast(0.dp)
+            if (fillW > 0.dp) {
+                Image(painterResource(fillRes), contentDescription = null,
+                    modifier = Modifier.offset(x = 7.dp, y = 10.dp).size(fillW, 8.dp),
+                    contentScale = ContentScale.FillBounds, alpha = (p01 * 1.12f).coerceIn(0f, 1f))
+            }
+        }
+        // 5 滚轮投影：12×18dp，中心 (thumbCx, 16dp)
+        Image(painterResource(shadowRes), contentDescription = null,
+            modifier = Modifier.offset(x = thumbCx - 6.dp, y = 7.dp).size(12.dp, 18.dp),
+            alpha = 0.95f)
+        // 6 滚轮光晕：32×32dp，中心 (thumbCx, 14dp)
+        if (glow > 0.01f) {
+            Image(painterResource(glowThumbRes), contentDescription = null,
+                modifier = Modifier.offset(x = thumbCx - 16.dp, y = -2.dp).size(32.dp, 32.dp),
+                contentScale = ContentScale.FillBounds, alpha = glow * tThumb)
+        }
+        // 7 滑条同源滚花滚轮：12×18dp，中心 (thumbCx, 14dp)，按下 1.045× / 1.03×
+        Image(painterResource(thumbRes), contentDescription = null,
+            modifier = Modifier.offset(x = thumbCx - 6.dp, y = 5.dp).size(12.dp, 18.dp)
+                .graphicsLayer {
+                    scaleX = press.value
+                    scaleY = 1f + (press.value - 1f) * (0.03f / 0.045f)
+                })
     }
 }
 
 // ---------------------------------------------------------------- 图标按钮
 
-/** 圆形图标按钮：40dp 视觉、44dp 热区。 */
+/** 圆角矩形图标按钮：与顶栏同一几何家族，不出现孤立圆形。 */
 @Composable
 fun DvIconButton(
     glyph: Glyph, desc: String, onClick: () -> Unit,
     tint: Color = Dv.label1, box: Dp = 44.dp, glyphSize: Dp = 21.dp,
     bg: Color = Color.Transparent,
 ) {
-    Box(Modifier.size(box).clip(CircleShape)
-        .then(if (bg != Color.Transparent) Modifier.background(bg) else Modifier)
+    Box(Modifier.size(box)
+        .then(if (bg != Color.Transparent) Modifier.machinedKey(10.dp, base = bg, ring = true)
+              else Modifier.clip(RoundedCornerShape(10.dp)))
         .semantics { contentDescription = desc }
-        .iosTap(enabled = true, pressScale = 0.90f, pressDim = 0.5f, haptic = false, onClick = onClick),
+        .iosTap(enabled = true, pressScale = 0.90f, pressDim = 0.5f, haptic = true, onClick = onClick),
         contentAlignment = Alignment.Center) {
         GlyphIcon(glyph, tint, glyphSize)
     }
 }
 
-/** 撤销 / 重做：视觉 34dp、热区 44dp；禁用压到 40%。 */
+/** 撤销 / 重做：[v2.9 §2.4] 无底平面图标按钮，24dp 源图显示 22dp，热区 48dp；禁用 40% α。 */
 @Composable
 fun DvHistButton(
     desc: String, enabled: Boolean, mirror: Boolean = false, onClick: () -> Unit,
 ) {
+    val res = if (DvTheme.night.value) R.drawable.ic_sub_undo_night else R.drawable.ic_sub_undo_day
     Box(
-        Modifier.size(44.dp).clip(CircleShape).semantics { contentDescription = desc }
-            .iosTap(enabled = enabled, pressScale = 0.90f, pressDim = 0.5f, haptic = false, onClick = onClick),
+        Modifier.size(48.dp).semantics { contentDescription = desc }
+            .iosTap(enabled = enabled, pressScale = 0.90f, pressDim = 0.55f, haptic = true, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(34.dp).graphicsLayer { scaleX = if (mirror) -1f else 1f },
-            contentAlignment = Alignment.Center) {
-            GlyphIcon(Glyph.Undo, if (enabled) Dv.label1 else Dv.label4.copy(alpha = 0.72f), 17.dp)
-        }
+        Image(
+            painterResource(res), contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(22.dp).graphicsLayer {
+                scaleX = if (mirror) -1f else 1f
+                alpha = if (enabled) 1f else 0.4f
+            },
+        )
     }
 }
 
@@ -1556,29 +1775,38 @@ fun DvHistButton(
 fun Section(
     title: String, en: String, index: Int, open: Boolean, onToggle: (Int) -> Unit,
     trailing: (@Composable () -> Unit)? = null,
+    /** [第 9 轮 P0-5] 显示序号；折叠状态仍按内部 [index] 存取，不泄漏内部 id。 */
+    displayIndex: Int = index,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val biv = remember { BringIntoViewRequester() }
+    // [第8轮] 仅在「用户从收起点开」时自动滚入视口；页面初次组合时默认展开的分组
+    // 不再抢滚动位置（否则进「全部参数」会直接跳到最后一个展开组）。
+    var wasOpen by remember { mutableStateOf(open) }
     LaunchedEffect(open) {
-        if (open) {
+        val justOpened = open && !wasOpen
+        wasOpen = open
+        if (justOpened) {
             kotlinx.coroutines.delay(140)
             biv.bringIntoView()
         }
     }
     Column(Modifier.fillMaxWidth()) {
         Box(Modifier.bringIntoViewRequester(biv)) {
-            SectionHeader(index, title, open, trailing) { onToggle(index) }
+            SectionHeader(displayIndex, title, open, trailing) { onToggle(index) }
         }
+        // [r171.9.89] 展开/收起统一走 Motion 档位（进入 FLOW、退场 QUICK），
+        // 退场比进场快，不再散落字面量时长。
         AnimatedVisibility(
             open,
             enter = expandVertically(
-                animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow),
+                animationSpec = Motion.settle(),
                 expandFrom = Alignment.Top,
-            ) + fadeIn(tween(durationMillis = 200, delayMillis = 30)),
+            ) + fadeIn(Motion.enter(Motion.FLOW)),
             exit = shrinkVertically(
-                animationSpec = spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
+                animationSpec = Motion.settle(),
                 shrinkTowards = Alignment.Top,
-            ) + fadeOut(tween(durationMillis = 120)),
+            ) + fadeOut(Motion.exit(Motion.QUICK)),
         ) {
             Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) { content() }
         }
@@ -1592,27 +1820,85 @@ fun Section(
 fun ParamRow(title: String, value: String, modifier: Modifier = Modifier, note: String? = null) {
     Row(modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Dv.label1, fontSize = Dv.Type.body.sp, letterSpacing = 0.sp)
+        Text(title, color = Dv.label1, fontSize = 14.sp, letterSpacing = 0.sp)
         if (note != null) {
             Spacer(Modifier.width(8.dp))
-            Text(note, color = Dv.secondary, fontSize = Dv.Type.micro.sp,
-                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(note, color = Dv.label3, fontSize = 11.sp,
+                maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f))
         } else {
             Spacer(Modifier.weight(1f))
         }
-        Mono(value, color = Dv.accentText, size = Dv.Type.body,
-            modifier = Modifier.widthIn(min = 80.dp).wrapContentWidth(Alignment.End))
+        Spacer(Modifier.width(8.dp))
+        DotReadout(value)
     }
 }
 
-/** 参数块：一行读数 + 紧贴的一条滑杆（铭牌式栅格，与引擎二同构）。 */
+/** 参数块：一行读数 + 紧贴的一条滑杆。 [v2.9 §1] 平底、1dp track 分隔。 */
 @Composable
 fun ParamBlock(title: String, value: String, note: String? = null, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         ParamRow(title, value, note = note)
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
         Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)) { content() }
         Spacer(Modifier.height(4.dp))
+        Box(
+            Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)
+                .height(1.dp).background(Dv.track.copy(alpha = 0.35f))
+        )
+    }
+}
+
+/** [v2.9 §1] 统一索引标题：NN（10sp Mono label3）+ 衬线中文 18sp + 右摘要 11sp + 1dp track。 */
+@Composable
+fun DvIndexHead(index: String, title: String, summary: String? = null) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter).height(44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(index, color = Dv.label3, fontSize = 10.sp, fontFamily = Dv.mono,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                modifier = Modifier.width(24.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(title, color = Dv.label1, fontSize = 18.sp, fontFamily = Dv.nameSerif,
+                fontWeight = FontWeight.Normal, modifier = Modifier.weight(1f))
+            if (summary != null) Mono(summary, color = Dv.label2, size = 11f)
+        }
+        Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)
+            .height(1.dp).background(Dv.track.copy(alpha = 0.55f)))
+    }
+}
+
+/** [v2.9 §2.7] 二级页平面 header：← 返回 40dp 热区 + 衬线标题 20sp + 右侧 11sp Mono 说明 + 1dp 底线。 */
+@Composable
+fun DvSubHeader(title: String, note: String? = null, onBack: () -> Unit,
+                action: (@Composable () -> Unit)? = null) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().height(48.dp).padding(horizontal = Dv.Space.gutter),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val backRes = if (DvTheme.night.value) R.drawable.ic_sub_back_night else R.drawable.ic_sub_back_day
+            Box(
+                Modifier.size(40.dp).semantics { contentDescription = "返回" }
+                    .iosTap(pressDim = 0.7f, haptic = true, onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(painterResource(backRes), contentDescription = null,
+                    contentScale = ContentScale.Fit, modifier = Modifier.size(18.dp))
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(title, color = Dv.label1, fontSize = 20.sp,
+                fontFamily = Dv.nameSerif, fontWeight = FontWeight.Normal,
+                modifier = Modifier.weight(1f))
+            if (note != null) Mono(note, color = Dv.label2, size = 11f)
+            if (action != null) {
+                Spacer(Modifier.width(8.dp))
+                action()
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Dv.track.copy(alpha = 0.55f)))
     }
 }
 

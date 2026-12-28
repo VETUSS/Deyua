@@ -3,24 +3,30 @@ package com.spektra.android
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,8 +57,12 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -96,8 +106,26 @@ fun ToneTab(
     onChange: (Layer2.Cfg) -> Unit,
     onCommit: () -> Unit,
     reduceMotion: Boolean,
+    ossState: OssState? = null,
+    onOssState: ((OssState) -> Unit)? = null,
+    fotuCfg: FotufilmCfg? = null,
+    onFotuCfg: ((FotufilmCfg) -> Unit)? = null,
+    onApplyOssPaper: ((ExternalPaper) -> Unit)? = null,
+    onJumpToFoto: (() -> Unit)? = null,
+    status: (String) -> Unit = {},
+    libraryRev: Int = 0,
+    onLibraryChange: (() -> Unit)? = null,
+    onDepthBokehRefresh: (() -> Unit)? = null,
+    /** [第8轮] 只渲染「全部参数」6 组（影调/色彩/调色板/RAW/暗角/开源实验室），跳过主调色页已有的曲线与白平衡。 */
+    allParamsOnly: Boolean = false,
+    /** [第11轮] 6 组释放到调色主页后接续主页面序号（00–03 之后从 04 排到 09）。 */
+    displayIndexOffset: Int = 0,
 ) {
-    var open by remember { mutableStateOf(setOf(0)) }
+    // [第 9 轮 P0-5] 全部参数页默认 6 组全展开：每组真实控件都能在滚动审计图中定位，
+    // 不再出现「只有折叠列表、无展开证据」的缺口。主调色页仍只展开 00 白平衡。
+    var open by remember {
+        mutableStateOf(if (allParamsOnly) setOf(1, 2, 4, 6, 3, 7) else setOf(0))
+    }
     fun toggle(i: Int) { open = if (i in open) open - i else open + i }
 
     // 曲线当前编辑哪条通道：0=RGB 1=R 2=G 3=B
@@ -147,8 +175,13 @@ fun ToneTab(
     // 曲线高度按可用高度自适应（上限 150dp，约占面板 42%）。
     // 控制台是能拖的：用户把它拖到半开以下时，固定 170dp 的曲线会把下面的滑杆区
     // 挤成 0 高 —— 曲线还在、什么都调不了，这种"看得见摸不着"比裁掉更糟。
-    BoxWithConstraints(Modifier.fillMaxWidth().fillMaxHeight()) {
-        val curveH = if (maxHeight * 0.42f < 150.dp) maxHeight * 0.42f else 150.dp
+    // allParamsOnly 嵌在调色主页的 verticalScroll 内：给足有限上界，让 AnimatedVisibility /
+    // TickerSlider 在有限约束下正常量高（无限高会让权重与展开动画塌成 0 高）。
+    val rootMod = if (allParamsOnly) Modifier.fillMaxWidth().heightIn(max = 12000.dp)
+                  else Modifier.fillMaxWidth().fillMaxHeight()
+    BoxWithConstraints(rootMod) {
+        val curveH = if (allParamsOnly) 0.dp else
+            if (maxHeight * 0.42f < 150.dp) maxHeight * 0.42f else 150.dp
         // 曲线块"全展开"的高度：编辑器 + 一行 22dp 的提示（提示单行、定高，
         // 所以不用去测 —— 测出来的值会随着折叠变，反过来把折叠算乱）。
         val rangeDp = curveH + 22.dp
@@ -165,9 +198,10 @@ fun ToneTab(
             }
         }
 
-        Column(Modifier.fillMaxWidth().fillMaxHeight()) {
+        Column(rootMod) {
 
             // ================= 曲线标题行 =================
+            if (!allParamsOnly) {
             // 一行标题带通道切换：RGB / R / G / B。通道色直接用在曲线和控制点上，
             // 切到红通道时整条线变红 —— 这是"你在改哪条曲线"最省字的说法。
             // 整行左半（标题 + 收起箭头）是收起开关，右半的通道 chip 与复位各管各的。
@@ -206,9 +240,8 @@ fun ToneTab(
                 // 用 crisp 模式：r131 的真凸透镜玻璃把 11sp 的小字拧弯冲淡，看上去
                 // 像空白玻璃块 —— 用户反馈的"色相/通道按钮不见了"就是这么来的。
                 // 现在字在玻璃之上、一眼可读，玻璃边缘照旧受光。
-                listOf("RGB" to 0, "R" to 1, "G" to 2, "B" to 3).forEach { (label, i) ->
-                    DvChip(label, chan == i, { chan = i }, size = 11, crisp = true)
-                }
+                DvChipGroup(listOf("RGB", "R", "G", "B"), chan,
+                    { chan = it }, modifier = Modifier.width(168.dp))
                 Spacer(Modifier.weight(1f))
                 // 复位按钮常驻（未改动时压暗、不可点）。只在 dirty 时出现的话，
                 // 标题行会随着"有没有动过"忽宽忽窄，右边的通道 chip 跟着跳。
@@ -223,6 +256,8 @@ fun ToneTab(
                 }
             }
 
+            } // !allParamsOnly
+
             // 曲线区：可见高度 = range - scroll，内容整体上移 scroll 被裁掉 ——
             // 等价于"曲线是滑杆区里的第一块，正常地滚上去"，但它必须留在滚动区外面：
             // 曲线里自己有一套拖点手势，塞进 verticalScroll 会变成"拖一下就翻页"。
@@ -230,7 +265,7 @@ fun ToneTab(
             // 高度和位移都在 layout 阶段读 scroll.value（不进组合），滚动时这一页
             // 一次重组都没有 —— 底下二十来根滑杆跟着每帧重组的话必掉帧。
             val hNow = { (rangePx - scroll.value).coerceIn(0f, rangePx) }
-            Box(
+            if (!allParamsOnly) Box(
                 Modifier.fillMaxWidth()
                     .layout { m, c ->
                         val h = hNow().roundToInt()
@@ -272,14 +307,21 @@ fun ToneTab(
             }
             // 收起态不再另起一行写"已调整"：那一行会让收起/展开的高度差忽大忽小，
             // 下面的白平衡跟着跳。改过的话标题行的缩略曲线能看出来，够了。
-            Hairline(alpha = 0.07f)
+            if (!allParamsOnly) Hairline(alpha = 0.07f)
 
-            // ================= 滑杆区 =================
-            Column(
-                Modifier.fillMaxWidth().weight(1f)
-                    .verticalScroll(scroll)
-                    .padding(top = 2.dp)
-            ) {
+            // ================= 滑杆区（独立裁剪视口） =================
+            // [第 9 轮 P0-1] 固定曲线标题行 / 曲线区与滚动视口物理分离；
+            // clipToBounds 包在滚动容器外层，内容滚到视口顶边即停，绝不画进 header。
+            // [第 11 轮] allParamsOnly 直接展开在调色主页的 verticalScroll 内，
+            // 不能再用 weight(1f)（父 Column 无限高会导致权重区 0 高、6 组不可见）。
+            Box(if (allParamsOnly) Modifier.fillMaxWidth()
+                else Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                Column(
+                    if (allParamsOnly) Modifier.fillMaxWidth()
+                    else Modifier.fillMaxWidth()
+                        .verticalScroll(scroll)
+                        .padding(top = 2.dp)
+                ) {
                 // 顶上这块垫片就是"曲线占掉的那段"：滚多少填多少，内容始终待在曲线
                 // 下面原来的位置上，一像素都不会被上面的界线切到。
                 // 用 layout 而不是 height(dp)：每滚一帧都要改高度，走组合会让下面
@@ -289,58 +331,72 @@ fun ToneTab(
                     val p = m.measure(Constraints.fixed(c.maxWidth, sp))
                     layout(c.maxWidth, sp) { p.place(0, 0) }
                 })
-                // ---------- 0 · 白平衡 ----------
-                Section("白平衡", "white balance", 0, 0 in open, ::toggle,
+                // ---------- 0 · 白平衡（仅主调色页；全部参数页不重复） ----------
+                // [第 9 轮 P0-5] 全部参数 6 组从 01 影调起，删除 00 白平衡。
+                if (!allParamsOnly) Section("白平衡", "white balance", 0, 0 in open, ::toggle,
                     trailing = { Dot(cfg.touched(0)) }) {
                     Text("与冲洗色温叠乘，拖动实时预览",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                         modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
-                    ParamBlock("色温", "%+.0f".format(cfg.temp), note = "← 冷 / 暖 →") {
+                    // [r171.9.91] 冷暖 / 绿品红不再是青绿色贴纸字：方向语义交给
+                    // 刻度两端的暖灰标签，note 退成一句中性的作用说明。
+                    ToneParamBlock("色温", "%+.0f".format(cfg.temp), note = "扫描后白平衡") {
                         TickerSlider(value = cfg.temp, onValueChange = { onChange(cfg.copy(temp = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
-                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
+                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f,
+                            endLabels = "冷" to "暖")
                     }
-                    ParamBlock("色调", "%+.0f".format(cfg.tint), note = "← 绿 / 品红 →") {
+                    ToneParamBlock("色调", "%+.0f".format(cfg.tint), note = "绿 / 品红偏移") {
                         TickerSlider(value = cfg.tint, onValueChange = { onChange(cfg.copy(tint = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
-                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
+                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f,
+                            endLabels = "绿" to "品红")
                     }
                 }
 
                 // ---------- 1 · 影调 ----------
                 Section("影调", "tonal", 1, 1 in open, ::toggle,
-                    trailing = { Dot(cfg.touched(1)) }) {
-                    ParamBlock("曝光", "%+.2f EV".format(cfg.exposure), note = "−2…+2") {
+                    trailing = { Dot(cfg.touched(1)) },
+                    displayIndex = if (allParamsOnly) 1 + displayIndexOffset else 1) {
+                    // [第 9 轮 P0-5] 同名不同字段：主页「曝光」是引擎曝光补偿 −3…+3 / 0.25 EV，
+                    // 此处 cfg.exposure 是 Layer2 影调层 −2…+2 / 0.05 EV。全部参数页改用
+                    // 专名「影调曝光」并在 note 明示差异，禁止同名不同量纲。
+                    ToneParamBlock(if (allParamsOnly) "影调曝光" else "曝光",
+                        "%+.2f EV".format(cfg.exposure),
+                        note = if (allParamsOnly) "影调层 · 每格 0.05 EV；主页「曝光」为引擎补偿 ±3 EV"
+                               else "每格 0.05 EV") {
                         TickerSlider(value = cfg.exposure, onValueChange = { onChange(cfg.copy(exposure = it)) },
                             onValueChangeFinished = onCommit, valueRange = -2f..2f, snapStep = 0.05f,
-                            majorStep = 1f, reduceMotion = reduceMotion, default = 0f)
+                            majorStep = 1f, reduceMotion = reduceMotion, default = 0f,
+                            endLabels = "−2 EV" to "+2 EV")
                     }
-                    ParamBlock("对比", "%+.0f".format(cfg.contrast)) {
+                    ToneParamBlock("对比", "%+.0f".format(cfg.contrast)) {
                         TickerSlider(value = cfg.contrast, onValueChange = { onChange(cfg.copy(contrast = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
-                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
+                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f,
+                            endLabels = "−100" to "+100")
                     }
-                    ParamBlock("亮度", "%+.0f".format(cfg.brightness)) {
+                    ToneParamBlock("亮度", "%+.0f".format(cfg.brightness)) {
                         TickerSlider(value = cfg.brightness, onValueChange = { onChange(cfg.copy(brightness = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
                             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
                     }
-                    ParamBlock("高光", "%+.0f".format(cfg.highlights), note = "只作用于亮部") {
+                    ToneParamBlock("高光", "%+.0f".format(cfg.highlights), note = "只作用于亮部") {
                         TickerSlider(value = cfg.highlights, onValueChange = { onChange(cfg.copy(highlights = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
                             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
                     }
-                    ParamBlock("阴影", "%+.0f".format(cfg.shadows), note = "只作用于暗部") {
+                    ToneParamBlock("阴影", "%+.0f".format(cfg.shadows), note = "只作用于暗部") {
                         TickerSlider(value = cfg.shadows, onValueChange = { onChange(cfg.copy(shadows = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
                             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
                     }
-                    ParamBlock("黑场", "%+.0f".format(cfg.blacks), note = "＋压黑 / −褪色") {
+                    ToneParamBlock("黑场", "%+.0f".format(cfg.blacks), note = "＋压黑 / −褪色") {
                         TickerSlider(value = cfg.blacks, onValueChange = { onChange(cfg.copy(blacks = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
                             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
                     }
-                    ParamBlock("白场", "%+.0f".format(cfg.whites), note = "＋提白 / −压白") {
+                    ToneParamBlock("白场", "%+.0f".format(cfg.whites), note = "＋提白 / −压白") {
                         TickerSlider(value = cfg.whites, onValueChange = { onChange(cfg.copy(whites = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
                             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
@@ -349,11 +405,13 @@ fun ToneTab(
 
                 // ---------- 2 · 色彩 ----------
                 Section("色彩", "colour", 2, 2 in open, ::toggle,
-                    trailing = { Dot(cfg.touched(2)) }) {
-                    ParamBlock("饱和度", "%+.0f".format(cfg.saturation), note = "−100 = 黑白") {
+                    trailing = { Dot(cfg.touched(2)) },
+                    displayIndex = if (allParamsOnly) 2 + displayIndexOffset else 2) {
+                    ToneParamBlock("饱和度", "%+.0f".format(cfg.saturation), note = "黑白 … 浓艳") {
                         TickerSlider(value = cfg.saturation, onValueChange = { onChange(cfg.copy(saturation = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
-                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
+                            majorStep = 25f, reduceMotion = reduceMotion, default = 0f,
+                            endLabels = "−100" to "+100")
                     }
                     Spacer(Modifier.height(6.dp))
                     // 三区色彩平衡：阴影 / 中间调 / 高光各一套「色相 · 饱和 · 明度」。
@@ -363,7 +421,8 @@ fun ToneTab(
 
                 // ---------- 4 · 调色板（三段，对齐上游 Grade 调色盘，r171.9.61）----------
                 Section("调色板", "grade", 4, 4 in open, ::toggle,
-                    trailing = { Dot(cfg.touched(5)) }) {
+                    trailing = { Dot(cfg.touched(5)) },
+                    displayIndex = if (allParamsOnly) 3 + displayIndexOffset else 4) {
                     Text("三段分级：阴影 / 中间调 / 高光 各一张色盘（横冷暖 · 纵绿品）与明暗条；与上游 ColorGrade 同式，拖动实时。",
                         color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
                         modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
@@ -395,15 +454,47 @@ fun ToneTab(
                     )
                 }
 
+                // ---------- 6 · RAW 预处理（r171.9.64）----------
+                Section("RAW 预处理", "rawpre", 6, 6 in open, ::toggle,
+                    trailing = { Dot(cfg.touched(6)) },
+                    displayIndex = if (allParamsOnly) 4 + displayIndexOffset else 6) {
+                    Text("在胶片引擎之前归一 RAW 起点：Look 决定基色倾向，DRO 保护高光，黑电平与 AWB 修正设备偏差。",
+                        color = Dv.label3, fontSize = 11.sp, lineHeight = 15.sp,
+                        modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp))
+                    // [第 34 轮] 离散枚举项一律用现有中性芯片选择，不用刻度拨杆：
+                    // RAW Look / DRO / 自动白平衡都是选项而非连续量，与「转向 / 裁剪比例」同构。
+                    ParamBlock("RAW Look", RawPre.lookLabel(cfg.rawLook), note = "胶片引擎之前的基色归一") {
+                        OptionChips(listOf("关", "ACES", "Apple", "ARRI", "Provia", "sRGB"), cfg.rawLook) { i ->
+                            onChange(cfg.copy(rawLook = i)); onCommit()
+                        }
+                    }
+                    ParamBlock("DRO", when (cfg.rawDro) { 1 -> "低"; 2 -> "高"; else -> "关" }, note = "利用 log 余量压高光、提暗部") {
+                        OptionChips(listOf("关", "低", "高"), cfg.rawDro) { i ->
+                            onChange(cfg.copy(rawDro = i)); onCommit()
+                        }
+                    }
+                    ToneParamBlock("黑电平", "%.3f".format(cfg.rawBlack), note = "正 = 抬黑；负 = 压黑") {
+                        TickerSlider(value = cfg.rawBlack, onValueChange = { onChange(cfg.copy(rawBlack = it)) },
+                            onValueChangeFinished = onCommit, valueRange = -0.2f..0.2f, snapStep = 0.005f,
+                            majorStep = 0.05f, reduceMotion = reduceMotion, default = 0f)
+                    }
+                    ParamBlock("自动白平衡", if (cfg.rawAwb) "开" else "关", note = "灰世界估计 RGB 增益") {
+                        OptionChips(listOf("关", "开"), if (cfg.rawAwb) 1 else 0) { i ->
+                            onChange(cfg.copy(rawAwb = i == 1)); onCommit()
+                        }
+                    }
+                }
+
                 // ---------- 3 · 暗角 ----------
                 Section("暗角", "vignette", 3, 3 in open, ::toggle,
-                    trailing = { Dot(cfg.touched(4)) }) {
-                    ParamBlock("强度", "%+.0f".format(cfg.vignette), note = "＋压暗四角 / −提亮") {
+                    trailing = { Dot(cfg.touched(4)) },
+                    displayIndex = if (allParamsOnly) 5 + displayIndexOffset else 3) {
+                    ToneParamBlock("强度", "%+.0f".format(cfg.vignette), note = "＋压暗四角 / −提亮") {
                         TickerSlider(value = cfg.vignette, onValueChange = { onChange(cfg.copy(vignette = it)) },
                             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
                             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
                     }
-                    ParamBlock("中点", "%.0f".format(cfg.vignetteMid), note = "越大，暗角越靠边") {
+                    ToneParamBlock("中点", "%.0f".format(cfg.vignetteMid), note = "越大，暗角越靠边") {
                         TickerSlider(value = cfg.vignetteMid,
                             onValueChange = { onChange(cfg.copy(vignetteMid = it)) },
                             onValueChangeFinished = onCommit, valueRange = 5f..95f, snapStep = 1f,
@@ -411,14 +502,45 @@ fun ToneTab(
                     }
                 }
 
+                // ---------- 7 · 开源实验室（r171.9.100）----------
+                // 与「更多 → 开源组件」、引擎二「调校 → 开源」共用同一套控件与状态，
+                // 每一条开关、选项、滑块都对应真实计算并即时联动预览与导出。
+                if (ossState != null && onOssState != null) {
+                    val ossActive = ossState.oklab || ossState.bird ||
+                        ossState.illuminant != "none" || ossState.shitsukan ||
+                        fotuCfg?.diffusionFamily == "shitsukan" ||
+                        ossState.paperEnabled || ossState.spectralImport ||
+                        ossState.fontMode != OssPrefs.FONT_DEFAULT ||
+                        ossState.depthModel != OssPrefs.DEPTH_MIDAS
+                    Section("开源实验室", "oss lab", 7, 7 in open, ::toggle,
+                        trailing = { Dot(ossActive) },
+                        displayIndex = if (allParamsOnly) 6 + displayIndexOffset else 7) {
+                        OssPanelBlocks(
+                            st = ossState,
+                            onState = onOssState,
+                            fotuCfg = fotuCfg,
+                            onFotuCfg = onFotuCfg,
+                            onApplyPaper = { p -> onApplyOssPaper?.invoke(p) },
+                            onJumpToFoto = onJumpToFoto,
+                            status = status,
+                            modifier = Modifier.padding(horizontal = Dv.Space.gutter),
+                            compact = true,
+                            libraryRev = libraryRev,
+                            onLibraryChange = onLibraryChange,
+                            onDepthBokehRefresh = onDepthBokehRefresh,
+                        )
+                    }
+                }
+
                 Spacer(Modifier.height(18.dp))
             }
+            } // Box(clipToBounds)
         }
     }
 }
 
 /** 曲线区下面那行字：拖动时报输入/输出码值，平时报操作方式。单行，不再换行。 */
-private fun curveHint(points: List<Float>): String =
+fun curveHint(points: List<Float>): String =
     if (Layer2.isLinear(points))
         "点按加点 · 拖动改形 · 拖出删除 · 双击复位"
     else
@@ -482,7 +604,7 @@ private fun Chevron(down: Boolean, reduceMotion: Boolean) {
  * 两个检测器叠在同一个 Canvas 上会互相吃掉 down 事件，加点和拖点只能二选一。
  */
 @Composable
-private fun CurveEditor(
+fun CurveEditor(
     points: List<Float>,
     hist: Layer2.Hist?,
     chan: Int,
@@ -540,9 +662,10 @@ private fun CurveEditor(
 
     Box(
         Modifier.fillMaxWidth().height(height)
-            // [r122] 直方图容器改成凹槽：r121 是"白 3.5% 填充 + 白 70% 描边"，
-            // 在米白面板上既看不见底、也看不见边，整块直方图像是画在空气里。
-            .glassWell(radius = Dv.rCard, fill = Color.Black.copy(alpha = 0.05f), depth = 0.08f)
+            // [v2.9 §2.6] 曲线画布：1dp track 边、4dp 圆角、平底，无投影
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (DvTheme.night.value) Color.Transparent else Color(0xFFEFE9E2).copy(alpha = 0.5f))
+            .border(1.dp, Dv.track.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
             .onSizeChanged { box = it },
     ) {
         Canvas(
@@ -580,8 +703,8 @@ private fun CurveEditor(
                             (down.position - lastTapPos).getDistance() < 42f
                         lastTapMs = now
                         lastTapPos = down.position
-                        down.consume()
                         if (isDouble) {
+                            down.consume()
                             // 双击：这一条通道回到线性。等手指松开再走，避免顺手又加一个点
                             while (true) {
                                 val e = awaitPointerEvent()
@@ -594,7 +717,31 @@ private fun CurveEditor(
                             return@awaitEachGesture
                         }
 
+                        // [第 11 轮] 非控制点按下时先判方向：竖向滑动交还父级 verticalScroll，
+                        // 否则曲线画布会吃掉整页滚动，04–09 组永远滚不到；轻点仍照常加点。
                         var i = nearest(down.position)
+                        if (i < 0) {
+                            var handed = false
+                            var released = false
+                            while (true) {
+                                val e = awaitPointerEvent()
+                                val ch = e.changes.firstOrNull { it.id == down.id }
+                                if (ch == null || !ch.pressed) { released = true; break }
+                                val dx = abs(ch.position.x - down.position.x)
+                                val dy = abs(ch.position.y - down.position.y)
+                                if (dy > 14f && dy > dx * 1.3f) { handed = true; break }
+                                if (dx > 14f || dy > 14f) break
+                            }
+                            if (handed) {
+                                while (true) {
+                                    val e = awaitPointerEvent()
+                                    if (e.changes.all { !it.pressed }) break
+                                }
+                                return@awaitEachGesture
+                            }
+                            if (released) return@awaitEachGesture
+                        }
+                        down.consume()
                         val ins = if (i < 0)
                             Layer2.insertPoint(pts, ux(down.position.x), uy(down.position.y)) else null
                         if (i < 0 && ins == null) {
@@ -712,9 +859,14 @@ private fun CurveEditor(
                 if (active) drawCircle(tint.copy(alpha = 0.22f), radius = 12f, center = Offset(cx, cy))
                 drawCircle(Dv.root, radius = if (active) 7f else 5f, center = Offset(cx, cy))
                 // 端点是黑场 / 白场：实心方块，和中间点（圆）区分开
+                // [r171.9.90] 端点从 6.8px 提到 8.8px（拖动 10px），并加一层
+                // Dv.root 暗底：真机上原端点只有约 2.3dp，静置时看不出可拖。
                 if (end) {
-                    drawRect(tint, topLeft = Offset(cx - 3.4f, cy - 3.4f),
-                        size = androidx.compose.ui.geometry.Size(6.8f, 6.8f))
+                    val half = if (active) 5f else 4.4f
+                    drawRect(Dv.root, topLeft = Offset(cx - half - 1.2f, cy - half - 1.2f),
+                        size = androidx.compose.ui.geometry.Size((half + 1.2f) * 2f, (half + 1.2f) * 2f))
+                    drawRect(tint, topLeft = Offset(cx - half, cy - half),
+                        size = androidx.compose.ui.geometry.Size(half * 2f, half * 2f))
                 } else {
                     drawCircle(tint, radius = if (active) 4.6f else 3.4f, center = Offset(cx, cy))
                 }
@@ -797,30 +949,28 @@ private fun ColorBalance(
     Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("色彩平衡", color = Dv.label2, fontSize = 13.sp, letterSpacing = 0.4.sp)
         Spacer(Modifier.width(10.dp))
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-            DvChip("阴影", zone == 0, { zone = 0 }, size = 10)
-            DvChip("中间调", zone == 1, { zone = 1 }, size = 10)
-            DvChip("高光", zone == 2, { zone = 2 }, size = 10)
-        }
+        DvChipGroup(listOf("阴影", "中间调", "高光"), zone,
+            { zone = it }, modifier = Modifier.weight(1f))
     }
     // 当前档的三项是否动过 —— 用一行极小的字说明，比给每个 chip 加角标干净
     val zoneDirty = abs(hue) + abs(sat) + abs(lum) > 0.01f
     if (zoneDirty) {
-        Text("这一档已调整", color = Dv.accent.copy(alpha = 0.7f), fontSize = 11.sp,
-            modifier = Modifier.padding(start = 2.dp, top = 1.dp))
+        Box(Modifier.alpha(0.7f).padding(start = 2.dp, top = 1.dp)) {
+            DotHintText("这一档已调整")
+        }
     }
     Spacer(Modifier.height(2.dp))
-    ParamBlock("色相", "%+.0f".format(hue), note = "绕灰轴旋转") {
+    ToneParamBlock("色相", "%+.0f".format(hue), note = "绕灰轴旋转") {
         TickerSlider(value = hue, onValueChange = { onChange(put(h = it)) },
             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
     }
-    ParamBlock("饱和", "%+.0f".format(sat)) {
+    ToneParamBlock("饱和", "%+.0f".format(sat)) {
         TickerSlider(value = sat, onValueChange = { onChange(put(s = it)) },
             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
     }
-    ParamBlock("明度", "%+.0f".format(lum)) {
+    ToneParamBlock("明度", "%+.0f".format(lum)) {
         TickerSlider(value = lum, onValueChange = { onChange(put(lu = it)) },
             onValueChangeFinished = onCommit, valueRange = -100f..100f, snapStep = 1f,
             majorStep = 25f, reduceMotion = reduceMotion, default = 0f)
@@ -832,5 +982,86 @@ private fun ColorBalance(
 private fun Dot(active: Boolean) {
     Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
         if (active) Box(Modifier.size(5.dp).clip(CircleShape).background(Dv.accent))
+    }
+}
+
+/** [第 34 轮] 与 Panels.kt ChipScroller 同构的自动换行选项芯片，用于离散枚举项。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OptionChips(items: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    FlowRow(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items.forEachIndexed { i, label ->
+            DvChip(label, i == selected, { onSelect(i) }, size = 11)
+        }
+    }
+}
+
+/** 橙色提示字专用 9×7 点阵（与读数同 2.8dp 列距 / 4dp 行距 / 28dp 高）。 */
+private val DOT_HINT_HAN = mapOf(
+    '这' to listOf("001000000", "011111110", "000010000", "000111110", "001000100", "010001000", "100000111"),
+    '一' to listOf("000000000", "000000000", "000000000", "111111111", "000000000", "000000000", "000000000"),
+    '档' to listOf("001010010", "010111111", "111010010", "001111110", "001010010", "001111111", "001000000"),
+    '已' to listOf("011111100", "100000010", "100000010", "011111110", "100000010", "100000010", "011111100"),
+    '调' to listOf("000111111", "010000010", "010111111", "010010010", "010111111", "010000010", "000111111"),
+    '整' to listOf("001010100", "111111111", "001010100", "011111110", "010010010", "011111110", "000000000"),
+)
+
+@Composable
+fun DotHintText(text: String, modifier: Modifier = Modifier) {
+    val night = DvTheme.night.value
+    Row(modifier.wrapContentWidth(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+        text.forEach { ch -> DOT_HINT_HAN[ch]?.let { DotMatrixGlyph(it, 9, night) } }
+    }
+}
+
+@Composable
+private fun DotMatrixGlyph(rows: List<String>, cols: Int, night: Boolean) {
+    val ink = if (night) Color(0xFFFFB25E) else Color(0xFFC05820)
+    Canvas(Modifier.size((2.8f * cols).dp, 28.dp)) {
+        val cw = size.width / cols
+        val chh = size.height / 7f
+        for (r in 0..6) {
+            for (c in 0 until cols) {
+                if (rows[r][c] == '1') {
+                    val p = Offset(c * cw + cw / 2f, r * chh + chh / 2f)
+                    drawCircle(ink.copy(alpha = 0.22f), radius = cw * 0.48f, center = p)
+                    drawCircle(ink, radius = cw * 0.30f, center = p)
+                }
+            }
+        }
+    }
+}
+
+/** 数值读数专用 [ParamBlock]：几何与 [ParamBlock] 完全一致，仅右侧读数换成点阵数字。 */
+@Composable
+fun ToneParamBlock(title: String, value: String, note: String? = null,
+                   content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = Dv.Space.gutter, end = Dv.Space.gutter),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, color = Dv.label1, fontSize = 14.sp, letterSpacing = 0.sp)
+            if (note != null) {
+                Spacer(Modifier.width(8.dp))
+                Text(note, color = Dv.label3, fontSize = 11.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            Spacer(Modifier.width(8.dp))
+            DotReadout(value)
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)) { content() }
+        Spacer(Modifier.height(4.dp))
+        Box(
+            Modifier.fillMaxWidth().padding(horizontal = Dv.Space.gutter)
+                .height(1.dp).background(Dv.track.copy(alpha = 0.35f))
+        )
     }
 }

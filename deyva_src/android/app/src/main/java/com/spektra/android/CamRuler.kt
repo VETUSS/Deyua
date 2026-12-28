@@ -1,6 +1,7 @@
 package com.spektra.android
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -14,9 +15,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -29,10 +34,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -78,10 +85,35 @@ fun CamRuler(
     // 每走一格手势就被取消重建 —— 手指还按着却拖不动第二格。
     // 这里用 rememberUpdatedState 取初始值，再由手势自己维护游标。
     val liveIndex by rememberUpdatedState(index)
+    val scope = rememberCoroutineScope()
+
+    // [r171.9.89] 刻度连续滑动：原先 index 一变整条刻度线原地重画，指针钉在
+    // 中心，读起来像"数字换了"而不是"尺子在走"。现在拖动时刻度按手指位移
+    // 连续跟手，松手后弹簧吸到最近一档；大读数同步滚动，指针跨档轻脉冲。
+    val pos = remember(values) { Animatable(index.coerceIn(0, values.lastIndex).toFloat()) }
+    var dragging by remember { mutableStateOf(false) }
+    var dragPos by remember { mutableFloatStateOf(index.coerceIn(0, values.lastIndex).toFloat()) }
+    val pulse = remember { Animatable(1f) }
+    var prevIndex by remember { mutableIntStateOf(index) }
+    var first by remember { mutableStateOf(true) }
+    val rollUp = index >= prevIndex
+
+    LaunchedEffect(index) {
+        val target = index.coerceIn(0, values.lastIndex).toFloat()
+        prevIndex = index
+        if (!first) {
+            pulse.snapTo(1.45f)
+            launch { pulse.animateTo(1f, Motion.settle()) }
+        }
+        first = false
+        if (!dragging && abs(pos.value - target) > 0.01f) {
+            pos.animateTo(target, Motion.settle())
+        }
+    }
 
     val cur = values.getOrElse(index) { values.first() }
     val valueColor by animateColorAsState(
-        if (autoActive) Dv.accent else Dv.label1, label = "rulerValue"
+        if (autoActive) Dv.accentText else Dv.label1, Motion.fade(), label = "rulerValue"
     )
 
     Column(
@@ -108,13 +140,16 @@ fun CamRuler(
             }
         }
 
-        // ---- 大数值 ----
-        Text(
+        // ---- 大数值：与全局读数同语言，换档时沿滚动方向滑入 ----
+        RollingText(
             label(cur),
-            color = valueColor,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Light,
-            textAlign = TextAlign.Center,
+            up = rollUp,
+            style = TextStyle(
+                color = valueColor,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Light,
+                textAlign = TextAlign.Center,
+            ),
             modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
         )
 
@@ -127,26 +162,39 @@ fun CamRuler(
                 .pointerInput(values) {
                     // 游标只在拖动开始时取一次，之后由手势自己推进 —— 这样手指不抬起来
                     // 就能连续走很多格
-                    var cur = liveIndex
+                    var stepIndex = liveIndex
+                    val settleDrag = {
+                        dragging = false
+                        acc = 0f
+                        scope.launch {
+                            pos.snapTo(dragPos)
+                            pos.animateTo(liveIndex.toFloat(), Motion.settle())
+                        }
+                    }
                     detectHorizontalDragGestures(
-                        onDragStart = { acc = 0f; cur = liveIndex },
-                        onDragEnd = { acc = 0f },
+                        onDragStart = {
+                            acc = 0f; stepIndex = liveIndex
+                            dragging = true; dragPos = stepIndex.toFloat()
+                        },
+                        onDragEnd = { settleDrag() },
+                        onDragCancel = { settleDrag() },
                     ) { change, dx ->
                         change.consume()
                         acc += dx
                         val step = itemW.toPx()
-                        while (acc <= -step * 0.5f && cur < values.size - 1) {
+                        while (acc <= -step * 0.5f && stepIndex < values.size - 1) {
                             acc += step
-                            cur += 1
-                            onSelect(values[cur])
+                            stepIndex += 1
+                            onSelect(values[stepIndex])
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
-                        while (acc >= step * 0.5f && cur > 0) {
+                        while (acc >= step * 0.5f && stepIndex > 0) {
                             acc -= step
-                            cur -= 1
-                            onSelect(values[cur])
+                            stepIndex -= 1
+                            onSelect(values[stepIndex])
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
+                        dragPos = (stepIndex + acc / step).coerceIn(0f, (values.size - 1).toFloat())
                     }
                 }
         ) {
@@ -154,18 +202,22 @@ fun CamRuler(
                 val cx = size.width / 2f
                 val step = itemW.toPx()
                 val baseY = size.height - 4.dp.toPx()
-                // 最多画到屏幕外一格半，足够填满
-                val span = (cx / step).roundToInt() + 1
+                // 刻度按连续位置整体平移：手指每动一点，整条尺跟着走，而不是原地重画。
+                val center = if (dragging) dragPos else pos.value
+                val base = center.roundToInt()
+                val frac = center - base
+                // 多留一格覆盖 frac 带来的半格位移
+                val span = (cx / step).roundToInt() + 2
                 for (offset in -span..span) {
-                    val i = index + offset
+                    val i = base + offset
                     if (i !in values.indices) continue
-                    val x = cx + offset * step
+                    val x = cx + (offset - frac) * step
                     // 主档：整数档（每 3 格一次，对应 1 整档），画长线；其余短线
                     val major = i % 3 == 0
                     val h = if (major) 18.dp.toPx() else 9.dp.toPx()
                     // 越靠边越淡，暗示可以继续滚
-                    val dist = abs(offset).toFloat()
-                    val a = (1f - dist / (span + 1)).coerceIn(0.12f, 1f)
+                    val dist = abs(x - cx) / (cx + step)
+                    val a = (1f - dist).coerceIn(0.12f, 1f)
                     val col = if (i == index) Dv.label1 else Dv.label3.copy(alpha = a * 0.85f)
                     drawLine(
                         color = col,
@@ -174,20 +226,26 @@ fun CamRuler(
                         strokeWidth = if (i == index) 2.2.dp.toPx() else 1.dp.toPx(),
                         cap = StrokeCap.Round,
                     )
-                    // 主档下标一个数字
-                    if (major && i != index) {
-                        // 这里不画文字（Canvas 里画文字要额外测量，刻度线的疏密已足够表达档距）
-                    }
                 }
-                // 中心指针：琥珀色小三角 + 竖线
+                // [r171.9.93] 中心指针重塑为车削滚花金属游标 + 琥珀基准线 + 导轨亮沿
+                val p = pulse.value * (if (dragging) 1.25f else 1f)
+                drawLine(
+                    Mate.railLip.copy(alpha = 0.35f),
+                    Offset(0f, baseY + 1.dp.toPx()), Offset(size.width, baseY + 1.dp.toPx()),
+                    strokeWidth = 1.dp.toPx(),
+                )
                 drawLine(
                     color = Dv.accent,
                     start = Offset(cx, baseY + 1.dp.toPx()),
-                    end = Offset(cx, baseY - 22.dp.toPx()),
-                    strokeWidth = 2.dp.toPx(),
+                    end = Offset(cx, baseY - (22f + (p - 1f) * 24f).dp.toPx()),
+                    strokeWidth = 1.6.dp.toPx() * (0.72f + 0.28f * p),
                     cap = StrokeCap.Round,
                 )
-                drawCircle(Dv.accent, radius = 2.6.dp.toPx(), center = Offset(cx, baseY - 23.dp.toPx()))
+                drawKnurledThumb(
+                    cx = cx, cy = baseY - 11.dp.toPx(),
+                    width = 8.dp.toPx() * p, height = 16.dp.toPx() * p,
+                    dragging = dragging, glow = if (dragging) 0.55f else 0f,
+                )
                 // 两侧渐隐遮罩
                 drawRect(
                     brush = Brush.horizontalGradient(
@@ -217,13 +275,18 @@ fun CamRuler(
 
 @Composable
 private fun AutoChip(active: Boolean, onClick: () -> Unit) {
-    val bg = if (active) Dv.accentDim else Color.Transparent
-    val fg = if (active) Dv.accent else Dv.label3
+    val bg by animateColorAsState(
+        if (active) Dv.accentDim else Color.Transparent, Motion.fade(), label = "autoBg")
+    val fg by animateColorAsState(
+        if (active) Dv.accentText else Dv.label3, Motion.fade(), label = "autoFg")
+    var pressed by remember { mutableStateOf(false) }
     Box(
         Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(bg)
-            .iosTap(haptic = true, pressDim = 0.5f, onClick = onClick)
+            .then(if (active) Modifier.instrumentSurface(6.dp, base = Dv.accentDim,
+                pressed = pressed, rim = Dv.accent.copy(alpha = 0.35f))
+                  else Modifier.clip(RoundedCornerShape(6.dp)).background(bg))
+            .iosTap(haptic = true, pressDim = 0.5f,
+                onPressedChange = { pressed = it }, onClick = onClick)
             .padding(horizontal = 7.dp, vertical = 2.dp)
     ) {
         Text("AUTO", color = fg, fontSize = 9.sp, fontWeight = FontWeight.Bold)
