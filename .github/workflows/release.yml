@@ -39,21 +39,28 @@ jobs:
           ref: rel-asset-${{ github.ref_name }}
           path: assets
 
-      # 超过 GitHub 100MB 单文件上限的 APK，以 .apk.partNNN 分片推到素材分支；
+      # 超过 GitHub 100MB 单文件上限的 APK / 可选 Base 模型包以 *.partNNN 分片推到素材分支；
       # 无分片时此步直接跳过，保持与旧发版流程完全兼容。
       - name: Assemble package
         run: |
           set -euo pipefail
           shopt -s nullglob
           parts=(assets/*.apk.part*)
-          if [ ${#parts[@]} -eq 0 ]; then
-            exit 0
+          if [ ${#parts[@]} -gt 0 ]; then
+            IFS=$'\n' sorted=($(sort -V <<<"${parts[*]}"))
+            target="assets/Deyva-${TAG}.apk"
+            cat "${sorted[@]}" > "$target"
+            rm -f "${sorted[@]}"
+            echo "Assembled $target from ${#sorted[@]} parts"
           fi
-          IFS=$'\n' sorted=($(sort -V <<<"${parts[*]}"))
-          target="assets/Deyva-${TAG}.apk"
-          cat "${sorted[@]}" > "$target"
-          rm -f "${sorted[@]}"
-          echo "Assembled $target from ${#sorted[@]} parts"
+          parts=(assets/*.tflite.part*)
+          if [ ${#parts[@]} -gt 0 ]; then
+            IFS=$'\n' sorted=($(sort -V <<<"${parts[*]}"))
+            target="assets/depth_anything_v2_base.tflite"
+            cat "${sorted[@]}" > "$target"
+            rm -f "${sorted[@]}"
+            echo "Assembled $target from ${#sorted[@]} parts"
+          fi
 
       - name: Inspect package
         id: pkg
@@ -76,6 +83,12 @@ jobs:
             echo "- SHA-256：\`$sha\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "apk=$apk" >> "$GITHUB_OUTPUT"
+          models=(assets/depth_anything_v2_base.tflite)
+          if [ ${#models[@]} -eq 1 ]; then
+            msha=$(sha256sum "${models[0]}" | cut -d' ' -f1)
+            echo "- 可选模型包：depth_anything_v2_base.tflite（$msha）" >> "$GITHUB_STEP_SUMMARY"
+            echo "model=${models[0]}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish
         run: |
@@ -84,6 +97,10 @@ jobs:
             notes=(--notes-file assets/release-notes.md)
           else
             notes=(--notes "Deyva $TAG")
+          fi
+          upload=("${{ steps.pkg.outputs.apk }}")
+          if [ -n "${{ steps.pkg.outputs.model }}" ]; then
+            upload+=("${{ steps.pkg.outputs.model }}")
           fi
           log=/tmp/publish.log
           if (
@@ -95,10 +112,10 @@ jobs:
               # 也不会顺带发布它 —— 少这一个开关，工作流"成功"了但线上什么都没有。
               gh release edit "$TAG" --repo "$REPO" --title "Deyva $TAG" \
                 "${notes[@]}" --draft=false --latest
-              gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" --clobber
+              gh release upload "$TAG" "${upload[@]}" --repo "$REPO" --clobber
             else
               echo RELEASE_MISSING
-              gh release create "$TAG" "${{ steps.pkg.outputs.apk }}" --repo "$REPO" \
+              gh release create "$TAG" "${upload[@]}" --repo "$REPO" \
                 --title "Deyva $TAG" "${notes[@]}" --verify-tag --latest
             fi
           ) >"$log" 2>&1; then
