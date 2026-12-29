@@ -45,6 +45,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+/** 深度分析进度共享态：舞台不显示，只挂在「01 · 深度估计」的模型选择下方。 */
+object DepthProgressUi {
+    var busy by mutableStateOf(false)
+    var progress by mutableStateOf(0f)
+}
+
 /**
  * 开源组件控制面板共享块（r171.9.100）。
  *
@@ -99,8 +105,7 @@ fun OssPanelBlocks(
     fun syncRuntime(next: OssState) {
         OssFont.mode.value = next.fontMode
         FotoFilmDiffusion.shitsukanAllowed = next.shitsukan
-        DepthBokehProcessor.preferredModel = if (next.depthModel == OssPrefs.DEPTH_ANYTHING_V2)
-            DepthEstimator.MODEL_DEPTH_ANYTHING_V2 else DepthEstimator.MODEL_MIDAS
+        DepthBokehProcessor.preferredModel = OssPrefs.depthModelAsset(next.depthModel)
         // 关闭开源总开关时，若引擎二当前正选着 Shitsukan 柔光，自动退回「关闭」，
         // 避免下拉框停在一个已被禁用且不再计算的选项上。
         if (!next.shitsukan && fotuCfg?.diffusionFamily == "shitsukan") {
@@ -164,30 +169,51 @@ fun OssPanelBlocks(
 
     Column(modifier) {
         // ============================================================ 01 深度估计
-        OssSection("01 · 深度估计", "MiDaS + Depth Anything V2 Small · Apache-2.0", compact) {
+        OssSection("01 · 深度估计", "MiDaS + Depth Anything V2 Small / Base · Apache-2.0 / CC-BY-NC-4.0", compact) {
             OssText("模型选择", Dv.label1, 14.sp, FontWeight.Medium)
-            OssText("两款模型均已内置随包，无需联网；切换后深度缓存分开，虚化立即按新模型重算。", Dv.label3, 11.sp)
+            OssText("三款模型均已内置随包，无需联网；Base 精度更高但 CPU 单张需数十秒，仅自用。切换后深度缓存分开，虚化立即按新模型重算。", Dv.label3, 11.sp)
             Spacer(Modifier.height(8.dp))
             OssChips(
-                listOf("MiDaS（17 MB）" to OssPrefs.DEPTH_MIDAS, "Depth Anything V2（99 MB）" to OssPrefs.DEPTH_ANYTHING_V2),
+                listOf(
+                    "MiDaS（17 MB）" to OssPrefs.DEPTH_MIDAS,
+                    "V2 Small（99 MB）" to OssPrefs.DEPTH_ANYTHING_V2,
+                    "V2 Base（371 MB）" to OssPrefs.DEPTH_ANYTHING_V2_BASE,
+                ),
                 st.depthModel,
             ) { v ->
-                depthStatus = "切换中…"
+                depthStatus = "切换中…（${OssPrefs.depthModelAsset(v).let { DepthBokehProcessor.modelLabel(it) }}）"
                 set { it.copy(depthModel = v) }
                 scope.launch(Dispatchers.IO) {
                     DepthBokehProcessor.warmup(ctx.applicationContext)
                     val s = DepthBokehProcessor.modelStatus()
-                    withContext(Dispatchers.Main) { depthStatus = s }
+                    withContext(Dispatchers.Main) {
+                        depthStatus = s
+                        onDepthBokehRefresh?.invoke()
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
-            OssText("运行态：$depthStatus", Dv.label3, 11.sp)
+            val baseMissing = st.depthModel == OssPrefs.DEPTH_ANYTHING_V2_BASE &&
+                !BaseModelStore.isReady(ctx)
+            OssText(
+                if (baseMissing) "运行态：未导入 Base 模型包 · 请在「关于」中导入（371 MB）"
+                else "运行态：$depthStatus",
+                if (baseMissing || !depthStatus.startsWith("就绪")) Dv.accentText else Dv.label3, 11.sp
+            )
+            // 常驻分析进度条：紧贴模型选择与「启用照片深度虚化」之间，
+            // 不随加载状态切换显隐，避免布局上下跳动；也不占舞台画面。
+            Spacer(Modifier.height(6.dp))
+            DeyvaNixieProgress(DepthProgressUi.progress)
+            Spacer(Modifier.height(8.dp))
+            OssRow(
+                "启用照片深度虚化",
+                "用所选深度模型对当前照片做光学虚化；与点选对焦相互独立",
+                st.depthBokeh,
+            ) { v -> set { it.copy(depthBokeh = v) } }
             Spacer(Modifier.height(6.dp))
             OssAction("立即加载并检查模型") {
                 depthStatus = "加载中…（${DepthBokehProcessor.modelLabel(
-                    if (st.depthModel == OssPrefs.DEPTH_ANYTHING_V2)
-                        com.hinnka.mycamera.ml.DepthEstimator.MODEL_DEPTH_ANYTHING_V2
-                    else com.hinnka.mycamera.ml.DepthEstimator.MODEL_MIDAS
+                    OssPrefs.depthModelAsset(st.depthModel)
                 )}，首次需数秒）"
                 scope.launch(Dispatchers.IO) {
                     DepthBokehProcessor.warmup(ctx.applicationContext)
@@ -196,11 +222,6 @@ fun OssPanelBlocks(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            OssRow(
-                "照片深度虚化",
-                "用所选深度模型对当前照片做光学虚化，预览与导出一致",
-                st.depthBokeh,
-            ) { v -> set { it.copy(depthBokeh = v) } }
             if (st.depthBokeh) {
                 OssRow(
                     "点选对焦",
@@ -454,6 +475,7 @@ fun OssPanelBlocks(
             OssSection("09 · 许可与署名", "全部随包附带，详见 assets/notices/", compact) {
                 listOf(
                     "Depth Anything V2 Small — Apache-2.0",
+                    "Depth Anything V2 Base — CC BY-NC 4.0（仅非商业自用）",
                     "Shitsukan Diffusion Kit 1.0.2 — MIT",
                     "BirdColorBase — MIT",
                     "Oklab — MIT / Public Domain",

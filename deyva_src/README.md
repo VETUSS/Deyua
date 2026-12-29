@@ -11,14 +11,20 @@ Android 端的胶片模拟冲洗应用。导入一张照片，选择胶片与相
 
 安装包发布在 [Releases](https://github.com/VETUSS/Deyua/releases) 页面。最新版本：
 
-**[Deyva v0.8.354-r171.9.15](https://github.com/VETUSS/Deyua/releases/download/v0.8.354-r171.9.15/Deyva-v0.8.354-r171.9.15.apk)** ·
-38,081,618 字节 · Android 7.0+ · arm64-v8a · `com.spektra.android`
+**[Deyva v0.8.427-r171.9.108](https://github.com/VETUSS/Deyua/releases/download/v0.8.427-r171.9.108/Deyva-v0.8.427-r171.9.108.apk)** ·
+299,567,019 字节 · Android 7.0+ · arm64-v8a · `com.spektra.android`
 
 侧载安装，需允许「安装未知来源应用」。下载后可核对完整性：
 
 ```
-SHA-256  b8102f55a0581ec057aa2ad57dd5cebd1b43e8803c39476417e979a989a659ac
+SHA-256  830dfd1e4aae8b48ac75250b973364255670c93f3df8146e0dba528d8d26b707
 ```
+
+开源实验室的「V2 Base」深度模型以独立包分发，不随主包安装。需要时从同一
+Release 下载 [depth_anything_v2_base.tflite](https://github.com/VETUSS/Deyua/releases/download/v0.8.427-r171.9.108/depth_anything_v2_base.tflite)
+（388,825,580 字节，SHA-256 `7e34a1fc6f516919e8b0e2fd5759e8197ad5e842437fe2518c60e245b980233b`），
+在应用内「关于 → 导入 Base 深度模型包」中选择该文件导入；覆盖升级不会丢失已导入的模型。
+MiDaS 与 Depth Anything V2 Small 仍内置在主包中，开箱即用。
 
 从 r61 升级可直接覆盖安装（签名未变）；更旧的包需要先卸载。
 
@@ -32,6 +38,7 @@ SHA-256  b8102f55a0581ec057aa2ad57dd5cebd1b43e8803c39476417e979a989a659ac
 |---|---|
 | 应用与引擎 | **GPL-3.0-or-later** |
 | 胶片与相纸 profile、打印 LUT | **CC BY-SA 4.0** |
+| 可选 Depth Anything V2 Base 模型包 | **CC BY-NC 4.0**（非商业，仅自用） |
 
 本仓库即 GPL-3.0 第 6 条所称的对应源码：任何经官方渠道分发的安装包，其完整
 可构建源码都在这里。许可证全文见 [LICENSE](LICENSE) 与

@@ -46,36 +46,90 @@ class DepthBokehProcessor(context: Context) {
         }
 
         /** 供「开源组件」页显示当前深度模型的实际加载状态与推理后端。 */
-        fun modelStatus(): String {
-            if (loading) return "加载中…（${modelLabel(preferredModel)}）"
-            val e = active ?: return "未加载 · 内置 MiDaS / DA-V2 均已随包，点下方按钮预加载"
-            return if (e.modelReady) "就绪 · ${e.delegateName} · ${e.shapeInfo}"
-            else "加载失败 · ${e.lastError ?: "未知原因"}"
+        @Volatile
+        private var loadError: String? = null
+        /** 深度图只与照片内容和模型有关，与焦点/光圈无关：同图改焦点直接复用，跳过 Base 数十秒推理。 */
+        @Volatile
+        private var cachedDepthKey: String? = null
+        @Volatile
+        private var cachedDepthMap: Bitmap? = null
+
+        fun clearDepthCache() {
+            cachedDepthKey = null
+            cachedDepthMap = null
         }
 
-        fun modelLabel(asset: String): String =
-            if (asset == DepthEstimator.MODEL_DEPTH_ANYTHING_V2) "Depth Anything V2 Small · 99 MB"
-            else "MiDaS · 17 MB"
+        fun modelStatus(): String {
+            if (loading) return "加载中…（${modelLabel(preferredModel)}）"
+            val e = active
+            if (e == null) return "未就绪 · 点「立即加载并检查模型」预加载 ${modelLabel(preferredModel)}"
+            if (activeModel != preferredModel) {
+                val why = loadError?.let { "（$it）" } ?: ""
+                return "未就绪 · 当前 ${modelLabel(activeModel)}，目标 ${modelLabel(preferredModel)}$why"
+            }
+            return if (e.modelReady) "就绪 · ${modelLabel(activeModel)} · ${e.delegateName} · ${e.shapeInfo}"
+            else "加载失败 · ${modelLabel(activeModel)} · ${e.lastError ?: loadError ?: "未知原因"}"
+        }
+
+        fun modelLabel(asset: String): String = when (asset) {
+            DepthEstimator.MODEL_DEPTH_ANYTHING_V2 -> "Depth Anything V2 Small · 99 MB"
+            DepthEstimator.MODEL_DEPTH_ANYTHING_V2_BASE -> "Depth Anything V2 Base · 371 MB"
+            else -> "MiDaS · 17 MB"
+        }
 
         /** 在后台线程预先初始化所选模型并把结果回显到「开源组件」页。 */
         fun warmup(context: Context? = null) {
             if (context != null) appCtx = context.applicationContext
             val c = appCtx ?: return
             synchronized(modelLock) {
-                if (active != null && activeModel == preferredModel && active!!.modelReady) return@synchronized
+                // 锁内只取一次 preferredModel：UI 线程可能在锁外随时改写它，
+                // 之前"先写 activeModel 再构造"会让 activeModel 与实际加载的模型不一致。
+                val target = preferredModel
+                val cur = active
+                if (cur != null && activeModel == target && cur.modelReady) return@synchronized
                 loading = true
                 try {
-                    if (active == null || activeModel != preferredModel) {
-                        active?.close()
-                        activeModel = preferredModel
-                        active = DepthEstimator(c, preferredModel)
+                    // 先释放旧模型再加载新模型，避免 DA-V2 95 MB 与 MiDaS 两份 native 堆并存；
+                    // 推理路径同样持有 modelLock，绝不会 close 正在推理的 Interpreter。
+                    if (cur != null && activeModel != target) {
+                        clearDepthCache()
+                        active = null
+                        cur.close()
+                    }
+                    var next = active
+                    if (next == null) {
+                        next = DepthEstimator(c, target)
+                        active = next
+                        activeModel = target
+                    }
+                    if (!next.modelReady && target != DepthEstimator.MODEL_MIDAS) {
+                        // 目标模型加载失败时退回 MiDaS，不让深度虚化整体失效，但状态必须如实反映
+                        loadError = next.lastError ?: "目标模型初始化失败"
+                        PLog.w(TAG, "fallback to MiDaS because $target failed: ${next.lastError}")
+                        next.close()
+                        active = DepthEstimator(c, DepthEstimator.MODEL_MIDAS)
+                        activeModel = DepthEstimator.MODEL_MIDAS
+                    } else {
+                        loadError = if (next.modelReady) null else (next.lastError ?: "初始化失败")
                     }
                 } catch (t: Throwable) {
-                    PLog.e(TAG, "warmup failed: $preferredModel", t)
+                    loadError = t.message ?: "加载异常"
+                    PLog.e(TAG, "warmup failed: $target", t)
                 } finally {
                     loading = false
                 }
             }
+        }
+
+        /**
+         * 在 modelLock 保护下执行推理：切换模型、warmup、close 与推理严格互斥，
+         * 消除「推理中旧 Interpreter 被 close」导致的 native 闪退。
+         */
+        fun estimateLocked(bitmap: Bitmap): Bitmap? = synchronized(modelLock) {
+            // modelLock 可重入：确保推理时 active 一定是当前所选模型，
+            // 消除「切换模型后尚未 warmup 就点击对焦、用旧模型或空模型算」的问题。
+            if (active == null || activeModel != preferredModel) warmup()
+            active?.estimateDepth(bitmap)
         }
     }
 
@@ -87,14 +141,13 @@ class DepthBokehProcessor(context: Context) {
         appCtx = appContext
     }
 
-    /** 来自「开源组件」页的开关：MiDaS / Depth Anything V2 Small（Apache-2.0）。 */
-    private fun estimator(): DepthEstimator {
-        warmup()
-        return active ?: error("深度模型初始化失败：$preferredModel")
-    }
-
     private fun depthFile(photoId: String): File {
-        val tag = if (activeModel == DepthEstimator.MODEL_DEPTH_ANYTHING_V2) "dav2" else "midas"
+        // v2：r55 曾因 Base 重复归一化写入错误深度缓存，换 tag 强制重算
+        val tag = when (activeModel) {
+            DepthEstimator.MODEL_DEPTH_ANYTHING_V2 -> "dav2_v2"
+            DepthEstimator.MODEL_DEPTH_ANYTHING_V2_BASE -> "dav2b_v2"
+            else -> "midas_v2"
+        }
         return File(File(appContext.filesDir, "depthcache"), "${photoId}_$tag.png")
     }
 
@@ -113,6 +166,12 @@ class DepthBokehProcessor(context: Context) {
     ): Bitmap = mutex.withLock {
         if (aperture > 16.0f || aperture <= 0f) return@withLock originalImage
 
+        val inputForBokeh = ensureArgb8888(originalImage)
+        // 先确保 active 对齐所选模型，再用「模型 + 照片内容」作缓存键
+        synchronized(modelLock) {
+            if (active == null || activeModel != preferredModel) warmup()
+        }
+        val contentKey = contentKey(inputForBokeh, activeModel)
         var depthMap: Bitmap? = null
         var cacheFile: File? = null
         if (photoId != null) {
@@ -121,18 +180,24 @@ class DepthBokehProcessor(context: Context) {
                 depthMap = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
             }
         }
+        if (depthMap == null && cachedDepthKey == contentKey) depthMap = cachedDepthMap
 
-        val inputForBokeh = ensureArgb8888(originalImage)
         try {
         if (depthMap == null) {
-            depthMap = try { estimator().estimateDepth(inputForBokeh) } catch (t: Throwable) {
+            val started = System.currentTimeMillis()
+            depthMap = try { estimateLocked(inputForBokeh) } catch (t: Throwable) {
                 PLog.e(TAG, "depth estimate failed: ${t.javaClass.simpleName}"); null
             }
-            if (depthMap != null && cacheFile != null) {
-                runCatching {
-                    cacheFile.parentFile?.mkdirs()
-                    java.io.FileOutputStream(cacheFile).use { out ->
-                        depthMap!!.compress(Bitmap.CompressFormat.PNG, 100, out)
+            PLog.d(TAG, "depth inference ${modelLabel(activeModel)} cost=${System.currentTimeMillis() - started}ms")
+            if (depthMap != null) {
+                cachedDepthKey = contentKey
+                cachedDepthMap = depthMap
+                if (cacheFile != null) {
+                    runCatching {
+                        cacheFile.parentFile?.mkdirs()
+                        java.io.FileOutputStream(cacheFile).use { out ->
+                            depthMap!!.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
                     }
                 }
             }
@@ -160,6 +225,20 @@ class DepthBokehProcessor(context: Context) {
                 inputForBokeh.recycle()
             }
         }
+    }
+
+    /** 6×6 采样像素 + 尺寸 + 模型名构成内容签名；同图仅重算一次深度，焦点/光圈变化直接复用。 */
+    private fun contentKey(bmp: Bitmap, model: String): String {
+        val sb = StringBuilder("$model|${bmp.width}x${bmp.height}|")
+        val n = 6
+        for (gy in 0 until n) {
+            for (gx in 0 until n) {
+                val x = ((gx + 0.5f) / n * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+                val y = ((gy + 0.5f) / n * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+                sb.append(bmp.getPixel(x, y).ushr(8) and 0xFFFFFF).append(',')
+            }
+        }
+        return sb.toString()
     }
 
     private fun ensureArgb8888(bitmap: Bitmap): Bitmap {

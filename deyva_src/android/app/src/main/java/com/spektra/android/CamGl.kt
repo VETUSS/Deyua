@@ -93,6 +93,9 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
      */
     fun framesSeen(): Int = renderer.frames
 
+    /** 取景着色器是否就绪（诊断：区分"相机没出帧"与"着色器没编过"）。 */
+    fun shaderStatus(): String = renderer.shaderStatus()
+
     /** 抓当前取景帧（异步）。用于真实 Live Photo 的帧环形缓冲。 */
     fun capture(cb: (android.graphics.Bitmap?) -> Unit) {
         renderer.requestCapture(cb)
@@ -172,6 +175,15 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
         private var lutTex = 0
         private var lutReady = false
         private var pendingLut: ByteArray? = null
+        /** 3D LUT 着色器不可用时降级为无 LUT 取景；诊断用。 */
+        @Volatile var shaderFallback = false
+            private set
+
+        fun shaderStatus(): String = when {
+            prog == 0 -> "失败"
+            shaderFallback -> "降级无LUT"
+            else -> "OK"
+        }
 
         private var bufW = 1440
         private var bufH = 1080
@@ -433,6 +445,7 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             runCatching { tex?.release() }
             surface = null
             tex = null
+            lutReady = false
         }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -443,7 +456,25 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             runCatching { tex?.release() }
             surface = null
             tex = null
+            // EGL 上下文可能已经换过：旧的 GL 对象名全部作废，必须重新生成。
+            prog = 0
+            lutTex = 0
+            histFbo = 0
+            histTex = 0
+            lutReady = false
+            shaderFallback = false
             prog = buildProgram(VERT, FRAG)
+            if (prog == 0) {
+                // 某些 GPU 对 sampler3D / 扩展组合更严格：退回不带 3D LUT 的取景着色器，
+                // 保证"画面至少出得来"，只是关掉取景滤镜，绝不静默黑屏。
+                Diagnostics.log("cam", "取景器 LUT 着色器不可用，降级为无 LUT 取景")
+                shaderFallback = true
+                prog = buildProgram(VERT, FRAG_PLAIN)
+            }
+            if (prog == 0) {
+                Diagnostics.log("cam", "取景器着色器全部编译失败，取景不可用")
+                return
+            }
             uSrc = GLES30.glGetUniformLocation(prog, "uSrc")
             uLut = GLES30.glGetUniformLocation(prog, "uLut")
             uST = GLES30.glGetUniformLocation(prog, "uST")
@@ -501,6 +532,16 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
         }
 
         private fun uploadLut(lut: ByteArray) {
+            // 先清掉此前残留的 GL 错误，确保下面读到的 glError 确实来自 glTexImage3D
+            while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+            if (shaderFallback || lut.size != CamLut.BYTES) {
+                // 尺寸不符时绝不标记 lutReady：采样不完整 3D 纹理在部分 GPU 上会整帧发黑。
+                if (lut.size != CamLut.BYTES) {
+                    Diagnostics.log("cam", "LUT 字节数不符：${lut.size} != ${CamLut.BYTES}，跳过")
+                }
+                lutReady = false
+                return
+            }
             if (lutTex == 0) {
                 val ids = IntArray(1)
                 GLES30.glGenTextures(1, ids, 0)
@@ -519,7 +560,13 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
                 GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8, n, n, n, 0,
                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf
             )
-            lutReady = true
+            val err = GLES30.glGetError()
+            if (err != GLES30.GL_NO_ERROR) {
+                Diagnostics.log("cam", "3D LUT 上传失败：glError=$err")
+                lutReady = false
+            } else {
+                lutReady = true
+            }
         }
 
         override fun onDrawFrame(gl: GL10?) {
@@ -669,6 +716,7 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             }
 
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            checkGl("draw")
 
             histCb?.let { cb ->
                 histCb = null
@@ -678,6 +726,18 @@ class CamGl(ctx: Context) : GLSurfaceView(ctx) {
             captureCb?.let { cb ->
                 captureCb = null
                 cb(readBackBuffer())
+            }
+            checkGl("frameEnd")
+        }
+
+        private var glErrCount = 0
+        private fun checkGl(step: String) {
+            val e = GLES30.glGetError()
+            if (e != GLES30.GL_NO_ERROR) {
+                if (glErrCount < 4 || glErrCount % 120 == 0) {
+                    Diagnostics.log("cam", "GL 错误 $step：0x${e.toString(16)} 第${glErrCount + 1}次 prog=$prog lutReady=$lutReady")
+                }
+                glErrCount++
             }
         }
     }
@@ -709,6 +769,7 @@ void main() {
         const val FRAG = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
+precision highp sampler3D;
 
 uniform samplerExternalOES uSrc;
 uniform sampler3D uLut;
@@ -944,16 +1005,33 @@ void main() {
 }
 """
 
+        /** 无 3D LUT 的保底片元着色器：只去掉 sampler3D，其余胶片味链路与主版逐行一致。 */
+        private val FRAG_PLAIN = FRAG
+            .replace("precision highp sampler3D;\n", "")
+            .replace("uniform sampler3D uLut;\n", "")
+            .replace("texture(uLut, clamp(lit, 0.0, 1.0)).rgb", "lit")
+
         fun buildProgram(vs: String, fs: String): Int {
             val v = compile(GLES30.GL_VERTEX_SHADER, vs)
             val f = compile(GLES30.GL_FRAGMENT_SHADER, fs)
+            if (v == 0 || f == 0) {
+                if (v != 0) GLES30.glDeleteShader(v)
+                if (f != 0) GLES30.glDeleteShader(f)
+                return 0
+            }
             val p = GLES30.glCreateProgram()
             GLES30.glAttachShader(p, v)
             GLES30.glAttachShader(p, f)
             GLES30.glLinkProgram(p)
             val ok = IntArray(1)
             GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
-            if (ok[0] == 0) Diagnostics.log("cam", "取景器着色器链接失败：${GLES30.glGetProgramInfoLog(p)}")
+            if (ok[0] == 0) {
+                Diagnostics.log("cam", "取景器着色器链接失败：${GLES30.glGetProgramInfoLog(p)}")
+                GLES30.glDeleteProgram(p)
+                GLES30.glDeleteShader(v)
+                GLES30.glDeleteShader(f)
+                return 0
+            }
             GLES30.glDeleteShader(v)
             GLES30.glDeleteShader(f)
             return p
@@ -965,7 +1043,11 @@ void main() {
             GLES30.glCompileShader(s)
             val ok = IntArray(1)
             GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
-            if (ok[0] == 0) Diagnostics.log("cam", "取景器着色器编译失败：${GLES30.glGetShaderInfoLog(s)}")
+            if (ok[0] == 0) {
+                Diagnostics.log("cam", "取景器着色器编译失败：${GLES30.glGetShaderInfoLog(s)}")
+                GLES30.glDeleteShader(s)
+                return 0
+            }
             return s
         }
     }

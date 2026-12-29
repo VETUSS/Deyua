@@ -17,6 +17,7 @@ import org.tensorflow.lite.support.image.ops.ResizeOp
 import org.tensorflow.lite.support.tensorbuffer.TensorBuffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
 
 class DepthEstimator(
     context: Context,
@@ -25,6 +26,8 @@ class DepthEstimator(
     private var interpreter: Interpreter? = null
     private var gpuDelegate: GpuDelegate? = null
     private var nnApiDelegate: NnApiDelegate? = null
+    /** 95 MB 的 DA-V2 用 mmap 加载：保留引用以便 close 时断开，避免切换模型时堆积映射。 */
+    private var mappedFile: MappedByteBuffer? = null
     private var isInitialized = false
     private var inputWidth = 256
     private var inputHeight = 256
@@ -44,10 +47,16 @@ class DepthEstimator(
         val started = System.currentTimeMillis()
         try {
             val modelFile = StartupTrace.measure("DepthEstimator.loadMappedFile.$modelAssetName") {
-                FileUtil.loadMappedFile(context, modelAssetName)
+                // Base 权重改为「关于」页导入的独立模型包，走同样的 mmap 加载；其余仍从 assets
+                if (modelAssetName == MODEL_DEPTH_ANYTHING_V2_BASE)
+                    com.spektra.android.BaseModelStore.mappedFile(context)
+                else FileUtil.loadMappedFile(context, modelAssetName)
             }
+            mappedFile = modelFile
 
-            if (modelAssetName == MODEL_DEPTH_ANYTHING_V2 || modelAssetName == MODEL_MIDAS) {
+            if (modelAssetName == MODEL_DEPTH_ANYTHING_V2 ||
+                modelAssetName == MODEL_DEPTH_ANYTHING_V2_BASE ||
+                modelAssetName == MODEL_MIDAS) {
                 // 深度模型一律走 CPU（4 线程）：TFLite GPU delegate 会另起 EGL/CL 上下文，
                 // 与 Deyva 的 Vulkan 全尺寸渲染并发时容易把 Adreno 打丢（VkResult -4）；
                 // DA-V2 Small 99 MB 在 NNAPI 上还会产出常数深度图。256/518 推理在 CPU 上
@@ -89,6 +98,7 @@ class DepthEstimator(
             // Try NNAPI (NPU) if GPU failed or not supported（DA-V2 / MiDaS 已跳过）
             if (!isInitialized &&
                 modelAssetName != MODEL_DEPTH_ANYTHING_V2 &&
+                modelAssetName != MODEL_DEPTH_ANYTHING_V2_BASE &&
                 modelAssetName != MODEL_MIDAS
             ) {
                 val nnApiOptions = Interpreter.Options()
@@ -112,16 +122,19 @@ class DepthEstimator(
                 }
             }
 
-            // Fallback to CPU
+            // Fallback to CPU：Base 的 ViT-B 矩阵乘为主，线程数放宽到 6–8 可明显缩短
+                // 单张耗时；Small / MiDaS 保持 4 线程，避免与 Vulkan 渲染抢 CPU。
             if (!isInitialized) {
                 val cpuOptions = Interpreter.Options()
-                cpuOptions.setNumThreads(4)
+                val threads = if (modelAssetName == MODEL_DEPTH_ANYTHING_V2_BASE)
+                    Runtime.getRuntime().availableProcessors().coerceIn(4, 8) else 4
+                cpuOptions.setNumThreads(threads)
                 interpreter = StartupTrace.measure("DepthEstimator.Interpreter(CPU)") {
                     Interpreter(modelFile, cpuOptions)
                 }
                 isInitialized = true
-                delegateName = "CPU (4线程)"
-                PLog.d(TAG, "Using CPU for Depth Estimator: $modelAssetName")
+                delegateName = "CPU (${threads}线程)"
+                PLog.d(TAG, "Using CPU for Depth Estimator: $modelAssetName threads=$threads")
             }
 
             interpreter?.let {
@@ -129,7 +142,7 @@ class DepthEstimator(
             }
             lastError = null
             PLog.d(TAG, "DepthEstimator ready: $modelAssetName delegate=$delegateName ${System.currentTimeMillis() - started}ms")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             delegateName = "加载失败"
             lastError = e.message ?: "模型加载失败"
             PLog.e(TAG, "Error initializing DepthEstimator: $modelAssetName", e)
@@ -154,8 +167,11 @@ class DepthEstimator(
             val inputDataType = inputTensor.dataType()
             val outputDataType = outputTensor.dataType()
 
-            // 2. Preprocess the input image
-            val inputBuffer = if (modelAssetName == MODEL_DEPTH_ANYTHING || modelAssetName == MODEL_DEPTH_ANYTHING_V2) {
+            // 2. Preprocess the input image（DA-V2 浮点输入走上游 0..1 RGB 约定；
+            //    若模型被量化成 UINT8 则自动回退通用 TensorImage 路径，不因类型不符而失效）
+            val inputBuffer = if ((modelAssetName == MODEL_DEPTH_ANYTHING ||
+                    modelAssetName == MODEL_DEPTH_ANYTHING_V2 ||
+                    modelAssetName == MODEL_DEPTH_ANYTHING_V2_BASE) && inputDataType == DataType.FLOAT32) {
                 createDepthAnythingInputBuffer(inputBitmap, inputDataType)
             } else {
                 val imageProcessor = buildImageProcessor()
@@ -216,7 +232,7 @@ class DepthEstimator(
                 convertOutputToBitmap(floatArray, outputWidth, outputHeight)
             }
             
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             lastError = e.message ?: "推理异常"
             PLog.e(TAG, "Error during depth estimation: $modelAssetName", e)
             return null
@@ -261,10 +277,12 @@ class DepthEstimator(
             .order(ByteOrder.nativeOrder())
         val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
         val std = floatArrayOf(0.229f, 0.224f, 0.225f)
-        // Depth Anything V2 Small 的 TFLite 转换版按上游约定直接吃 0..1 RGB，不做 ImageNet 归一化；
+        // Depth Anything V2 Small / Base 的 TFLite 已把 ImageNet 归一化烘焙进模型前端，
+        // 直接吃 0..1 RGB；若此处再归一化一次会让深度图退化成中心圆形、边缘无内容感知。
         // 旧的 MGC v3 分支同样沿用原约定。
         val skipNormalization = modelAssetName == MODEL_DEPTH_ANYTHING ||
-            modelAssetName == MODEL_DEPTH_ANYTHING_V2
+            modelAssetName == MODEL_DEPTH_ANYTHING_V2 ||
+            modelAssetName == MODEL_DEPTH_ANYTHING_V2_BASE
 
         fun normalized(pixel: Int, channel: Int): Float {
             val value = when (channel) {
@@ -387,6 +405,7 @@ class DepthEstimator(
         gpuDelegate = null
         nnApiDelegate?.close()
         nnApiDelegate = null
+        mappedFile = null
         isInitialized = false
     }
 
@@ -395,5 +414,6 @@ class DepthEstimator(
         const val MODEL_MIDAS = "midas.tflite"
         const val MODEL_DEPTH_ANYTHING = "MGC/depth_anything_v3.tflite"
         const val MODEL_DEPTH_ANYTHING_V2 = "oss/depth_anything_v2_small.tflite"
+        const val MODEL_DEPTH_ANYTHING_V2_BASE = "oss/depth_anything_v2_base.tflite"
     }
 }

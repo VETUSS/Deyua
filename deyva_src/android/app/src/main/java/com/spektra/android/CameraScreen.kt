@@ -644,7 +644,8 @@ fun CameraScreen(
                     val n = gl.framesSeen() - f0
                     Diagnostics.log(
                         "cam",
-                        "取景 2 s 收帧 $n" + if (n == 0) "（无帧：相机没往取景面写）" else "",
+                        "取景 2 s 收帧 $n 着色器=${gl.shaderStatus()}" +
+                            if (n == 0) "（无帧：相机没往取景面写）" else "",
                     )
                 }, 2000)
             }

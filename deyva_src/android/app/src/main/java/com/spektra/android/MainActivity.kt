@@ -76,8 +76,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
@@ -106,7 +110,11 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.*
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.animation.core.Animatable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import androidx.compose.ui.geometry.Size
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -3368,11 +3376,12 @@ fun SpektraScreen(
         )
     }
     fun onOssLibraryChange() { ossLibRev++ }
-    LaunchedEffect(ossState.fontMode, ossState.shitsukan, ossState.depthModel) {
+    LaunchedEffect(ossState.fontMode, ossState.shitsukan) {
         OssFont.mode.value = ossState.fontMode
         FotoFilmDiffusion.shitsukanAllowed = ossState.shitsukan
-        DepthBokehProcessor.preferredModel = if (ossState.depthModel == OssPrefs.DEPTH_ANYTHING_V2)
-            DepthEstimator.MODEL_DEPTH_ANYTHING_V2 else DepthEstimator.MODEL_MIDAS
+    }
+    LaunchedEffect(ossState.depthModel) {
+        DepthBokehProcessor.preferredModel = OssPrefs.depthModelAsset(ossState.depthModel)
         // 99 MB 的 DA-V2 首次 mmap + Interpreter 构建在 CPU 上要数秒，绝不能占主线程
         launch(Dispatchers.IO) { DepthBokehProcessor.warmup(ctx.applicationContext) }
     }
@@ -3386,9 +3395,10 @@ fun SpektraScreen(
     // OglBokehProcessor。预览异步算以免卡 UI，导出在后台线程同步算，保证预览与成品一致。
     val ossScope = rememberCoroutineScope()
     var depthBokehSeq by remember { mutableIntStateOf(0) }
-    var depthFocusBusy by remember { mutableStateOf(false) }
-    var depthFocusReadout by remember { mutableStateOf<String?>(null) }
-    var depthFocusHintAt by remember { mutableLongStateOf(0L) }
+    // 点选对焦准星只在点下后的短暂反馈期出现，随即自行淡出，不长期占画面
+    var depthReticleVisible by remember { mutableStateOf(false) }
+    // 舞台与照片的真实视觉矩形（含 graphicsLayer 缩放/平移），点选对焦按所见即所得映射
+    val focusBounds = remember { FocusBoundsState() }
 
     // [r171.9.100] 三处开源面板共享状态：引擎一、引擎二、更多页任一处改动，
     // 都立刻按未后处理的预览底图重合成，不重跑整条引擎渲染链。
@@ -3418,10 +3428,21 @@ fun SpektraScreen(
         depthBokehLastSig = sig
         depthBokehLastResult = null
         depthBokehInFlight = true
+        DepthProgressUi.busy = true
+        DepthProgressUi.progress = 0.04f
         val mySeq = ++depthBokehSeq
+        val expectedMs = when (stNow.depthModel) {
+            OssPrefs.DEPTH_ANYTHING_V2_BASE -> 22000L
+            OssPrefs.DEPTH_ANYTHING_V2 -> 2600L
+            else -> 1200L
+        }
+        val ticker = ossScope.launchDepthProgressTicker(expectedMs) { DepthProgressUi.progress = it }
         ossScope.launch(Dispatchers.IO) {
             if (DepthBokehGuard.busy) {
                 withContext(Dispatchers.Main) {
+                    ticker.cancel()
+                    DepthProgressUi.progress = 0f
+                    DepthProgressUi.busy = false
                     depthBokehInFlight = false
                     depthBokehLastSrc = null
                 }
@@ -3434,8 +3455,11 @@ fun SpektraScreen(
                 )
             }.getOrNull()
             withContext(Dispatchers.Main) {
-                depthFocusBusy = false
+                ticker.cancel()
+                DepthProgressUi.progress = 1f
+                DepthProgressUi.busy = false
                 depthBokehInFlight = false
+                launch { delay(420); DepthProgressUi.progress = 0f }
                 if (res == null) {
                     depthBokehLastSrc = null
                     return@withContext
@@ -3443,18 +3467,6 @@ fun SpektraScreen(
                 if (mySeq == depthBokehSeq && preview === graded) {
                     preview = res
                     depthBokehLastResult = res
-                    val fd = DepthBokehProcessor.lastFocusDepth
-                    val hintAt = System.currentTimeMillis()
-                    depthFocusHintAt = hintAt
-                    depthFocusReadout = "焦点已锁定 · 相对深度 %s · f/%s".format(
-                        Locale.US,
-                        if (fd == null) "待测" else "%.2f".format(Locale.US, fd),
-                        "%.1f".format(Locale.US, stNow.depthAperture)
-                    )
-                    launch {
-                        delay(3400)
-                        if (depthFocusHintAt == hintAt) depthFocusReadout = null
-                    }
                     Diagnostics.log(
                         "oss",
                         "深度虚化预览已更新 · 焦点(%s,%s) · %s · f/%s".format(
@@ -3475,8 +3487,7 @@ fun SpektraScreen(
         ossRev++
         // 切换深度模型后立即按新模型重算虚化，不用等下一次改参数
         if (modelChanged && next.depthBokeh) {
-            DepthBokehProcessor.preferredModel = if (next.depthModel == OssPrefs.DEPTH_ANYTHING_V2)
-                DepthEstimator.MODEL_DEPTH_ANYTHING_V2 else DepthEstimator.MODEL_MIDAS
+            DepthBokehProcessor.preferredModel = OssPrefs.depthModelAsset(next.depthModel)
             ossScope.launch(Dispatchers.IO) {
                 DepthBokehProcessor.warmup(ctx.applicationContext)
                 withContext(Dispatchers.Main) {
@@ -3498,19 +3509,13 @@ fun SpektraScreen(
         val cv = v.coerceIn(0f, 1f)
         val next = ossState.copy(
             depthFocusX = cu, depthFocusY = cv,
-            depthTapFocus = true, depthBokeh = true,
+            depthTapFocus = true,
         )
+        depthReticleVisible = true
         if (commit) {
-            depthFocusBusy = true
-            val hintAt = System.currentTimeMillis()
-            depthFocusHintAt = hintAt
-            depthFocusReadout = null
+            DepthProgressUi.busy = true
             onOssChange(next)     // ossRev++ → setPreview → 深度模型按新焦点重算一次
             OssPrefs.save(ctx, next)
-            ossScope.launch {
-                delay(3400)
-                if (depthFocusHintAt == hintAt) depthFocusReadout = null
-            }
         } else {
             ossState = next
         }
@@ -4029,7 +4034,59 @@ fun SpektraScreen(
                 Box(
                     Modifier.weight(1f).fillMaxWidth()
                         .onSizeChanged { prevW = it.width; prevH = it.height }
-                        .pointerInput(Unit) { detectTransformGestures { _, pan, zoom, _ ->
+                        .onGloballyPositioned { focusBounds.stage = it.boundsInRoot() }
+                        .pointerInput(
+                            ossState.depthBokeh, ossState.depthTapFocus, showOriginal,
+                            engineKind, fotuCfg.selOn,
+                        ) {
+                            // 对焦/缩放手势挂在无变换的舞台上，坐标按照片真实视觉矩形映射
+                            val slopPx = 8.dp.toPx()
+                            val fotuPick = engineKind == EngineKind.FOTU && fotuCfg.selOn
+                            if (fotuPick) {
+                                val r = with(focusBounds) {
+                                    if (img.width > 1f && img.height > 1f)
+                                        Rect(img.left - stage.left, img.top - stage.top,
+                                            img.right - stage.left, img.bottom - stage.top)
+                                    else Rect.Zero
+                                }
+                                detectTapGestures { p ->
+                                    if (r.width > 1f && r.height > 1f) {
+                                        fotuCfg = fotuCfg.copy(
+                                            selU = ((p.x - r.left) / r.width).coerceIn(0f, 1f),
+                                            selV = ((p.y - r.top) / r.height).coerceIn(0f, 1f),
+                                        )
+                                        fotuCommit()
+                                    }
+                                }
+                            } else if (ossState.depthBokeh && ossState.depthTapFocus && !showOriginal) {
+                                handleFocusAndZoom(
+                                    size = size,
+                                    visualRect = {
+                                        val s = focusBounds.stage
+                                        val i = focusBounds.img
+                                        if (i.width > 1f && i.height > 1f)
+                                            Rect(i.left - s.left, i.top - s.top,
+                                                i.right - s.left, i.bottom - s.top)
+                                        else Rect.Zero
+                                    },
+                                    onFocus = { u, v, commit -> setDepthFocus(u, v, commit) },
+                                    prevFocus = { ossState.depthFocusX to ossState.depthFocusY },
+                                    scaleAnim = scaleAnim,
+                                    panAnim = panAnim,
+                                    animScope = animScope,
+                                    getPreview = { preview },
+                                    stageSize = { prevW to prevH },
+                                    onZoomIn = {
+                                        if (sheetFrac.value > peekFrac + 0.02f) animTo(peekFrac)
+                                    },
+                                    slopPx = slopPx,
+                                )
+                            }
+                        }
+                        .pointerInput(ossState.depthBokeh, ossState.depthTapFocus) {
+                            // 对焦态下多指缩放由舞台对焦手势处理，避免双重缩放
+                            if (ossState.depthBokeh && ossState.depthTapFocus) return@pointerInput
+                            detectTransformGestures { _, pan, zoom, _ ->
                             val ns = (scaleAnim.value * zoom).coerceIn(1f, 4f)
                             // 一放大就让位到 PEEK
                             if (kotlin.math.abs(zoom - 1f) > 0.02f && ns > 1.06f &&
@@ -4167,67 +4224,18 @@ fun SpektraScreen(
                                 Box(Modifier.size(dw, dh)) {
                                     Image(bmp.asImageBitmap(), "预览", Modifier.fillMaxSize()
                                         .graphicsLayer { alpha = develop.value }
-                                        .pointerInput(
-                                            engineKind, fotuCfg.selOn,
-                                            ossState.depthBokeh, ossState.depthTapFocus, showOriginal,
-                                        ) {
-                                            val fotuPick = engineKind == EngineKind.FOTU && fotuCfg.selOn
-                                            val focusPick = !fotuPick && ossState.depthBokeh &&
-                                                ossState.depthTapFocus && !showOriginal
-                                            if (fotuPick) {
-                                                detectTapGestures { p ->
-                                                    if (size.width > 0 && size.height > 0) {
-                                                        fotuCfg = fotuCfg.copy(
-                                                            selU = (p.x / size.width).coerceIn(0f, 1f),
-                                                            selV = (p.y / size.height).coerceIn(0f, 1f),
-                                                        )
-                                                        fotuCommit()
-                                                    }
-                                                }
-                                            } else if (focusPick) {
-                                                awaitEachGesture {
-                                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                                    if (size.width > 0 && size.height > 0) {
-                                                        val prevU = ossState.depthFocusX
-                                                        val prevV = ossState.depthFocusY
-                                                        val downAt = System.currentTimeMillis()
-                                                        val slop = 8.dp.toPx()
-                                                        var moved = false
-                                                        var last = down.position
-                                                        setDepthFocus(down.position.x / size.width, down.position.y / size.height, false)
-                                                        while (true) {
-                                                            val ev = awaitPointerEvent()
-                                                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                                            if (c.positionChanged()) {
-                                                                last = c.position
-                                                                if ((last - down.position).getDistance() > slop) {
-                                                                    moved = true
-                                                                    c.consume()
-                                                                    setDepthFocus(last.x / size.width, last.y / size.height, false)
-                                                                }
-                                                            }
-                                                            if (!c.pressed) break
-                                                        }
-                                                        val longHold = !moved && System.currentTimeMillis() - downAt > 400L
-                                                        if (longHold) {
-                                                            setDepthFocus(prevU, prevV, false)
-                                                        } else {
-                                                            setDepthFocus(last.x / size.width, last.y / size.height, true)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
+                                        .onGloballyPositioned { focusBounds.img = it.boundsInRoot() },
                                         contentScale = ContentScale.FillBounds,
                                         colorFilter = if (showOriginal) null else evFilter)
-                                    if (ossState.depthBokeh && ossState.depthTapFocus && !showOriginal) {
-                                        // 组合期不读 sheetFrac，保证拖动零重组；准星按手势缩放反补
+                                    if (depthReticleVisible && ossState.depthBokeh &&
+                                        ossState.depthTapFocus && !showOriginal
+                                    ) {
                                         DepthFocusReticle(
                                             u = ossState.depthFocusX,
                                             v = ossState.depthFocusY,
                                             invScale = 1f / scaleAnim.value.coerceAtLeast(0.5f),
-                                            busy = depthFocusBusy,
                                             reduceMotion = reduceMotion,
+                                            onGone = { depthReticleVisible = false },
                                             modifier = Modifier.matchParentSize(),
                                         )
                                     }
@@ -4250,25 +4258,6 @@ fun SpektraScreen(
                         ) {
                             Text(renderFail ?: "", color = Dv.red, fontSize = 11.sp, maxLines = 3,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                        }
-                    }
-                    if (ossState.depthBokeh && ossState.depthTapFocus &&
-                        (depthFocusBusy || depthFocusReadout != null)
-                    ) {
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = true,
-                            modifier = Modifier.align(Alignment.TopCenter).padding(
-                                top = 8.dp, start = 16.dp, end = 16.dp,
-                            ),
-                            enter = fadeIn(Motion.enter(Motion.QUICK)) +
-                                slideInVertically(Motion.settle()) { -it / 2 },
-                            exit = fadeOut(Motion.exit(Motion.QUICK)),
-                        ) {
-                            StatusPill(
-                                if (depthFocusBusy) "正在分析所选物体深度…"
-                                else depthFocusReadout ?: "",
-                                warn = false,
-                            )
                         }
                     }
                     androidx.compose.animation.AnimatedVisibility(
@@ -4320,19 +4309,9 @@ fun SpektraScreen(
                     focusOn = ossState.depthTapFocus,
                     onFocus = {
                         val on = !ossState.depthTapFocus
-                        val next = if (on) ossState.copy(depthTapFocus = true, depthBokeh = true)
-                        else ossState.copy(depthTapFocus = false)
+                        val next = ossState.copy(depthTapFocus = on)
                         onOssChange(next)
                         OssPrefs.save(ctx, next)
-                        if (on) {
-                            val hintAt = System.currentTimeMillis()
-                            depthFocusHintAt = hintAt
-                            depthFocusReadout = "点选照片上的物体定焦点"
-                            ossScope.launch {
-                                delay(3400)
-                                if (depthFocusHintAt == hintAt) depthFocusReadout = null
-                            }
-                        }
                     },
                 )
             }
@@ -7802,66 +7781,178 @@ private fun Uri.fileSibling(ext: String): Uri? = runCatching {
     if (f.exists() && f.length() > 0) Uri.fromFile(f) else null
 }.getOrNull()
 
+private class FocusBoundsState(
+    var stage: Rect = Rect.Zero,
+    var img: Rect = Rect.Zero,
+)
+
 /**
- * 深度点选对焦准星：仪器式细环 + 四象限刻度，琥珀安全灯色。
- * 落在照片内部，跟着照片一起缩放/平移；本体按 1/scale 反缩放保持物理尺寸。
+ * 点选对焦瞬时反馈：22dp 四角细括号 + 中心微点，参照主流相机 App 的轻量化对焦框。
+ * 不画大圆、不画旋转弧、不加粗黑描边；点下后 650 ms 自动淡出，不遮挡画面判断。
  */
 @Composable
 private fun DepthFocusReticle(
     u: Float, v: Float,
     invScale: Float,
-    busy: Boolean,
     reduceMotion: Boolean,
+    onGone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val settle = remember { Animatable(1.32f) }
+    val settle = remember { Animatable(1.22f) }
+    val alpha = remember { Animatable(1f) }
     LaunchedEffect(u, v) {
         if (reduceMotion) settle.snapTo(1f)
         else {
-            settle.snapTo(1.32f)
+            settle.snapTo(1.22f)
             settle.animateTo(1f, Motion.settle())
         }
+        alpha.snapTo(1f)
+        delay(500)
+        if (reduceMotion) alpha.snapTo(0f)
+        else alpha.animateTo(0f, tween(180, easing = FastOutSlowInEasing))
+        onGone()
     }
-    val spin by rememberInfiniteTransition(label = "depthFocusSpin").animateFloat(
-        initialValue = 0f, targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing)),
-        label = "spin",
-    )
     val amber = Dv.accent
-    val ink = Color(0xCC140E09)
-    Canvas(modifier) {
+    val shadow = Color(0x66140E09)
+    Canvas(modifier.graphicsLayer { this.alpha = alpha.value }) {
         val cx = u * size.width
         val cy = v * size.height
-        val center = Offset(cx, cy)
         val s = invScale * settle.value
-        val r = 14.dp.toPx() * s
-        val sw = 1.25.dp.toPx() * invScale
-        // 深褐衬线：亮部背景上琥珀细环也读得清，不用额外的深色遮罩
-        drawCircle(ink, r + (sw + 1.6.dp.toPx() * invScale) / 2f, center,
-            style = Stroke(sw + 1.6.dp.toPx() * invScale))
-        drawCircle(amber, r, center, style = Stroke(sw))
-        val tickIn = r + 3.dp.toPx() * invScale
-        val tickOut = tickIn + 5.5.dp.toPx() * invScale
-        for (deg in listOf(0f, 90f, 180f, 270f)) {
-            val a = Math.toRadians(deg.toDouble())
-            val dx = cos(a).toFloat()
-            val dy = sin(a).toFloat()
-            val a0 = Offset(cx + dx * tickIn, cy + dy * tickIn)
-            val a1 = Offset(cx + dx * tickOut, cy + dy * tickOut)
-            drawLine(ink, a0, a1, strokeWidth = 2.8.dp.toPx() * invScale, cap = StrokeCap.Round)
-            drawLine(amber, a0, a1, strokeWidth = 1.2.dp.toPx() * invScale, cap = StrokeCap.Round)
+        val half = 11.dp.toPx() * s
+        val arm = 4.2.dp.toPx() * s
+        val sw = 1.15.dp.toPx() * invScale
+        // 四角括号：先一层极淡暗衬保证亮部可读，再叠琥珀细线
+        val corners = listOf(
+            Offset(cx - half, cy - half) to Offset(1f, 1f),
+            Offset(cx + half, cy - half) to Offset(-1f, 1f),
+            Offset(cx - half, cy + half) to Offset(1f, -1f),
+            Offset(cx + half, cy + half) to Offset(-1f, -1f),
+        )
+        for (alpha in listOf(0.55f, 1f)) {
+            val c = if (alpha < 1f) shadow else amber
+            val w = if (alpha < 1f) sw + 0.7.dp.toPx() * invScale else sw
+            for ((p, d) in corners) {
+                drawLine(c.copy(alpha = alpha), p, Offset(p.x + d.x * arm, p.y),
+                    strokeWidth = w, cap = StrokeCap.Round)
+                drawLine(c.copy(alpha = alpha), p, Offset(p.x, p.y + d.y * arm),
+                    strokeWidth = w, cap = StrokeCap.Round)
+            }
         }
-        val dot = 2.2.dp.toPx() * invScale
-        drawCircle(ink, dot + 1.dp.toPx() * invScale, center)
-        drawCircle(amber, dot, center)
-        if (busy) {
-            val ar = r + 7.dp.toPx() * invScale
-            val box = Size(ar * 2f, ar * 2f)
-            val tl = Offset(cx - ar, cy - ar)
-            drawArc(amber.copy(alpha = 0.82f), spin, 64f, false, tl, box,
-                style = Stroke(1.4.dp.toPx() * invScale, cap = StrokeCap.Round))
-            drawArc(amber.copy(alpha = 0.82f), spin + 180f, 64f, false, tl, box,
-                style = Stroke(1.4.dp.toPx() * invScale, cap = StrokeCap.Round))
+        val dot = 1.3.dp.toPx() * invScale
+        drawCircle(shadow, dot + 0.6.dp.toPx() * invScale, Offset(cx, cy))
+        drawCircle(amber, dot, Offset(cx, cy))
+    }
+}
+
+private fun CoroutineScope.launchDepthProgressTicker(
+    expectedMs: Long,
+    onProgress: (Float) -> Unit,
+) = launch {
+    val t0 = System.currentTimeMillis()
+    while (isActive) {
+        val e = System.currentTimeMillis() - t0
+        onProgress((0.04f + 0.86f * (1f - kotlin.math.exp(-e / (expectedMs * 0.55f)))).coerceAtMost(0.92f))
+        delay(120)
+    }
+}
+
+/** 单指点选对焦 + 双指缩放/平移共用同一手势，独立成函数以免 SpektraScreen 方法体过大触发 ART VerifyError。 */
+private suspend fun PointerInputScope.handleFocusAndZoom(
+    size: androidx.compose.ui.unit.IntSize,
+    visualRect: () -> Rect,
+    onFocus: (Float, Float, Boolean) -> Unit,
+    prevFocus: () -> Pair<Float, Float>,
+    scaleAnim: Animatable<Float, *>,
+    panAnim: Animatable<androidx.compose.ui.geometry.Offset, *>,
+    animScope: CoroutineScope,
+    getPreview: () -> Bitmap?,
+    stageSize: () -> Pair<Int, Int>,
+    onZoomIn: () -> Unit,
+    slopPx: Float,
+) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        if (size.width <= 0 || size.height <= 0) return@awaitEachGesture
+        val w = size.width.toFloat(); val h = size.height.toFloat()
+        // 舞台坐标 → 照片视觉归一化坐标；visualRect 是照片经 graphicsLayer 变换后的真实矩形
+        fun uv(p: Offset): Pair<Float, Float> {
+            val r = visualRect()
+            return if (r.width > 1f && r.height > 1f)
+                ((p.x - r.left) / r.width).coerceIn(0f, 1f) to ((p.y - r.top) / r.height).coerceIn(0f, 1f)
+            else (p.x / w).coerceIn(0f, 1f) to (p.y / h).coerceIn(0f, 1f)
+        }
+        val (prevU, prevV) = prevFocus()
+        val downAt = System.currentTimeMillis()
+        var moved = false
+        var last = down.position
+        var zooming = false
+        var prevDist = 0f
+        var prevCenter = androidx.compose.ui.geometry.Offset.Zero
+        val pointers = mutableMapOf(down.id to down.position)
+        val (du, dv) = uv(down.position)
+        onFocus(du, dv, false)
+        while (true) {
+            val ev = awaitPointerEvent()
+            for (ch in ev.changes) {
+                if (ch.pressed) pointers[ch.id] = ch.position else pointers.remove(ch.id)
+            }
+            if (pointers.size >= 2) {
+                if (!zooming) {
+                    zooming = true
+                    onFocus(prevU, prevV, false)
+                }
+                val pts = pointers.values.take(2)
+                val dist = (pts[0] - pts[1]).getDistance()
+                val center = (pts[0] + pts[1]) / 2f
+                if (prevDist > 1f) {
+                    val zoom = (dist / prevDist).coerceIn(0.5f, 2f)
+                    val ns = (scaleAnim.value * zoom).coerceIn(1f, 4f)
+                    if (kotlin.math.abs(zoom - 1f) > 0.02f && ns > 1.06f) onZoomIn()
+                    val panNow = panAnim.value
+                    val delta = center - prevCenter
+                    animScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        scaleAnim.snapTo(ns)
+                        if (zoom <= 1.0001f) {
+                            val mul = if (ns > 1f) ns else 1f
+                            val ib = getPreview()
+                            val iw = ib?.width ?: 0; val ih = ib?.height ?: 0
+                            val (pwStage, phStage) = stageSize()
+                            val dw = if (iw > 0 && ih > 0 && pwStage > 0)
+                                minOf(pwStage.toFloat(), phStage.toFloat() * iw / ih) else pwStage.toFloat()
+                            val dh = if (iw > 0 && ih > 0 && phStage > 0)
+                                minOf(phStage.toFloat(), pwStage.toFloat() * ih / iw) else phStage.toFloat()
+                            val mx = maxOf(0f, (dw * ns - pwStage) / 2f)
+                            val my = maxOf(0f, (dh * ns - phStage) / 2f)
+                            panAnim.snapTo(androidx.compose.ui.geometry.Offset(
+                                (panNow.x + delta.x * mul).coerceIn(-mx, mx),
+                                (panNow.y + delta.y * mul).coerceIn(-my, my)))
+                        }
+                    }
+                }
+                prevDist = dist; prevCenter = center
+                ev.changes.forEach { it.consume() }
+            } else if (!zooming) {
+                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                if (c.positionChanged()) {
+                    last = c.position
+                    if ((last - down.position).getDistance() > slopPx) {
+                        moved = true
+                        c.consume()
+                        val (mu, mv) = uv(last)
+                        onFocus(mu, mv, false)
+                    }
+                }
+                if (!c.pressed) break
+            }
+            if (pointers.isEmpty()) break
+        }
+        if (!zooming) {
+            val longHold = !moved && System.currentTimeMillis() - downAt > 400L
+            if (longHold) onFocus(prevU, prevV, false)
+            else {
+                val (cu, cv) = uv(last)
+                onFocus(cu, cv, true)
+            }
         }
     }
 }

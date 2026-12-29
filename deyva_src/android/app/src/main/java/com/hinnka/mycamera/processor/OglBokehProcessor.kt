@@ -143,7 +143,10 @@ class OglBokehProcessor {
             GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(bokehProgramId, "uDepthMatrix"), 1, false, identity, 0)
             drawQuad(bokehProgramId)
 
-            // Step 4: 全分辨率回贴，焦点主体保留原生清晰度
+            // Step 4: 全分辨率回贴，焦点主体保留原生清晰度。
+            // 混合掩码必须用 Step 2 的 refinedDepthTex（JBU 引导上采样 + 边缘锐化），
+            // 与 Step 3 的虚化同源；之前误用 lowResDepthTex，等于按 256/518 的粗深度
+            // 双线性放大去切主体边缘，导致"抠图边缘糊、细节跟不上"。
             sharpTex = createTexture(originalImage, mipmap = false)
             outputTex = createEmptyTexture(fullW, fullH, GLES30.GL_RGBA, GLES30.GL_RGBA)
             bindTarget(fbo, outputTex, fullW, fullH)
@@ -155,7 +158,7 @@ class OglBokehProcessor {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, workBlurTex)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(blendProgramId, "uBlurTexture"), 1)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lowResDepthTex)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, refinedDepthTex)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(blendProgramId, "uDepthTexture"), 2)
             GLES30.glUniform1f(GLES30.glGetUniformLocation(blendProgramId, "uFocusDepth"), focusDepth)
             GLES30.glUniform1f(GLES30.glGetUniformLocation(blendProgramId, "uAperture"), aperture)

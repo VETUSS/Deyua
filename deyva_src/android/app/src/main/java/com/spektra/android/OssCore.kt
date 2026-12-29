@@ -22,7 +22,7 @@ import kotlin.math.sqrt
  *
  * 把 Lumi 400 致谢文件里列出的开源算法、字体、光谱数据库与外部纸包容器
  * 集中成一套可开关、可持久化的功能，而不只是写进「关于」页的致谢文字：
- *  · Depth Anything V2 Small（Apache-2.0）→ 深度估计模型切换
+ *  · Depth Anything V2 Small（Apache-2.0）/ Base（CC BY-NC 4.0，仅非商业自用）→ 深度估计模型切换
  *  · Shitsukan Diffusion Kit（MIT）→ 4-tap 场景线性柔光配方（见 FotoFilmDiffusion）
  *  · BirdColorBase（MIT）→ 32 条真实羽毛反射光谱色卡
  *  · Oklab（MIT / 公有领域）→ 独立明度 / 彩度 / 色相调色空间
@@ -66,6 +66,13 @@ object OssPrefs {
     private const val PREF = "deyva_oss_lab"
     const val DEPTH_MIDAS = "midas"
     const val DEPTH_ANYTHING_V2 = "depth_anything_v2"
+    const val DEPTH_ANYTHING_V2_BASE = "depth_anything_v2_base"
+
+    fun depthModelAsset(key: String): String = when (key) {
+        DEPTH_ANYTHING_V2 -> com.hinnka.mycamera.ml.DepthEstimator.MODEL_DEPTH_ANYTHING_V2
+        DEPTH_ANYTHING_V2_BASE -> com.hinnka.mycamera.ml.DepthEstimator.MODEL_DEPTH_ANYTHING_V2_BASE
+        else -> com.hinnka.mycamera.ml.DepthEstimator.MODEL_MIDAS
+    }
     const val FONT_DEFAULT = "default"
     const val FONT_BARLOW_GLOW = "barlow_glow"
 

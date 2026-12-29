@@ -838,6 +838,7 @@ object FotufilmSelfTest {
             log("oss:depth:DA-V2", com.hinnka.mycamera.processor.DepthBokehProcessor.modelStatus(), "")
         } finally {
             com.hinnka.mycamera.processor.DepthBokehProcessor.preferredModel = prevModel
+            com.hinnka.mycamera.processor.DepthBokehProcessor.warmup()
         }
     }
 

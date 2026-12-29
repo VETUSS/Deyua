@@ -2,6 +2,8 @@ package com.spektra.android
 
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -185,6 +187,23 @@ fun AboutSheet(ctx: Context, liquid: LiquidSource? = null,
     var st by remember { mutableStateOf<UpdState>(UpdState.Idle) }
     var got by remember { mutableStateOf(0L) }
     var total by remember { mutableStateOf(0L) }
+    // 可选 Base 深度模型包（371 MB，CC BY-NC 4.0）：只在此处导入，开源控制面板不增加按钮
+    var baseReady by remember { mutableStateOf(BaseModelStore.isReady(ctx)) }
+    var baseMsg by remember { mutableStateOf("") }
+    val importBase = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        baseMsg = "正在导入并校验 Base 模型包…"
+        scope.launch(Dispatchers.IO) {
+            val r = BaseModelStore.importFrom(ctx, uri)
+            withContext(Dispatchers.Main) {
+                baseReady = r.isSuccess
+                baseMsg = r.fold(
+                    onSuccess = { "Base 深度模型包已导入，可在开源实验室选择「V2 Base」" },
+                    onFailure = { "导入失败：${it.message ?: "文件无效"}" },
+                )
+            }
+        }
+    }
 
     // 进度回调在 IO 线程上（DownloadManager 的轮询在那边），写状态要回主线程。
     val push: (Long, Long) -> Unit = { g, t ->
@@ -237,6 +256,18 @@ fun AboutSheet(ctx: Context, liquid: LiquidSource? = null,
             SwitchRow("换片后恢复默认调整", resetOnImport, onResetOnImport,
                 note = "开启：导入新照片时清空曝光/片边/影调等全部调整。" +
                     "关闭：沿用上一张调好的参数")
+            Hairline(alpha = 0.06f)
+            ActionRow(if (baseReady) "重新导入 Base 深度模型包" else "导入 Base 深度模型包") {
+                importBase.launch(arrayOf("*/*"))
+            }
+            Text(
+                if (baseMsg.isNotBlank()) baseMsg
+                else if (baseReady) "V2 Base 模型包已就绪 · 371 MB · CC BY-NC 4.0（仅自用非商用）"
+                else "开源实验室「V2 Base」档需先导入模型包 · 371 MB · CC BY-NC 4.0（仅自用非商用）",
+                color = if (baseMsg.startsWith("导入失败")) Dv.red else Dv.label3,
+                fontSize = 11.sp, lineHeight = 15.sp,
+                modifier = Modifier.padding(start = Dv.Space.gutter, end = Dv.Space.gutter, bottom = 4.dp),
+            )
             Hairline(alpha = 0.06f)
             ActionRow(updLabel(st)) {
                 when (val s = st) {
